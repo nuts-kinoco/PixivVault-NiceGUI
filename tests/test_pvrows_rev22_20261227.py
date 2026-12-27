@@ -24,7 +24,7 @@ def test_new_only_listing_retains_inaccessible_artwork(kind, pages, owner):
     unavailable = entry('12', userId=owner, illustType=kind, pageCount=pages, isDeleted=True)
     if owner is None:
         unavailable.pop('userId')
-    rows = reader(works=(entry('11'), unavailable)).get_user_works(
+    rows = reader(works=(entry('11'), unavailable)).get_author_artworks_with_unavailable(
         UID, early_exit_checker=lambda _row: False)
     lookup = {row['id']: row for row in rows}
     assert set(lookup) == {'11', '12'}

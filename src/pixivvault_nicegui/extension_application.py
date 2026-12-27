@@ -269,9 +269,9 @@ class ExtensionApplication:
             is_novel = self._auto_is_novel(job,command,context)
         if command.kind=='author':
             candidates=s.author_media_preview(command.target_id,new_only=command.new_only)
-            eligible=[c for c in candidates if c.eligible]
+            eligible=[c for c in candidates if c.eligible and not getattr(c,'unavailable',False)]
             from .author_download import Difference
-            if any(c.difference==Difference.UNKNOWN for c in candidates):
+            if any(c.difference==Difference.UNKNOWN and not getattr(c,'unavailable',False) for c in candidates):
                 raise RuntimeError('author inventory incomplete')
             for index,candidate in enumerate(eligible):
                 context.checkpoint()

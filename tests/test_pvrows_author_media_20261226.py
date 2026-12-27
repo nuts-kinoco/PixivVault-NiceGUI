@@ -57,7 +57,7 @@ def test_one_inaccessible_work_keeps_the_author_inventory(owner, flag):
         ('12', True, False), ('11', False, True)]
     assert all('thumbnail_url' not in row for row in rows if row.get('is_masked'))
     if owner == UID:
-        listed = client.get_user_works(UID)
+        listed = reader([entry('11'), entry('12', title='-----', userName='-----', url='', userId=owner, **{flag: True})]).get_user_works(UID)
         assert [(row['id'], row['thumbnail_url'] != '') for row in listed] == [('12', False), ('11', True)]
 
 

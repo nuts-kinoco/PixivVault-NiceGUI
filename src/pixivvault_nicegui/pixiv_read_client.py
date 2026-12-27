@@ -466,9 +466,7 @@ def _author_unavailable_record(row):
     masked, deleted = row.get('isMasked', False), row.get('isDeleted', False)
     if type(masked) is not bool or type(deleted) is not bool or not (masked or deleted):
         raise InvalidPayload()
-    # The placeholder picture is on another host and is never requested.
-    candidate = dict(row, isMasked=False, url='')
-    candidate.pop('urls', None)
+    candidate = dict(row, isMasked=False)
     candidate.setdefault('title', '')
     candidate.setdefault('userName', '')
     result = _discovery_record(candidate)
@@ -2267,13 +2265,20 @@ class LivePixivReadClient:
             raise ValueError('invalid author batch callback')
         return self.get_user_works(user_id, lane=lane, _on_batch=on_batch)
 
-    def get_author_artworks_with_unavailable(self, user_id: str) -> tuple[dict, ...]:
+    def get_author_artworks_with_unavailable(self, user_id: str, *, early_exit_checker=None) -> tuple[dict, ...]:
         """Complete inventory for the save diff; inaccessible works stay as marked rows.
 
         `get_author_artworks_complete` keeps rejecting such an inventory for its
         other callers.
         """
-        return self._get_author_artworks(user_id, require_complete=True, keep_unavailable=True)
+        if early_exit_checker is not None and not callable(early_exit_checker):
+            raise ValueError('invalid early exit checker')
+        return self._get_author_artworks(
+            user_id,
+            require_complete=early_exit_checker is None,
+            keep_unavailable=True,
+            early_exit_checker=early_exit_checker,
+        )
 
     def _get_author_artworks(self, user_id: str, *, require_complete: bool, keep_unavailable=False,
                             discovery=False, early_exit_checker=None, on_batch=None) -> tuple[dict, ...]:
@@ -2347,23 +2352,26 @@ class LivePixivReadClient:
                     raise InvalidPayload()
                 if any(type(entry.get(key, False)) is not bool for key in ('isMasked', 'isDeleted')):
                     raise InvalidPayload()
-                if (keep_unavailable or discovery) and (entry.get('isMasked') is True or entry.get('isDeleted') is True):
+                if keep_unavailable and (entry.get('isMasked') is True or entry.get('isDeleted') is True):
                     # The requested author inventory proves ownership. Pixiv can
                     # replace the owner of an inaccessible row with a zero marker.
-                    if entry.get('userId') in (None, 0, '0', ''):
+                    owner = entry.get('userId')
+                    if owner is None or (type(owner) in (int, str) and str(owner) in ('0', '')):
                         entry = dict(entry, userId=uid)
                 if _identifier(entry.get('userId')) != uid:
                     raise InvalidPayload()
-                if require_complete and (entry.get('isMasked', False) is not False
-                                         or entry.get('isDeleted', False) is not False):
+                if (require_complete or keep_unavailable) and (entry.get('isMasked', False) is not False
+                                                               or entry.get('isDeleted', False) is not False):
                     if not keep_unavailable or not (entry.get('isMasked') is True or entry.get('isDeleted') is True):
                         raise InvalidPayload()
-                    records.append(_unavailable_inventory_record(entry, wid, uid))
+                    normalized = _unavailable_inventory_record(entry, wid, uid)
+                    if early_exit_checker is not None and early_exit_checker(normalized):
+                        return tuple(records)
+                    records.append(normalized)
                     continue
                 if discovery and (entry.get('isMasked', False) is not False
                                   or entry.get('isDeleted', False) is not False):
                     normalized = _author_unavailable_record(entry)
-                    normalized['update_date'] = ''
                     if early_exit_checker is not None and early_exit_checker(normalized):
                         return tuple(records)
                     records.append(normalized)
@@ -2388,9 +2396,12 @@ class LivePixivReadClient:
                         return tuple(records)
                     records.append(normalized)
                     continue
-                records.append({'id': wid, 'user_id': uid, 'title': title,
-                                'user_name': name, 'type': kind, 'page_count': int(count),
-                                'update_date': updated, 'create_date': created})
+                record = {'id': wid, 'user_id': uid, 'title': title,
+                          'user_name': name, 'type': kind, 'page_count': int(count),
+                          'update_date': updated, 'create_date': created}
+                if early_exit_checker is not None and early_exit_checker(record):
+                    return tuple(records)
+                records.append(record)
             if on_batch is not None:
                 on_batch(tuple(records[batch_start:]))
         return tuple(records)

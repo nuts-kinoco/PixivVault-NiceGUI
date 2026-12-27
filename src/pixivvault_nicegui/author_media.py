@@ -286,9 +286,13 @@ class AuthorMediaService:
                     (current is None and old is None and retained_artwork_matches(row, date, allow_archive_only=False)))
         if target_type in ('both','illust'):
             scope.verify_current(s)
-            works = (reader.get_user_works(author_id,early_exit_checker=known) if new_only
-                     else (getattr(reader, 'get_author_artworks_with_unavailable', None)
-                           or reader.get_author_artworks_complete)(author_id))
+            with_unavailable = getattr(reader, 'get_author_artworks_with_unavailable', None)
+            if new_only:
+                works = (with_unavailable(author_id, early_exit_checker=known)
+                         if with_unavailable is not None
+                         else reader.get_user_works(author_id, early_exit_checker=known))
+            else:
+                works = (with_unavailable or reader.get_author_artworks_complete)(author_id)
             scope.verify_current(s)
             bridge = getattr(s,'legacy_author_bridge',None)
             legacy = {}
