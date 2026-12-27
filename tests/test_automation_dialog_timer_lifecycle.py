@@ -108,3 +108,47 @@ def test_deleted_detail_root_does_not_get_a_replacement_timer(key):
                 automation.close()
     finally:
         client.delete()
+
+
+@pytest.mark.asyncio
+async def test_scheduler_reopens_after_settings_rebuild(tmp_path):
+    from pixivvault_nicegui.preferences import PreferencesStore
+    from pixivvault_nicegui.ui.preferences_view import PreferencesView
+    from pixivvault_nicegui.ui.shell import DemoShell
+
+    client = Client(ui.page('/_settings_scheduler_reopen'))
+    store = PreferencesStore(tmp_path / 'prefs.sqlite')
+    preferences = None
+    automation = None
+    try:
+        with client:
+            automation = _build(client)
+            shell = automation.shell
+            shell.automation = automation
+            client.pixivvault_shell = shell
+            shell._open_settings_view = DemoShell._open_settings_view.__get__(shell)
+            shell._build_automation_settings = DemoShell._build_automation_settings.__get__(shell)
+            preferences = shell.preferences_view = PreferencesView(
+                store, build_automation=shell._build_automation_settings,
+            )
+            for _ in range(2):
+                preferences.open()
+                button = next(e for e in preferences.dialog.descendants()
+                              if e.props.get('data-testid') == 'preferences-automation-scheduler')
+                # NiceGUI runs the awaited click callback in the sender's parent slot.
+                with button.parent_slot:
+                    await DemoShell._open_automation_from_settings(shell, 'scheduler')
+                assert not preferences.opened
+                assert automation.dialog.value and not automation.dialog.is_deleted
+                assert not automation.views['scheduler'].root.is_deleted
+                assert automation.selected == 'scheduler'
+                assert automation.return_button is automation.settings_button
+                automation.dialog.close()
+                automation.hide()
+    finally:
+        if preferences is not None:
+            preferences.close()
+        if automation is not None:
+            automation.close()
+        client.delete()
+        store.close()

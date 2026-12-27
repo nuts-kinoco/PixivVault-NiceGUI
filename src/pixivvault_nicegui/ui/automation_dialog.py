@@ -292,7 +292,10 @@ class AutomationDialog:
             notify_action(f'{PROCESSES[key]}はこの起動では利用できません。', type='warning')
             return
         if self.dialog is None:
-            self.build()
+            # Settings rebuilds its own content on each open. Keep the
+            # automation dialog in the page slot, not the click sender's slot.
+            with self.client:
+                self.build()
         self.return_button = self.settings_button if from_settings else self.button
         self.dialog.props['data-pv-focus-origin'] = self.return_button.html_id
         self.button.props['aria-controls'] = self.dialog.html_id
