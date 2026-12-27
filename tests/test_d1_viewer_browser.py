@@ -24,6 +24,13 @@ def serve(port):
     def index(entry: str = ''):
         ui.add_head_html('<style>' + CSS + '</style>')
         with ui.column().classes('pv-content').style('height:90vh'):
+            if entry == 'b23':
+                from pixivvault_nicegui.ui.artwork_viewer import ArtworkViewer
+                viewer = ArtworkViewer(*([lambda: None] * 5))
+                viewer.stage.style('background:white')
+                viewer.set_status('Save failed', error=True)
+                viewer.open()
+                return
             if entry:
                 from test_parity_a_similarity import similarity_view
                 with pytest.MonkeyPatch.context() as patch:
@@ -217,6 +224,34 @@ def test_similarity_viewer_front_and_return(viewer_page, opener, action):
         expect(cards).to_have_count(2)
     page.keyboard.press('Escape')
     expect(results).to_be_hidden()
+
+
+@pytest.mark.parametrize('viewer_page', ['/?entry=b23'], indirect=True)
+def test_failed_save_message_covers_bright_artwork_in_both_themes(viewer_page):
+    from playwright.sync_api import expect
+
+    page, _, _ = viewer_page
+    status = page.get_by_text('Save failed', exact=True)
+    expect(status).to_be_visible()
+    for dark in (False, True):
+        page.evaluate("""dark => {
+            document.body.classList.toggle('body--dark', dark);
+            document.body.classList.toggle('body--light', !dark);
+        }""", dark)
+        bg, fg = status.evaluate("""node => {
+            const style = getComputedStyle(node);
+            return [style.backgroundColor, style.color];
+        }""")
+        assert bg.startswith('rgb('), f'Expected opaque background, got {bg!r}'
+
+        def luminance(rgb):
+            channels = [int(channel) / 255 for channel in re.findall(r'[0-9]+', rgb)]
+            linear = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+                      for v in channels]
+            return sum(v * w for v, w in zip(linear, (0.2126, 0.7152, 0.0722)))
+
+        low, high = sorted((luminance(bg), luminance(fg)))
+        assert (high + 0.05) / (low + 0.05) >= 4.5, (bg, fg)
 
 
 if __name__ == '__main__':
