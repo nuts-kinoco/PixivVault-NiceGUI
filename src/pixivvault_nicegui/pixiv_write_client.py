@@ -213,7 +213,7 @@ class WriteAccountChanged(WriteValidationError):
 
 def pixiv_failure_reason(error, default):
     """Return only fixed codes. Exceptions can contain private request details."""
-    from .acquisition_stop import stop_code
+    from .acquisition_stop import is_gate_lock_contention, stop_code
     from .managed_network_stop_gate import ManagedNetworkGateStorageError, ManagedNetworkStopped
     from .managed_network_stop_transport import StaleCredentialReader
 
@@ -225,6 +225,8 @@ def pixiv_failure_reason(error, default):
         return 'rate_limited'
     if isinstance(error, StaleCredentialReader):
         return 'pixiv_action_account_changed'
+    if is_gate_lock_contention(error):
+        return 'network_gate_busy'
     if isinstance(error, ManagedNetworkGateStorageError):
         return 'stop_state_unavailable'
     if isinstance(error, (AuthenticationMissing, CookieSourceRejected)):
