@@ -4018,6 +4018,21 @@ class ApplicationServices:
         from .legacy_capacity import LegacyCapacityService
         self.legacy_capacity=LegacyCapacityService(reader,cache)
 
+    def viewed_work_ids(self):
+        """Current discovery_view_history work IDs without SQLite reads on the UI loop."""
+        history = getattr(self, 'discovery', None) or getattr(self, 'learning', None)
+        state = getattr(history, 'library_history_state', None)
+        counts = getattr(history, 'view_history_counts', None) if state is None else state[0]
+        if counts is None:
+            return None, False
+        mode = bool(getattr(history, 'view_history_includes_legacy', False))
+        cached = getattr(self, '_viewed_work_ids_cache', None)
+        if cached is not None and cached[0] is counts and cached[1] == mode:
+            return cached[2], mode
+        ids = frozenset(work_id for work_id, count in counts.items() if count)
+        self._viewed_work_ids_cache = (counts, mode, ids)
+        return ids, mode
+
     def library_snapshot(self, *, base=None, history_cache=None) -> LibrarySnapshot:
         """Return the last successful immutable snapshot; never read SQLite on the UI loop."""
         require_verified_startup(self)
@@ -6103,7 +6118,8 @@ class ApplicationServices:
             scope.verify_current(self)
             yield scope
 
-    def dispatch_author_check(self, ledger, slot, cancellation, *, wait=True, authors=None, displayed_owner=None):
+    def dispatch_author_check(self, ledger, slot, cancellation, *, wait=True, authors=None, displayed_owner=None,
+                              on_batch_started=None, on_manual_complete=None):
         """One periodic / manual ☆ check: on the engine when provisioned, else the old queue handoff.
 
         The caller owns the scheduler dispatch reservation."""
@@ -6116,6 +6132,15 @@ class ApplicationServices:
                 display = {} if displayed_owner is None else {'displayed_owner': displayed_owner}
                 authors = source(ledger=ledger, **display)
                 ledger._sync_favourites(authors)
+        if (displayed_owner is not None and getattr(ledger, '_account_guard', False)
+                and hasattr(self, '_automation_scheduler_owner')):
+            try:
+                if ledger._bound_account() == displayed_owner.account_id:
+                    displayed_owner.verify_current()
+                    self._automation_scheduler_owner = displayed_owner
+                    self._automation_initial_schedule = None
+            except (AccountMismatch, OSError, RuntimeError, sqlite3.Error):
+                pass
         ownership = {} if displayed_owner is None else {'displayed_owner': displayed_owner}
         def checkpoint():
             from .job_service import JobCancelled
@@ -6127,7 +6152,9 @@ class ApplicationServices:
                 from .managed_scheduler import _dispatch_account, run_author_check
                 account = _dispatch_account(ledger)
                 return run_author_check(self, authors, cancellation=cancellation,
-                                        ledger=ledger, slot=slot, wait=wait, account_id=account, **ownership)
+                                        ledger=ledger, slot=slot, wait=wait, account_id=account,
+                                        on_batch_started=on_batch_started,
+                                        on_manual_complete=on_manual_complete, **ownership)
             from .managed_scheduler import submit_author_batch
             return submit_author_batch(self, authors, cancellation=cancellation,
                                        ledger=ledger, slot=slot, **ownership)

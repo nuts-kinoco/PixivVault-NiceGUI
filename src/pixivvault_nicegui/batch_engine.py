@@ -569,9 +569,20 @@ class BatchRunEngine:
                                           verified_bookmark_account=verified_bookmark_account,
                                           resume_from=resume_from, stamp_following=stamp_following)
             self._dispatch = dispatch
-            self._thread = Thread(target=self._execute, args=(handle, authors, preflight, on_finish, bookmarks),
-                                  name='pixivvault-batch', daemon=True)
-            self._thread.start()
+            try:
+                self._thread = Thread(target=self._execute, args=(handle, authors, preflight, on_finish, bookmarks),
+                                      name='pixivvault-batch', daemon=True)
+                self._thread.start()
+            except BaseException as error:
+                self._thread = None
+                self._dispatch = None
+                self._paused = False
+                self.state = 'failed'
+                try:
+                    self._set_run(handle, 'failed', type(error).__name__)
+                except Exception:
+                    pass
+                raise
             return handle
 
     def run(self, author_ids, *, kind='authors', origin='manual', target_type=None):
@@ -644,63 +655,64 @@ class BatchRunEngine:
             raise JobRequestPaused()
 
     def _execute(self, handle, authors, preflight=None, on_finish=None, bookmarks=None):
-        with request_scope(checkpoint=self._request_checkpoint, wait_checkpoint=self._request_wait_checkpoint,
-                           wait_for_save_gate=True):
-            self._execute_run(handle, authors, preflight, on_finish, bookmarks)
+        self._execute_run(handle, authors, preflight, on_finish, bookmarks)
 
     def _execute_run(self, handle, authors, preflight, on_finish, bookmarks):
         from .job_service import JobCancelled
         run_id = handle.run_id
         total = len(authors)
-        outcome, code = 'done', ''
+        outcome, code = 'failed', 'unexpected'
         author_account = handle.account_id
-        self._emit(handle, 'run_start', total=total)
         try:
-            if preflight is not None:
-                while True:
-                    self._check_state()
-                    try:
-                        self._wait_for_gate()
+            with request_scope(checkpoint=self._request_checkpoint, wait_checkpoint=self._request_wait_checkpoint,
+                               wait_for_save_gate=True):
+                self._emit(handle, 'run_start', total=total)
+                if preflight is not None:
+                    while True:
+                        self._check_state()
                         try:
-                            bookmarks = preflight()
-                        except Exception as error:
-                            self._check_stop(error)
+                            self._wait_for_gate()
+                            try:
+                                bookmarks = preflight()
+                            except Exception as error:
+                                self._check_stop(error)
+                                raise
+                            break
+                        except GateClosed as closed:
+                            self._pause_run(handle, closed.code)
+                            self._emit(handle, 'run_paused', reason=closed.code, index=0, total=total,
+                                       author_id=None)
+                for index, author_id in enumerate(authors, 1):
+                    self._current = None
+                    if index > 1:
+                        self._between_authors()
+                    while True:
+                        self._check_state()
+                        self._current = author_id
+                        try:
+                            if self.kind == 'bookmarks':
+                                self._process_bookmarks(handle, index, total, author_id, bookmarks)
+                            else:
+                                if author_account is None:
+                                    self._wait_for_gate()
+                                    try:
+                                        author_account = self.port.verified_author_account()
+                                    except Exception as error:
+                                        self._check_stop(error)
+                                        raise
+                                self._process_author(handle, index, total, author_id, author_account)
+                            break
+                        except GateClosed as closed:
+                            self._reset_author(handle, author_id)
+                            self._pause_run(handle, closed.code)
+                            self._emit(handle, 'run_paused', reason=closed.code, index=index, total=total,
+                                       author_id=author_id)
+                        except (RunStopped, JobCancelled, RunFailed, AccountMismatch):
                             raise
-                        break
-                    except GateClosed as closed:
-                        self._pause_run(handle, closed.code)
-                        self._emit(handle, 'run_paused', reason=closed.code, index=0, total=total,
-                                   author_id=None)
-            for index, author_id in enumerate(authors, 1):
-                self._current = None
-                if index > 1:
-                    self._between_authors()
-                while True:
-                    self._check_state()
-                    self._current = author_id
-                    try:
-                        if self.kind == 'bookmarks':
-                            self._process_bookmarks(handle, index, total, author_id, bookmarks)
-                        else:
-                            if author_account is None:
-                                self._wait_for_gate()
-                                try:
-                                    author_account = self.port.verified_author_account()
-                                except Exception as error:
-                                    self._check_stop(error)
-                                    raise
-                            self._process_author(handle, index, total, author_id, author_account)
-                        break
-                    except GateClosed as closed:
-                        self._reset_author(handle, author_id)
-                        self._pause_run(handle, closed.code)
-                        self._emit(handle, 'run_paused', reason=closed.code, index=index, total=total,
-                                   author_id=author_id)
-                    except (RunStopped, JobCancelled, RunFailed, AccountMismatch):
-                        raise
-                    except Exception as error:
-                        self._author_failed(handle, index, total, author_id, error)
-                        break
+                        except Exception as error:
+                            self._author_failed(handle, index, total, author_id, error)
+                            break
+                outcome, code = 'done', ''
         except (RunStopped, JobCancelled):
             outcome = 'interrupted' if self._profile_shutdown else 'stopped'
             self._close_author(handle, 'stopped', '')
@@ -729,8 +741,9 @@ class BatchRunEngine:
                         self._set_run(handle, outcome, code)
                     except BatchRunError:
                         pass
-                    self.state = outcome
-                    self._paused = False
+                    finally:
+                        self.state = outcome
+                        self._paused = False
                     end_event = dict(event='run_end', handle=handle, run_id=run_id,
                                      totals=dict(result.totals), outcome=outcome, error_code=code,
                                      total=total, elapsed=self._monotonic() - self._started)

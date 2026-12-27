@@ -810,6 +810,8 @@ class DemoShell:
             self._view_history_revision = revision
             if self.library is not None:
                 self.library.refresh_view_history()
+            if self.bookmarks_host is not None:
+                self.bookmarks_host.refresh_view_history()
 
     def sync_borrow(self):
         if self.closed or self.borrow_switch is None:return

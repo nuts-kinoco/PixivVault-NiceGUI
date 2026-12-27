@@ -459,6 +459,30 @@ class ManagedScheduler:
                 self._db.execute('ROLLBACK')
                 raise
 
+    def _record_manual_outcome(self, *, status: str, now: datetime | None = None,
+                               account_id=None) -> ScheduleState:
+        """Record a manual check outcome without altering next_due_utc or clearing crash recovery."""
+        if status not in {'queued', 'empty', 'stopped', 'error', 'saved'}:
+            raise ValueError('invalid manual schedule state')
+        stamp = _timestamp(now or datetime.now(timezone.utc))
+        with self._lock:
+            self._ensure_open()
+            self._require_owner(account_id)
+            self._db.execute('BEGIN IMMEDIATE')
+            try:
+                state = self.snapshot()
+                if state.last_status != 'interrupted':
+                    self._db.execute(
+                        'UPDATE schedule SET last_due_utc=?, last_status=? WHERE id=1',
+                        (stamp, status))
+                saved = self.snapshot()
+                self._db.execute('COMMIT')
+                return saved
+            except BaseException:
+                if self._db.in_transaction:
+                    self._db.execute('ROLLBACK')
+                raise
+
     def acknowledge_interrupted(self, *, expected_revision: int, owner: ScheduleOwner | None) -> ScheduleState:
         """Explicitly acknowledge ambiguous crash recovery without replaying it."""
         with self._history_transaction(owner):
@@ -1270,7 +1294,9 @@ def submit_author_batch(services, author_ids, *, cancellation: Event,
                     ledger.update_dispatch_progress(slot, accepted=accepted, deferred=deferred, account_id=bound)
         result = {'accepted': accepted, 'deferred': deferred, 'authors': len(verified_authors)}
         if ledger is not None:
-            ledger.finish_dispatch(slot, status='queued' if accepted else ('empty' if not deferred else 'queued'),
+            status = ('interrupted' if cancellation.is_set()
+                      else 'queued' if accepted else ('empty' if not deferred else 'queued'))
+            ledger.finish_dispatch(slot, status=status,
                                    accepted=accepted, deferred=deferred, account_id=bound)
         return result
     except Exception as exc:
@@ -1384,7 +1410,9 @@ def submit_author_media_batch(services, author_ids, *, cancellation, max_items=5
                     deferred_writer.resolve_deferred(aid,c.key)
                     ledger.update_dispatch_progress(slot,accepted=accepted,deferred=deferred, account_id=bound)
         if ledger is not None:
-            ledger.finish_dispatch(slot,status='queued' if accepted or deferred else 'empty',
+            status = ('interrupted' if cancellation.is_set()
+                      else ('queued' if accepted or deferred else 'empty'))
+            ledger.finish_dispatch(slot,status=status,
                                    accepted=accepted,deferred=deferred, account_id=bound)
         return dict(accepted=accepted,deferred=deferred,authors=len(authors))
     except Exception as exc:
@@ -1419,33 +1447,41 @@ class ManagedScheduleRunner:
         self._running = False
         self._startup_requested = False
         self._claim_active = False
+        self._manual_active = False
         self.display_state = None
         self.display_phase = 'waiting'
         self.display_failure = None
         self._display_outcome_slot = None
         self._dispatch_cancel = None
+        self._dispatch_stop_callback = None
 
     def is_dispatching(self) -> bool:
         """True while the owned runner is inside an author dispatch callback."""
         with self._state_lock:
             return bool(getattr(self, '_dispatching', False))
 
+    def is_dispatch_active(self) -> bool:
+        """True while either an automatic or manual periodic check is active."""
+        with self._state_lock:
+            return bool(self._claim_active or self._manual_active)
+
     def can_acknowledge(self) -> bool:
         """No currently running claim may be acknowledged as a crashed one."""
         with self._state_lock:
-            return not self._claim_active
+            return not (self._claim_active or self._manual_active)
 
     def acknowledge_interrupted(self, *, expected_revision: int, owner: ScheduleOwner | None) -> ScheduleState:
         # The same lock brackets claim+reservation and explicit recovery, so a
         # crash acknowledgement cannot race a claim that has not enqueued yet.
         with self._state_lock:
-            if self._claim_active:
+            if self._claim_active or self._manual_active:
                 raise ScheduleError('scheduler claim or dispatch is active')
             return self.ledger.acknowledge_interrupted(expected_revision=expected_revision, owner=owner)
 
     def _claim_reserved(self, now: datetime, *, startup: bool = False) -> str | None:
         with self._state_lock:
-            if self.stop_event.is_set() or home_verification.pending() or not self.can_dispatch():
+            if (self.stop_event.is_set() or self._manual_active
+                    or home_verification.pending() or not self.can_dispatch()):
                 return None
             self._claim_active = True
             try:
@@ -1457,15 +1493,78 @@ class ManagedScheduleRunner:
                 self._claim_active = False
             return slot
 
+    def begin_manual_dispatch(self) -> Event | None:
+        """Reserve the shared periodic check stop/status channel for a manual run."""
+        with self._state_lock:
+            if self.stop_event.is_set():
+                raise ScheduleError('application closing')
+            if self._claim_active or self._manual_active:
+                return None
+            self._manual_active = True
+            cancellation = self._dispatch_cancel = Event()
+            self._dispatch_stop_callback = None
+            self.display_phase = 'running'
+            try:
+                self.display_state = (self.ledger.snapshot(), False)
+            except (ScheduleError, sqlite3.Error):
+                pass
+            return cancellation
+
+    def attach_manual_stop(self, cancellation: Event, callback: Callable[[], None]) -> None:
+        """Bind a background run stop callback; invoke immediately if stop was already requested."""
+        with self._state_lock:
+            if self._dispatch_cancel is not cancellation:
+                return
+            self._dispatch_stop_callback = callback
+            already_stopped = cancellation.is_set() or self.stop_event.is_set()
+        if already_stopped:
+            try:
+                callback()
+            except Exception:
+                pass
+
+    def finish_manual_dispatch(self, cancellation: Event, *, outcome: str = 'waiting',
+                               slot: str | None = None, keep_failure: bool = False) -> None:
+        """Release the manual check reservation and publish its settled display state."""
+        with self._state_lock:
+            if self._dispatch_cancel is not cancellation:
+                return
+            if cancellation.is_set() and not self.stop_event.is_set() and outcome not in ('blocked', 'failed'):
+                outcome = 'stopped'
+            state = None
+            try:
+                state = self.ledger.snapshot()
+                self.display_state = (state, False)
+            except (ScheduleError, sqlite3.Error):
+                pass
+            self.display_phase = outcome
+            if state is not None and state.last_due_utc is not None:
+                self._display_outcome_slot = state.last_due_utc
+            if not keep_failure:
+                if outcome == 'failed':
+                    self.display_failure = ((state.last_due_utc if state is not None else None) or slot, 'failed')
+                elif outcome in ('waiting', 'stopped'):
+                    self.display_failure = None
+            self._dispatch_cancel = None
+            self._dispatch_stop_callback = None
+            self._manual_active = False
+            self._wake_event.set()
+
     def request_dispatch_stop(self) -> bool:
-        """Cancel only the accepted automatic dispatch, leaving its timer enabled."""
+        """Cancel only the accepted active periodic dispatch, leaving its timer enabled."""
         with self._state_lock:
             cancellation = self._dispatch_cancel
             if cancellation is None or cancellation.is_set():
                 return False
             cancellation.set()
             self.display_phase = 'stopping'
-            return True
+            callback = self._dispatch_stop_callback
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                pass
+        return True
 
     def _dispatch_slot(self, slot: str, *, claimed: bool = True, startup: bool = False) -> bool:
         from .acquisition_stop import stop_code
@@ -1586,7 +1685,8 @@ class ManagedScheduleRunner:
                         and capacity_available and self.ledger.has_deferred()
                         and not self.stop_event.is_set()):
                     with self._state_lock:
-                        if (not self._claim_active and not self.stop_event.is_set()
+                        if (not self._claim_active and not self._manual_active
+                                and not self.stop_event.is_set()
                                 and not home_verification.pending() and self.can_dispatch()):
                             self._claim_active = True
                             backlog_slot = f'backlog-{uuid4().hex}'
@@ -1617,8 +1717,14 @@ class ManagedScheduleRunner:
             self.stop_event.set()
             if self._dispatch_cancel is not None:
                 self._dispatch_cancel.set()
+            callback = self._dispatch_stop_callback
             self._wake_event.set()
             thread = self._thread
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                pass
         if thread is not None and thread is not current_thread():
             thread.join(timeout)
             if thread.is_alive():
@@ -1657,7 +1763,9 @@ class _BatchDispatch:
 
 def run_author_check(services, author_ids, *, cancellation: Event, ledger: ManagedScheduler | None = None,
                      slot: str | None = None, poll: float = 0.5, wait: bool = True,
-                     account_id: str, displayed_owner: ScheduleOwner | None = None) -> dict[str, int]:
+                     account_id: str, displayed_owner: ScheduleOwner | None = None,
+                     on_batch_started: Callable[[Callable[[], None]], None] | None = None,
+                     on_manual_complete: Callable[..., None] | None = None) -> dict[str, int]:
     """The periodic check on the author batch engine (original scheduler.py:182 `_run_check`).
 
     Every star author (no 128 limit), differential, both media, stamped on completion, behind the
@@ -1692,24 +1800,65 @@ def run_author_check(services, author_ids, *, cancellation: Event, ledger: Manag
                     raise
         return accepted
 
+    def record_manual_schedule(status):
+        if ledger is None:
+            return
+        try:
+            ledger._record_manual_outcome(status=status, account_id=bound)
+        except (ScheduleError, sqlite3.Error):
+            if not services.closing:
+                raise
+
     result = None
+
+    manual_completed = False
+    def complete_manual(*, outcome: str, keep_failure: bool = False) -> None:
+        nonlocal manual_completed
+        if manual_completed or on_manual_complete is None:
+            return
+        manual_completed = True
+        on_manual_complete(outcome=outcome, keep_failure=keep_failure)
 
     def finished(own_result):
         nonlocal result
-        require_same_account(account, own_result.handle.account_id)
-        result = own_result
-        if not wait:
-            persist_outcome(result.state, result.error_code, result.totals)
+        outcome = 'failed'
+        keep_failure = False
+        try:
+            require_same_account(account, own_result.handle.account_id)
+            result = own_result
+            if not wait:
+                accepted = persist_outcome(result.state, result.error_code, result.totals)
+                if result.error_code == AccountMismatch.code:
+                    outcome = 'waiting'
+                    keep_failure = True
+                elif result.state in ('stopped', 'paused', 'interrupted') or cancellation.is_set():
+                    record_manual_schedule('stopped')
+                    outcome = 'stopped'
+                elif result.state == 'done':
+                    record_manual_schedule('queued' if accepted else 'empty')
+                    outcome = 'waiting'
+                else:
+                    record_manual_schedule('error')
+                    outcome = 'failed'
+        except BaseException:
+            outcome = 'failed'
+            keep_failure = False
+            raise
+        finally:
+            if not wait:
+                complete_manual(outcome=outcome, keep_failure=keep_failure)
 
     try:
         if not ids:
             if ledger is not None:
                 ledger.finish_dispatch(slot, status='empty', accepted=0, deferred=0, account_id=bound)
+                if not wait:
+                    record_manual_schedule('empty')
             return {'accepted': 0, 'deferred': 0, 'authors': 0}
         if engine.active:
             if ledger is not None:
                 ledger.finish_dispatch(slot, status='empty', accepted=0, deferred=0, error_code='run_active', account_id=bound)
-            return {'accepted': 0, 'deferred': 0, 'authors': 0}
+            return {'accepted': 0, 'deferred': 0, 'authors': 0, 'skipped_active': True}
         _require_managed_network_allowed(services, wait_for_contention=True)
         dispatch = {} if ledger is None else {'dispatch': _BatchDispatch(ledger, slot, account, bound)}
         # The owned dispatch row is already reserved. Do not hold the following
@@ -1725,6 +1874,8 @@ def run_author_check(services, author_ids, *, cancellation: Event, ledger: Manag
         raise
     if not wait:
         # 「今すぐチェック」: the run goes on in the background; progress is on the download screen.
+        if on_batch_started is not None:
+            on_batch_started(lambda: engine._stop_run(handle))
         return {'accepted': 0, 'deferred': 0, 'authors': len(ids), 'started': True}
     paused = ''
     while not engine.join(poll, handle=handle):

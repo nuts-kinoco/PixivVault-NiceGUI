@@ -69,6 +69,8 @@ class BookmarkState:
         page_size: int = 50,
         *,
         known_artworks: Iterable[Artwork] = (),
+        viewed_ids: Iterable[str] | None = None,
+        viewed_authoritative: bool = False,
     ) -> None:
         if type(page_size) is not int or page_size < 1:
             raise ValueError("page_size must be a positive integer")
@@ -76,6 +78,8 @@ class BookmarkState:
         self._local = self._unique(local)
         self._remote = None if cached_remote is None else self._unique(cached_remote)
         self._known = self._unique(known_artworks)
+        self._viewed_ids: frozenset[str] | None = None if viewed_ids is None else frozenset(viewed_ids)
+        self._viewed_authoritative = bool(viewed_authoritative)
         self.selected_ids: set[str] = set()
         self.shown_count = page_size
         self.query = ""
@@ -94,6 +98,8 @@ class BookmarkState:
             tuple[Artwork, ...],
             tuple[Artwork, ...] | None,
             tuple[Artwork, ...],
+            frozenset[str] | None,
+            bool,
             tuple[BookmarkCard, ...],
             frozenset[str],
         ] | None = None
@@ -123,8 +129,9 @@ class BookmarkState:
     def _items_and_ids(self) -> tuple[tuple[BookmarkCard, ...], frozenset[str]]:
         cache = self._items_cache
         if (cache is not None and cache[0] is self._local
-                and cache[1] is self._remote and cache[2] is self._known):
-            return cache[3], cache[4]
+                and cache[1] is self._remote and cache[2] is self._known
+                and cache[3] == self._viewed_ids and cache[4] == self._viewed_authoritative):
+            return cache[5], cache[6]
         # Original _merge_bookmarks iterates remote only; local marks downloaded.
         remote = self._remote or ()
         if not remote:
@@ -133,6 +140,8 @@ class BookmarkState:
         else:
             local = {item.work_id: item for item in self._local} if self._local else {}
             known = {item.work_id: item for item in self._known} if self._known else {}
+            viewed_ids = self._viewed_ids
+            authoritative = self._viewed_authoritative
             cards = []
             ids = []
             for item in remote:
@@ -141,19 +150,28 @@ class BookmarkState:
                 local_item = local.get(wid)
                 downloaded = local_item is not None
                 artwork = local_item if downloaded else item
+                source = known.get(wid) if known else None
                 # UI IDs already namespace novels as novel:<id>. This enriches
                 # metadata only; remote membership and the local DL flag stay put.
                 if artwork.bookmark_count is None:
-                    source = known.get(wid) if known else None
                     count = source.bookmark_count if source is not None else None
                     if count is None:
                         count = item.bookmark_count
                     if count is not None:
                         artwork = replace(artwork, bookmark_count=count)
+                if viewed_ids is not None:
+                    viewed = (wid in viewed_ids) if authoritative else (True if wid in viewed_ids else artwork.viewed)
+                elif artwork.viewed is None and source is not None:
+                    viewed = source.viewed
+                else:
+                    viewed = artwork.viewed
+                if artwork.viewed is not viewed:
+                    artwork = replace(artwork, viewed=viewed)
                 cards.append(BookmarkCard(artwork, downloaded))
             result = tuple(cards)
             item_ids = frozenset(ids)
-        self._items_cache = (self._local, self._remote, self._known, result, item_ids)
+        self._items_cache = (self._local, self._remote, self._known,
+                             self._viewed_ids, self._viewed_authoritative, result, item_ids)
         self._search_texts_cache = None
         self._normalized_tags_cache = None
         self._matched_cache = None
@@ -423,6 +441,17 @@ class BookmarkState:
         if self.closed:
             return False
         self._known = self._unique(known_artworks)
+        return True
+
+    def set_view_history(self, viewed_ids: Iterable[str] | None, *, authoritative: bool = False) -> bool:
+        if self.closed:
+            return False
+        new_ids = None if viewed_ids is None else frozenset(viewed_ids)
+        new_auth = bool(authoritative)
+        if new_ids == self._viewed_ids and new_auth == self._viewed_authoritative:
+            return False
+        self._viewed_ids = new_ids
+        self._viewed_authoritative = new_auth
         return True
 
     def revisit(self, active: bool) -> None:

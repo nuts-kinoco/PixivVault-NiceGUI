@@ -21,7 +21,7 @@ from .action_controls import notify_action, outlined_input, outlined_select, pri
 STATUS_LABELS = {
     'never': '未実行', 'saved': '完了', 'queued': '受付済み', 'running': '実行中',
     'deferred': '保留', 'failed': '失敗', 'error': 'エラー', 'empty': '対象なし',
-    'partial': '一部完了', 'unknown': '不明', 'interrupted': '中断',
+    'partial': '一部完了', 'unknown': '不明', 'interrupted': '中断', 'stopped': '停止',
 }
 FAILED_STATUSES = {'failed', 'error', 'interrupted'}
 _UNSET = object()
@@ -72,6 +72,7 @@ class SchedulerView:
         self._status_label = None
         self._status_error = False
         self._hosted_next = None
+        self._automation_running = False
         with ui.column().classes('pv-scheduler-view w-full gap-2').props('data-testid=scheduler-view') as self.root:
             ui.label('お気に入り作者の定期チェック').classes('pv-library-heading pv-serif-heading')
             ui.label('☆を付けた作者全員をチェックします（☆はダウンロード画面で変更できます）。'
@@ -159,6 +160,8 @@ class SchedulerView:
 
     def update_automation_controls(self, state, running, *, next_display=_UNSET):
         show_live = bool(running)
+        was_running = self._automation_running
+        self._automation_running = show_live
         self.automation_status.set_text(state if show_live else '')
         self.automation_status.set_visibility(show_live)
         runner = getattr(self.services, 'managed_schedule_runner', None)
@@ -167,6 +170,13 @@ class SchedulerView:
             self._hosted_next = next_display
         if self.hosted:
             self._render_status()
+            if was_running and not show_live and self._detail_active and not self.closed and self._startup_preferences is None:
+                try:
+                    asyncio.get_running_loop()
+                except RuntimeError:
+                    pass
+                else:
+                    self._schedule_refresh()
 
     def _render_status(self):
         if self._status_label is None:
@@ -826,18 +836,44 @@ class SchedulerView:
         if self._settings_dirty:
             self._show_notice(self.action_notice, '未保存の設定があります。保存または破棄してからチェックしてください')
             return
+        runner = getattr(self.services, 'managed_schedule_runner', None)
+        manual_runner = runner if (runner is not None and callable(getattr(runner, 'begin_manual_dispatch', None))) else None
+        cancellation = None
+        handed_off = False
+        ledger = self.services.managed_scheduler
+        if manual_runner is not None:
+            try:
+                cancellation = manual_runner.begin_manual_dispatch()
+            except Exception as error:
+                self._show_notice(self.action_notice, check_failure_message(error), error=True)
+                return
+            if cancellation is None:
+                self._show_notice(self.action_notice, '定期チェックを実行中です。完了または停止後にもう一度操作してください')
+                return
+        else:
+            cancellation = self.services._scheduler_cancel_event
         self._busy = True
         self._show_notice(self.action_notice, '作者一覧を確認中です。受付件数を集計しています…')
         self.run_button.set_enabled(False)
         self.save_button.set_enabled(False)
+        if self.hosted and manual_runner is not None:
+            self.update_automation_controls('実行中', True)
+        slot = f'manual-{uuid4().hex}'
         try:
             from ..managed_scheduler import reserve_scheduler_dispatch, submit_author_batch
-            ledger = self.services.managed_scheduler
-            slot = f'manual-{uuid4().hex}'
             guarded = getattr(ledger, '_account_guard', False)
             owner = self._settings_owner
             if guarded:
                 self._verify_result(owner)
+
+            def on_batch_started(stop_callback):
+                if manual_runner is not None:
+                    manual_runner.attach_manual_stop(cancellation, stop_callback)
+
+            def on_manual_complete(*, outcome='waiting', keep_failure=False):
+                if manual_runner is not None:
+                    manual_runner.finish_manual_dispatch(
+                        cancellation, outcome=outcome, slot=slot, keep_failure=keep_failure)
 
             def submit():
                 with reserve_scheduler_dispatch(self.services):
@@ -848,25 +884,45 @@ class SchedulerView:
                     dispatch = getattr(self.services, 'dispatch_author_check', None)
                     displayed = {} if owner is None else {'displayed_owner': owner}
                     if dispatch is not None:
-                        return dispatch(ledger, slot, self.services._scheduler_cancel_event, wait=False, **displayed)
+                        return dispatch(ledger, slot, cancellation, wait=False,
+                                        on_batch_started=on_batch_started,
+                                        on_manual_complete=on_manual_complete, **displayed)
                     source = getattr(self.services, 'scheduler_favourite_authors', None)
                     authors = source() if source is not None else ledger.favourites()
                     if source is not None:
                         ledger._sync_favourites(authors)
                     return submit_author_batch(self.services, authors,
-                                               cancellation=self.services._scheduler_cancel_event,
+                                               cancellation=cancellation,
                                                ledger=ledger, slot=slot, **displayed)
             result = await asyncio.to_thread(submit)
+            handed_off = bool(result.get('started'))
+            if not handed_off:
+                if (not result.get('skipped_active') and hasattr(ledger, '_record_manual_outcome')
+                        and getattr(self.services, 'batch_runs', None) is None):
+                    bound = ledger._bound_account() if hasattr(ledger, '_bound_account') else None
+                    manual_status = ('stopped' if cancellation.is_set()
+                                     else 'queued' if result.get('accepted') else 'empty')
+                    ledger._record_manual_outcome(status=manual_status, account_id=bound)
+                if manual_runner is not None:
+                    outcome = 'stopped' if cancellation.is_set() else 'waiting'
+                    manual_runner.finish_manual_dispatch(cancellation, outcome=outcome, slot=slot)
             if self.closed:
                 return
             if guarded:
                 self._verify_result(owner)
-            if result.get('started'):
+            if handed_off:
                 self._show_notice(self.action_notice, f'☆作者 {result["authors"]}人のチェックを始めました。進捗はダウンロード画面で確認できます')
-            elif not self.closed:
+                self._schedule_refresh()
+            elif cancellation.is_set():
+                self._show_notice(self.action_notice, '定期チェックの停止を受け付けました')
+                if self.hosted and manual_runner is not None:
+                    self.update_automation_controls('停止しました', False)
+                self._schedule_refresh()
+            else:
                 self._show_notice(self.action_notice,
                     f'受付 {result["accepted"]}件、保留 {result["deferred"]}件。保存結果はキューで確認してください')
-            if not self.closed and not result.get('started'):
+                if self.hosted and manual_runner is not None:
+                    self.update_automation_controls('予定待ち', False)
                 self.history_label.set_visibility(True)
                 self._show_notice(self.history_label,
                     f'今回のチェック: 受付 {result["accepted"]}件 / 保留 {result["deferred"]}件 / 保存結果を確認中')
@@ -876,9 +932,38 @@ class SchedulerView:
                 # the UI only needs a background history refresh.
                 self._schedule_refresh()
         except Exception as error:
+            from ..acquisition_stop import stop_code
+            from ..job_service import JobCancelled
+            from ..managed_network_stop_gate import ManagedNetworkStopped
+            cancelled_by_user = isinstance(error, JobCancelled) and cancellation.is_set()
+            account_error = isinstance(error, (ScheduleAccountError, AccountMismatch))
+            if not handed_off:
+                if not account_error and hasattr(ledger, '_record_manual_outcome'):
+                    try:
+                        bound = ledger._bound_account() if hasattr(ledger, '_bound_account') else None
+                        if not (getattr(ledger, '_account_guard', False) and bound is None):
+                            ledger._record_manual_outcome(
+                                status='stopped' if cancelled_by_user else 'error', account_id=bound)
+                    except (ScheduleAccountError, AccountMismatch, OSError, sqlite3.Error):
+                        pass
+                if manual_runner is not None:
+                    outcome = ('stopped' if cancelled_by_user
+                               else 'waiting' if account_error
+                               else 'blocked' if (isinstance(error, ManagedNetworkStopped)
+                                                  or stop_code(error) in ('verification_pending', 'retry_pending')
+                                                  or getattr(error, 'process_rate_stopped', False))
+                               else 'failed')
+                    manual_runner.finish_manual_dispatch(
+                        cancellation, outcome=outcome, slot=slot, keep_failure=account_error)
             if not self.closed:
-                self._show_account(ledger)
-                self._show_notice(self.action_notice, check_failure_message(error), error=True)
+                if self.hosted and manual_runner is not None and not handed_off:
+                    self.update_automation_controls('停止しました' if cancelled_by_user else '予定待ち', False)
+                if cancelled_by_user:
+                    self._show_notice(self.action_notice, '定期チェックの停止を受け付けました')
+                    self._schedule_refresh()
+                else:
+                    self._show_account(ledger)
+                    self._show_notice(self.action_notice, check_failure_message(error), error=True)
         finally:
             self._finish_action()
 
