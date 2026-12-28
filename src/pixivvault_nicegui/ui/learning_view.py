@@ -10,6 +10,7 @@ from collections import OrderedDict
 from concurrent.futures import Future
 from datetime import datetime
 from uuid import uuid4
+from ..crash_evidence import record_startup_phase
 from .artwork_status import DETAIL_UNCONFIRMED, RETAINED_SAVE_NOTICE
 from ..account_scope import AccountMismatch, AccountScope, observed_account
 from ..retained_save import RetainedAlreadySaved
@@ -1321,6 +1322,9 @@ class LearningView:
         was_active = self.active
         self.active = bool(active) and not self.state.closed
         self._discovery_open_requested = self.active and discovery_requested
+        if (self._discovery_open_requested and self.discovery is not None
+                and not getattr(self, '_initial_done', False)):
+            record_startup_phase('learning_requested')
         self.root.props(f"data-active={'true' if self.active else 'false'}")
         self.root.set_visibility(self.active)
         if not self.active:
@@ -2705,22 +2709,33 @@ class LearningView:
         try:
             if not self._initial_current(epoch,scope):
                 return
+            record_startup_phase('learning_fetch_begin')
             result=await self.discovery.initialize_once(getattr(self.services,'refresh_discovery_context',None),
                     is_current=lambda:self._initial_current(epoch,scope))
-            if not self._initial_current(epoch,scope) or result is None:return
+            if not self._initial_current(epoch,scope) or result is None:
+                record_startup_phase('learning_initial_interrupted')
+                return
             self._initial_done=True
             self._refill.arm(self._refill_clock())
             self._refill.active=self.active
             self._refill.last_failed=bool(result.failed)
             batch,records=await self.discovery.refill_snapshot()
-            if not self._initial_current(epoch,scope):return
-            self._append_refill(batch,records,self._refill_epoch)
+            if not self._initial_current(epoch,scope):
+                record_startup_phase('learning_initial_interrupted')
+                return
+            artworks = getattr(batch, 'artworks', None)
+            record_startup_phase('learning_fetch_end', count=len(artworks) if type(artworks) is tuple else None)
+            record_startup_phase('learning_apply_begin')
+            added = self._append_refill(batch,records,self._refill_epoch)
             if self.state.current_artwork is None:
                 self.refresh()
             else:self._kick_candidate_refill()
+            record_startup_phase('learning_apply_end', count=added)
         except asyncio.CancelledError:
+            record_startup_phase('learning_initial_interrupted')
             raise
         except Exception as error:
+            record_startup_phase('learning_initial_interrupted')
             if self._initial_current(epoch,scope):
                 self._remember_stop(error)
                 self._initial_done=True

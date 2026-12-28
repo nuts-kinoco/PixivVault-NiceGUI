@@ -7,6 +7,7 @@ from dataclasses import replace
 import sqlite3
 import traceback
 from threading import Event
+from .crash_evidence import record_startup_phase
 from .saved_media_guard import MediaVerificationState
 
 from .managed_network_stop_startup import retry_startup_lock, startup_lock_deadline
@@ -116,12 +117,19 @@ class NativeMediaStartup:
             from .shared_events import emit_shared
             emit_shared(services, '保存データを確認できませんでした。保存先を確認して再起動してください。', level='error')
 
+    @staticmethod
+    def _record_library_snapshot(services, stage):
+        snapshot = getattr(services, 'library', None)
+        works = getattr(snapshot, 'works', None)
+        record_startup_phase(stage, count=len(works) if type(works) is tuple else None)
+
     async def _recover(self, services):
         bg_factories = ()
         deferred_ids = ()
         try:
             if services.closing:
                 return
+            record_startup_phase('media_start')
             writer = getattr(services, 'managed_downloads', None)
             if writer is not None:
                 writer._media_verification = self.media_verification
@@ -134,6 +142,7 @@ class NativeMediaStartup:
             for result in results:
                 if isinstance(result, BaseException):
                     raise result
+            record_startup_phase('library_first_begin')
             startup_refresh = getattr(services, 'refresh_library_snapshot_startup', None)
             if callable(startup_refresh):
                 priority_ids, deferred_ids = await startup_refresh(priority_limit=self.priority_limit)
@@ -143,6 +152,7 @@ class NativeMediaStartup:
                 await services.refresh_library_snapshot()
             if services.closing:
                 return
+            self._record_library_snapshot(services, 'library_first_published')
             self.media_verification.finish_initialization()
             schedule_unread = getattr(services, 'schedule_unread_initialization', None)
             if callable(schedule_unread):
@@ -158,14 +168,17 @@ class NativeMediaStartup:
                     self._run_background(services, deferred_ids, bg_factories))
             elif self._stop_background.is_set() or services.closing:
                 self.background_cancelled = True
+                record_startup_phase('media_initial_interrupted')
                 self._fail_background(services)
             else:
                 self.background_done = True
+                self._record_library_snapshot(services, 'library_final_reused')
                 notify = getattr(services, '_log_managed_unreadable', None)
                 if callable(notify):
                     notify()
         except Exception as error:
             # Never promote a partially verified library or enable dependent actions.
+            record_startup_phase('media_initial_interrupted')
             self._failure_reason = self._check_failure_reason(error, 'priority_failed')
             self.media_verification.fail()
             self.failed = True
@@ -177,6 +190,7 @@ class NativeMediaStartup:
     async def _run_background(self, services, deferred_ids, bg_factories):
         stop_check = lambda: self._stop_background.is_set() or services.closing
         failure_reason = 'background_failed'
+        record_startup_phase('background_begin', count=len(deferred_ids))
         try:
             if deferred_ids:
                 chunk_size = max(1, int(self.chunk_size))
@@ -221,18 +235,26 @@ class NativeMediaStartup:
             finish_retained = getattr(services, 'finish_retained_artwork_startup', None)
             retained_finished = (not stop_check() and callable(finish_retained)
                                  and await asyncio.to_thread(finish_retained))
+            if not stop_check():
+                record_startup_phase('background_verified', count=self.background_verified_count)
             if (deferred_ids or retained_finished) and not stop_check():
                 try:
+                    record_startup_phase('library_final_begin')
                     await services.refresh_library_snapshot()
                 except RuntimeError:
                     if stop_check():
                         self.background_cancelled = True
                         return
                     raise
+                if not stop_check():
+                    self._record_library_snapshot(services, 'library_final_published')
+            elif not stop_check():
+                self._record_library_snapshot(services, 'library_final_reused')
             if stop_check():
                 self.background_cancelled = True
                 return
             self.background_done = True
+            record_startup_phase('background_ready', count=self.background_verified_count)
             notify = getattr(services, '_log_managed_unreadable', None)
             if callable(notify):
                 notify()
@@ -257,6 +279,7 @@ class NativeMediaStartup:
                 self.background_failed = True
         finally:
             if self.background_failed or self.background_cancelled:
+                record_startup_phase('background_interrupted', count=self.background_verified_count)
                 self._fail_background(services)
             writer = getattr(services, 'managed_downloads', None)
             flush = getattr(writer, 'flush_verify_cache', None)
@@ -272,6 +295,9 @@ class NativeMediaStartup:
                     await asyncio.to_thread(u_flush)
                 except Exception:
                     pass
+
+            if self.background_done and not (self.background_failed or self.background_cancelled):
+                record_startup_phase('background_drained', count=self.background_verified_count)
 
     async def drain(self, *, include_background: bool = False):
         if self.task is not None:

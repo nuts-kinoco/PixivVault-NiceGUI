@@ -10,6 +10,7 @@ from dataclasses import replace
 from logging import getLogger
 from time import monotonic
 from uuid import uuid4
+from ..crash_evidence import record_startup_phase
 from .view_lifetime import register_view_cleanup, save_generation_retired
 
 from nicegui import ui
@@ -2187,6 +2188,12 @@ class LibraryView(ViewerController):
         self.empty.set_visibility(not visible)
         self.empty_clear.set_visibility(bool(not visible and self.state.total_author_count and not self.pixiv_loading and not self.pixiv_error))
         self.author_more_button.set_visibility(self.state.has_more_authors)
+        startup = getattr(self.services, 'media_startup', None)
+        if (self.navigation_view == 'downloaded' and self.search_scope == 'library'
+                and getattr(startup, 'ready', False)):
+            record_startup_phase('library_grid_final' if getattr(startup, 'background_done', False)
+                                 else 'library_grid_early',
+                                 count=len(self.state.snapshot.works), authors=total, visible=len(visible))
 
     def clear_empty_conditions(self) -> None:
         if not self._filters_editable():

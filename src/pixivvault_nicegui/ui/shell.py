@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 from nicegui import app, ui
 
+from ..crash_evidence import record_startup_phase
 from .management_dialog import dismiss_focus_js, install_focus_recovery, managed_dialog
 
 from ..account_scope import AccountMismatch, AccountScope, observed_account
@@ -309,6 +310,7 @@ class DemoShell:
             return
         if getattr(self._startup, 'background_done', True):
             self._startup_notice.delete()
+            record_startup_phase('startup_notice_cleared')
         else:
             self._startup_notice.set_text('保存作品とうごイラを確認中です。')
         self._cookie_help.set_text(self._cookie_banner_text())
@@ -372,6 +374,7 @@ class DemoShell:
                 self._show_startup_tab('download')
             return
         self._startup_notice.delete()
+        record_startup_phase('startup_notice_cleared')
         DemoShell._sync_startup_preferences(self)
         for view in (getattr(self, 'library', None), getattr(self, 'bookmarks_host', None)):
             refresh = getattr(view, 'reload', None)
