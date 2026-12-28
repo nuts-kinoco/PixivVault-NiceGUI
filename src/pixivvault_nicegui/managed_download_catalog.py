@@ -23,6 +23,7 @@ from .pixiv_read_client import IMAGE_LIMIT
 _ID = re.compile(r"[1-9][0-9]{0,19}\Z")
 _SHA = re.compile(r"[a-f0-9]{64}\Z")
 _PATH = re.compile(r"(?:outputs|generations|author-zip)/work-([1-9][0-9]{0,19})-[a-f0-9]{32}/receipt\.json\Z")
+_CONTROL_RECEIPT_TEXT = re.compile(r'[\x00-\x1f\x7f]')
 _DECODE = BoundedSemaphore(2)
 _CACHE_LIMIT = 32 * 1024 * 1024
 _MAX_SOURCE = IMAGE_LIMIT
@@ -64,10 +65,10 @@ def _receipt(relative, receipt, digest):
         raise ValueError("receipt path identity mismatch")
     for key, limit in (("title", 256), ("author_name", 256), ("created_at", 128), ("saved_at", 64)):
         value = receipt[key]
-        if type(value) is not str or len(value) > limit or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        if type(value) is not str or len(value) > limit or _CONTROL_RECEIPT_TEXT.search(value):
             raise ValueError("invalid receipt string")
     if type(receipt["tags"]) is not list or len(receipt["tags"]) > 100 or any(
-        type(tag) is not str or len(tag) > 128 or any(ord(c) < 32 or ord(c) == 127 for c in tag)
+        type(tag) is not str or len(tag) > 128 or _CONTROL_RECEIPT_TEXT.search(tag)
         for tag in receipt["tags"]
     ):
         raise ValueError("invalid tags")

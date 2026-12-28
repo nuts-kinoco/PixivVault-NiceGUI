@@ -33,6 +33,7 @@ LEDGER = 'author-storage'
 _STAGE_RECORD = re.compile(r'[a-f0-9]{32}\.stage\Z')
 # New stages can be attributed by file ID; previous unlabeled .part files
 # are never swept. Leave a short recovery window in case an OS handle remains.
+_CONTROL_FILENAME = re.compile(r'[\x00-\x1f]')
 _ZIP_REPLACE_BUDGET = 0.75
 _STAGE_STALE_NS = 60 * 60 * 1_000_000_000
 _ID = re.compile(r'[1-9][0-9]{0,19}\Z')
@@ -51,7 +52,7 @@ def _archive_witness_key(name):
 
 def _component(name):
     if (not name or name.endswith((' ', '.')) or _INVALID_FILENAME.search(name)
-            or any(ord(ch) < 32 for ch in name) or PureWindowsPath(name).name != name
+            or _CONTROL_FILENAME.search(name) or PureWindowsPath(name).name != name
             or re.fullmatch(r'(?i)(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?', name)):
         raise ValueError('unsafe output name')
     return name

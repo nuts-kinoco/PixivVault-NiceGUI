@@ -212,6 +212,26 @@ class ManagedReceiptSnapshot:
     unreadable: tuple[UnreadableManagedWork, ...] = ()
 
 
+def _startup_listing_pages(generations, rows, before, legacy_before):
+    active = before['entries']
+    legacy_excluded = legacy_before['exclusions'] if legacy_before is not None else {}
+    pages, tokens = {}, {}
+    empty_token = None
+    for _, receipt, _ in rows:
+        wid = receipt['work_id']
+        hidden = _stand_in_pages(receipt)
+        exclusions = before['exclusions'].get(wid, {})
+        pages[wid] = tuple(n for n in range(receipt['page_count']) if n not in hidden
+                           and str(n) not in exclusions and f"{wid}:{n+1}" not in legacy_excluded)
+        if wid in active or exclusions:
+            tokens[wid] = generations._work_token(before, wid)
+        else:
+            if empty_token is None:
+                empty_token = generations._work_token(before, wid)
+            tokens[wid] = empty_token
+    return pages, tokens
+
+
 def _discover_archives(storage, active, verification, *, listing=False):
     rows = storage.discover(active)
     if listing:
@@ -1247,21 +1267,7 @@ class ManagedPixivDownloads:
             if self.author_storage and discover_archives:
                 rows.extend(_discover_archives(self.author_storage, active, verification, listing=True))
             rows_tuple = tuple(rows)
-            legacy_excluded = legacy_before['exclusions'] if legacy_before is not None else {}
-            pages, tokens = {}, {}
-            empty_token = None
-            for _, receipt, _ in rows_tuple:
-                wid = receipt['work_id']
-                hidden = _stand_in_pages(receipt)
-                exclusions = before['exclusions'].get(wid, {})
-                pages[wid] = tuple(n for n in range(receipt['page_count']) if n not in hidden
-                                   and str(n) not in exclusions and f"{wid}:{n+1}" not in legacy_excluded)
-                if wid in active or exclusions:
-                    tokens[wid] = self._generations._work_token(before, wid)
-                else:
-                    if empty_token is None:
-                        empty_token = self._generations._work_token(before, wid)
-                    tokens[wid] = empty_token
+            pages, tokens = _startup_listing_pages(self._generations, rows_tuple, before, legacy_before)
             unreadable_sorted = tuple(sorted(unreadable, key=lambda item: item.work_id))
             snapshot = ManagedReceiptSnapshot(
                 rows_tuple, MappingProxyType(pages), MappingProxyType(tokens),
@@ -1271,6 +1277,29 @@ class ManagedPixivDownloads:
                 observer(snapshot.unreadable, not deferred_ids)
             return snapshot, tuple(wid for wid in priority_ids if wid not in unreadable_ids), tuple(deferred_ids)
         raise ManagedDownloadError('managed catalog snapshot changed')
+
+    def add_startup_external_listings(self, snapshot, *, reserved_work_ids):
+        """Add only current-root filename metadata to the verified startup snapshot."""
+        if self.closed or not self.author_storage:
+            return snapshot
+        before = self._generations.state_snapshot()
+        if before['revision'] != snapshot.revision:
+            return snapshot
+        legacy = self.legacy_quarantine
+        legacy_before = legacy.state(verify_outputs=False) if legacy is not None else None
+        from .saved_media_guard import verification_state
+        rows = _discover_archives(self.author_storage, before['entries'].keys() | reserved_work_ids,
+                                  verification_state(self), listing=True)
+        if (not rows or self.closed or self._generations.state_snapshot()['revision'] != before['revision']
+                or (legacy_before is not None
+                    and legacy.state(verify_outputs=False)['revision'] != legacy_before['revision'])):
+            return snapshot
+        pages, tokens = _startup_listing_pages(self._generations, rows, before, legacy_before)
+        return ManagedReceiptSnapshot(
+            snapshot.receipts + rows,
+            MappingProxyType(dict(snapshot.source_pages) | pages),
+            MappingProxyType(dict(snapshot.work_tokens) | tokens),
+            snapshot.revision, snapshot.unreadable)
 
     def _invalidate_disk_verify_entry(self, relative: str | None) -> None:
         if type(relative) is not str:

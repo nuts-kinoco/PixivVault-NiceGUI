@@ -289,6 +289,17 @@ class NativeSavedArtworks:
                     unavailable += 1
             self.unavailable_count = unavailable
             self.startup_unreadable = tuple(item for _, snapshot in sources for item in snapshot.unreadable)
+            if active_writer is not None and not unavailable:
+                # Filename-only current-root entries need not wait for media
+                # checks. Preserve every managed ID (including deferred or
+                # damaged history) rather than let a loose file shadow it.
+                reserved = set(pending)
+                for _, snapshot in sources:
+                    reserved.update(snapshot.source_pages)
+                    reserved.update(item.work_id for item in snapshot.unreadable)
+                owner, snapshot = sources[0]
+                sources[0] = owner, owner.add_startup_external_listings(
+                    snapshot, reserved_work_ids=reserved)
             self._startup_sources = tuple(sources)
             self._startup_work = pending
             self._historical_candidates = {}
