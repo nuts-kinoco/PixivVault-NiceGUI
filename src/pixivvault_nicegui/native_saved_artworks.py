@@ -474,7 +474,7 @@ class NativeSavedArtworks:
                                     and external[0] == relative and reader._generations.current(work_id) is None)
                     # Compare the verified receipt with the proofs of the same
                     # listing. The listing itself has no pixel sizes or hashes.
-                    if archive_only and external[2] == digest:
+                    if archive_only and len(external) > 2 and external[2] == digest:
                         binding = getattr(storage, 'external_bindings', {}).get((author_id, digest))
                         if binding is not None:
                             external = (relative, binding.checked_receipt(external[1]), digest)
