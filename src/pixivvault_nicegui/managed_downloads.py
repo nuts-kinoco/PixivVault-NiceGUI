@@ -212,8 +212,21 @@ class ManagedReceiptSnapshot:
     unreadable: tuple[UnreadableManagedWork, ...] = ()
 
 
-def _discover_archives(storage, active, verification):
+def _discover_archives(storage, active, verification, *, listing=False):
     rows = storage.discover(active)
+    if listing:
+        if verification is not None:
+            for relative, receipt, digest in rows:
+                verification.observe_listing('image', receipt['work_id'], (relative, digest))
+        from .author_zip_catalog import copy_receipt
+        return tuple((rel, copy_receipt(receipt), digest) for rel, receipt, digest in rows)
+    checked = []
+    for relative, receipt, digest in rows:
+        try:
+            checked.append((relative, storage.external_receipt(receipt, digest, verify=True), digest))
+        except (ValueError, OSError):
+            storage.warnings[receipt['author_id']] = '保存先の一部の作品を確認できません。'
+    rows = checked
     if verification is not None:
         # Discovery builds receipts from decoded members or matching archive
         # proofs. Do not undo a failed read of the very same generation.
@@ -337,6 +350,32 @@ def _record(value: object, work_id: str) -> RemoteBookmark:
 # A fixed 1x1 PNG: its digest identifies a stand-in even when no quarantine store is bound.
 _STAND_IN = bytes.fromhex('89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63606060000000040001f61738550000000049454e44ae426082')
 _STAND_IN_SHA = hashlib.sha256(_STAND_IN).hexdigest()
+
+
+def _external_page(owner, relative, digest, number):
+    """Resolve a listed page against the current generation and visibility fences."""
+    from .saved_media_guard import require_media_ready
+    match = re.fullmatch(r'author-zip/work-([1-9][0-9]{0,19})-[a-f0-9]{32}/receipt[.]json', relative)
+    storage = owner.author_storage
+    row = storage.external.get(match[1]) if match else None
+    if (owner.closed or row is None or (row[0], row[2]) != (relative, digest)
+            or type(number) is not int or not 0 <= number < row[1]['page_count']):
+        raise ManagedDownloadError('original page unavailable')
+    wid = row[1]['work_id']
+    require_media_ready(owner, 'image', wid, generation=(relative, digest))
+    state = owner._generations.state_snapshot(recover=False)
+    if wid in state['entries'] or storage.author_held(row[1]['author_id']):
+        raise ManagedPageSelectionChanged('original listing changed')
+    if state['operations'] or state['exclusions']:
+        owner._generations.assert_page_visible(wid, number, recover=False)
+    if owner.legacy_quarantine is not None and number in owner.legacy_quarantine.excluded_pages(wid, recover=False):
+        raise ManagedPageQuarantined('managed page is quarantined')
+    binding = storage.external_bindings.get((row[1]['author_id'], digest))
+    if binding is None:
+        raise ManagedPageSelectionChanged('original listing changed')
+    if binding.proofs.get(number, {}).get('sha256') == _STAND_IN_SHA:
+        raise ManagedPageQuarantined('managed page is quarantined')
+    return row[1], binding
 
 
 def _stand_in_pages(receipt) -> frozenset:
@@ -603,10 +642,8 @@ class ManagedPixivDownloads:
             binding = self.author_binding(receipt, digest)
             if not binding:
                 raise ManagedDownloadError('author ZIP changed')
-            if verify_pages:
-                for index, item in enumerate(receipt['files']):
-                    self.author_storage.read(binding, index, item)
-            return checked(deepcopy(receipt), digest)
+            receipt = self.author_storage.external_receipt(receipt, digest, verify=verify_pages)
+            return checked(receipt, digest)
         receipt, digest, _, _ = self._verify_receipt(
             relative, verify_pages=verify_pages, progress=progress, recover=recover,
             allow_missing_pages=False, use_cache=use_cache, persist_cache=persist_cache,
@@ -1038,7 +1075,7 @@ class ManagedPixivDownloads:
             if found is not None:
                 rows.append((found[0], found[1], found[2]))
         if self.author_storage:
-            rows.extend(self.author_storage.discover(self._generations.entries()))
+            rows.extend(_discover_archives(self.author_storage, self._generations.entries(), None))
         return tuple(rows), skipped
 
     def saved_receipts(self, *, verify_pages=True, progress=None) -> tuple[tuple[str, dict, str], ...]:
@@ -1101,6 +1138,10 @@ class ManagedPixivDownloads:
         if verified_only and verify_pages:
             raise ValueError('verified-only snapshot cannot initiate verification')
         snapshot, _ = self._catalog_snapshot_tolerant(verify_pages=verify_pages, verified_only=verified_only)
+        return snapshot
+
+    def catalog_snapshot_for_display(self):
+        snapshot, _ = self._catalog_snapshot_tolerant(verify_pages=True, list_external=True)
         return snapshot
 
     def catalog_snapshot_priority(
@@ -1204,21 +1245,26 @@ class ManagedPixivDownloads:
                                       generation=(entry.get('relative_receipt'), entry.get('sha256')))
             self.flush_verify_cache()
             if self.author_storage and discover_archives:
-                rows.extend(_discover_archives(self.author_storage, active, verification))
+                rows.extend(_discover_archives(self.author_storage, active, verification, listing=True))
             rows_tuple = tuple(rows)
             legacy_excluded = legacy_before['exclusions'] if legacy_before is not None else {}
-            pages = {
-                receipt['work_id']: tuple(
-                    number for number in range(receipt['page_count'])
-                    if str(number) not in before['exclusions'].get(receipt['work_id'], {})
-                    and f"{receipt['work_id']}:{number+1}" not in legacy_excluded
-                    and number not in _stand_in_pages(receipt))
-                for _, receipt, _ in rows_tuple
-            }
-            tokens = {wid: self._generations._work_token(before, wid) for wid in pages}
+            pages, tokens = {}, {}
+            empty_token = None
+            for _, receipt, _ in rows_tuple:
+                wid = receipt['work_id']
+                hidden = _stand_in_pages(receipt)
+                exclusions = before['exclusions'].get(wid, {})
+                pages[wid] = tuple(n for n in range(receipt['page_count']) if n not in hidden
+                                   and str(n) not in exclusions and f"{wid}:{n+1}" not in legacy_excluded)
+                if wid in active or exclusions:
+                    tokens[wid] = self._generations._work_token(before, wid)
+                else:
+                    if empty_token is None:
+                        empty_token = self._generations._work_token(before, wid)
+                    tokens[wid] = empty_token
             unreadable_sorted = tuple(sorted(unreadable, key=lambda item: item.work_id))
             snapshot = ManagedReceiptSnapshot(
-                deepcopy(rows_tuple), MappingProxyType(pages), MappingProxyType(tokens),
+                rows_tuple, MappingProxyType(pages), MappingProxyType(tokens),
                 before['revision'], unreadable_sorted)
             observer = getattr(self, '_unreadable_observer', None)
             if observer is not None:
@@ -1367,8 +1413,10 @@ class ManagedPixivDownloads:
         if self.author_storage:
             self.author_storage._check()
             for wid, (relative, receipt, digest) in self.author_storage.external.items():
-                if wid not in active:
-                    include(wid, relative, digest, deepcopy(receipt))
+                if wid not in active and verification.is_verified_generation('image', wid, (relative, digest)):
+                    binding = self.author_storage.external_bindings.get((receipt['author_id'], digest))
+                    if binding and (checked := binding.checked_receipt(receipt)) is not None:
+                        include(wid, relative, digest, checked)
         if self.closed or verification_state(self) is not verification:
             raise ManagedDownloadError('managed catalog verification changed')
         tokens = {wid: self._generations._work_token(state, wid) for wid in pages}
@@ -1383,13 +1431,14 @@ class ManagedPixivDownloads:
         for number in visible:
             entry = receipt['files'][number]
             if binding and binding[1][number] is not None:
-                if binding[0].lower().endswith('.zip'):
+                container = binding.stores[number].container if hasattr(binding, 'stores') else binding[0]
+                if container.lower().endswith('.zip'):
                     from .author_storage import _open_archive
-                    if binding[0] not in directories:
+                    if container not in directories:
                         path = self.author_storage.location(binding, number)
                         with _open_archive(path) as archive:
-                            directories[binding[0]] = {info.filename: info.file_size for info in archive.infolist()}
-                    size = directories[binding[0]][binding[1][number]]
+                            directories[container] = {info.filename: info.file_size for info in archive.infolist()}
+                    size = directories[container][binding[1][number]]
                 else:
                     path = self.author_storage.checked_location(binding, number)
                     size = path.stat().st_size
@@ -1400,7 +1449,8 @@ class ManagedPixivDownloads:
             if size != entry['bytes']:
                 raise ValueError('page size changed')
 
-    def _catalog_snapshot_tolerant(self, *, verify_pages, for_diff=False, verified_only=False):
+    def _catalog_snapshot_tolerant(self, *, verify_pages, for_diff=False, verified_only=False,
+                                   list_external=False):
         from .saved_media_guard import verification_state
         verification = verification_state(self) if verified_only else None
         for _ in range(3):
@@ -1488,11 +1538,18 @@ class ManagedPixivDownloads:
             if verify_pages:
                 self.flush_verify_cache()
             if self.author_storage and not for_diff:
-                if (verified_only and verification is not None
-                        and not verification.has_verified_outside('image', active)):
-                    self.author_storage._check()
+                if verified_only:
+                    if verification is None or not verification.has_verified_outside('image', active):
+                        self.author_storage._check()
+                    else:
+                        for relative, receipt, digest in self.author_storage.discover(active):
+                            wid = receipt['work_id']
+                            if verification.is_verified_generation('image', wid, (relative, digest)):
+                                binding = self.author_storage.external_bindings.get((receipt['author_id'], digest))
+                                if binding and (checked := binding.checked_receipt(receipt)) is not None:
+                                    rows.append((relative, checked, digest))
                 else:
-                    rows.extend(_discover_archives(self.author_storage, active, state))
+                    rows.extend(_discover_archives(self.author_storage, active, state, listing=list_external))
             if verified_only:
                 rows = [(relative, receipt, digest) for relative, receipt, digest in rows
                         if verification is not None and verification.is_verified_generation(
@@ -1601,7 +1658,11 @@ class ManagedPixivDownloads:
         if verification is None:
             self.assert_page_visible(work_id, page_no)
             return
-        if (not verification.is_verified_generation('image', work_id, (relative, digest))
+        listed = self.author_storage.external.get(work_id) if self.author_storage and current is None else None
+        if listed is not None and listed[0] == relative and listed[2] == digest:
+            from .saved_media_guard import require_media_ready
+            require_media_ready(self, 'image', work_id, generation=(relative, digest))
+        elif (not verification.is_verified_generation('image', work_id, (relative, digest))
                 or current is None and not relative.startswith('author-zip/')
                 or current is not None and (current['relative_receipt'], current['sha256']) != (relative, digest)):
             raise ManagedPageSelectionChanged('managed page snapshot changed')
@@ -1726,6 +1787,20 @@ class ManagedPixivDownloads:
                         for field in ('sha256', 'bytes', 'format', 'width', 'height')))
 
     def read_saved_page(self, relative_receipt: str, page_no: int, expected_receipt_sha256: str) -> bytes:
+        if self.author_storage and isinstance(relative_receipt, str) and relative_receipt.startswith('author-zip/'):
+            from .saved_media_guard import verification_state
+            receipt, binding = _external_page(self, relative_receipt, expected_receipt_sha256, page_no)
+            generation = (relative_receipt, expected_receipt_sha256)
+            try:
+                data = self.author_storage.read(binding, page_no, receipt['files'][page_no])
+            except ValueError:
+                self._reject_changed_page(receipt['work_id'], *generation)
+                raise
+            _external_page(self, relative_receipt, expected_receipt_sha256, page_no)
+            tracker = verification_state(self)
+            if tracker is not None and len(binding.proofs) == receipt['page_count']:
+                tracker.admit_checked('image', receipt['work_id'], generation)
+            return data
         receipt, digest = self._receipt(relative_receipt, verify_pages=False, recover=False)
         if digest != expected_receipt_sha256:
             raise ManagedDownloadError('saved page snapshot changed')
@@ -1788,6 +1863,12 @@ class ManagedPixivDownloads:
     def saved_page_token(self, relative_receipt, page_no, expected_receipt_sha256):
         if self.closed:
             raise ManagedDownloadError('managed download is closed')
+        if self.author_storage and isinstance(relative_receipt, str) and relative_receipt.startswith('author-zip/'):
+            _, binding = _external_page(self, relative_receipt, expected_receipt_sha256, page_no)
+            path = self.author_storage.checked_location(binding, page_no)
+            info = path.stat()
+            return (expected_receipt_sha256, str(path), binding.names[page_no],
+                    info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
         receipt, digest = self._receipt(relative_receipt, verify_pages=False, recover=False)
         if (digest != expected_receipt_sha256 or not 0 <= page_no < receipt['page_count']
                 or page_no in _stand_in_pages(receipt)):

@@ -25,6 +25,9 @@ class LibraryWork:
     # View-local receipts: map a visible page position to its zero-based
     # source page. Empty for normal/legacy works; never use this for media routing.
     saved_source_pages: tuple[int, ...] = ()
+    # An original-format filename identifies a work, but does not record
+    # Pixiv's illustration/manga/ugoira classification.
+    work_type_known: bool = True
 
     def __post_init__(self) -> None:
         if not isinstance(self.artwork, Artwork):

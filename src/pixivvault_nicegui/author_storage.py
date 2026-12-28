@@ -851,7 +851,6 @@ class AuthorStorage:
         self._held_watch = {}
         self.warnings = {}
         self._post_save_zip_check = None
-        self.listings = {}
         self._verified_names = {}
         self.external = {}
         self.external_bindings = {}
@@ -1039,9 +1038,21 @@ class AuthorStorage:
         # Individual page receipts never establish a complete work.
         partial = {wid for _, wid, gif in self._viewer_pages() if not gif}
         entries = discover(self, set(excluded) | partial)
-        self.external_bindings = {(row[1]['author_id'], row[2]): binding for row, binding in entries.values()}
+        self.external_bindings = {
+            (row[1]['author_id'], row[2]): self.external_bindings.get((row[1]['author_id'], row[2]), binding)
+            for row, binding in entries.values()}
         self.external = {wid: row for wid, (row, binding) in entries.items()}
         return tuple(self.external.values())
+
+    def external_receipt(self, receipt, digest, *, verify):
+        """Consumers of content receipts need real per-page hashes and dimensions."""
+        binding = self.binding(receipt['author_id'], digest)
+        if binding is None:
+            raise ValueError('original work unavailable')
+        for index, entry in enumerate(receipt['files']):
+            if verify or index not in binding.proofs:
+                self.read(binding, index, entry)
+        return binding.checked_receipt(receipt)
 
     def can_open(self, target):
         self._check()
@@ -1050,8 +1061,14 @@ class AuthorStorage:
             return True
         if not path.is_relative_to(self.parent):
             return False
-        if any(self.parent / name == path for name, _ in self.external_bindings.values()):
-            return True
+        for binding in self.external_bindings.values():
+            for index, store in enumerate(binding.stores):
+                if path == binding.path(self.parent, index):
+                    _safe_path(path, file=True)
+                    return True
+                if not store.archive_stamp and path == self.parent / store.container:
+                    _safe_path(path)
+                    return True
         for index in self.ledger.glob('*.json'):
             if _ID.fullmatch(index.stem):
                 for container, names in self._index(index.stem).values():
@@ -1116,6 +1133,9 @@ class AuthorStorage:
         return item if held else item or self.external_bindings.get((aid, proof))
 
     def location(self, binding, index):
+        from .author_zip_catalog import ExternalBinding
+        if isinstance(binding, ExternalBinding):
+            return binding.path(self.parent, index)
         return _target(self.parent, binding[0], binding[1][index])
 
     def checked_location(self, binding, index):
@@ -1127,6 +1147,9 @@ class AuthorStorage:
         return path
 
     def read(self, binding, index, entry):
+        from .author_zip_catalog import ExternalBinding, read
+        if isinstance(binding, ExternalBinding):
+            return read(self, binding, index, entry)
         master = self.location(binding[2], index) if len(binding) == 3 else None
         return read_member(self.parent, binding[0], binding[1][index], entry['bytes'], entry['sha256'],
                            master=master)
@@ -1164,30 +1187,6 @@ class AuthorStorage:
         else:
             _zip_crc_scrub_first(archive, check)
         return False
-
-    def _load_zip_listing(self, aid, path, stamp):
-        try:
-            value = _load(self.ledger / (aid + '.zipcatalog'))
-            if (type(value) is dict and value.get('version') == 1
-                    and value.get('archive') == [path.name, stamp] and type(value.get('works')) is dict):
-                return value['works']
-        except (OSError, ValueError, JobFailure):
-            pass
-        return {}
-
-    def _store_zip_listing(self, aid, path, stamp, proof):
-        _json(self.ledger / (aid + '.zipcatalog'), dict(version=1, archive=[path.name, stamp], works=proof))
-
-    def _carry_zip_listing(self, aid, old, before_stamp, target, after_stamp):
-        # The same locked file, with only append bytes changed; the existing
-        # local payloads and central-directory identities just matched.
-        rows = self._load_zip_listing(aid, old, before_stamp)
-        if rows:
-            try:
-                self._store_zip_listing(aid, target, after_stamp, rows)
-            except (OSError, ValueError, JobFailure):
-                pass  # missing cache cannot alter an actual accepted write
-
 
     def _tail_parts(self, pending, data, stack):
         files = []
@@ -1371,7 +1370,6 @@ class AuthorStorage:
                     committed = True
                     after_stamp = self._zip_stamped(target, stream)
                     self._zip_seal(pending.stem, target, after_stamp)
-                    self._carry_zip_listing(pending.stem, old, stamp, target, after_stamp)
                     _json(self.ledger / (pending.stem + '.json'), index)
                     _retire_zip_intent(pending)
         except BaseException as error:

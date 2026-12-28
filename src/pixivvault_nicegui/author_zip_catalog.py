@@ -1,149 +1,260 @@
-"""Read-only entries for original-format ZIPs without a managed generation."""
+"""Read-only index of original-format author folders and ZIP directories."""
 from collections import defaultdict
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
+import os
 import re
+import stat
+from typing import NamedTuple
 from zipfile import BadZipFile
 import zlib
 
-from .author_storage import _member, _open_archive_bytes, _open_checked_directory
-from .job_failure import JobFailure
-from .managed_root_writer import writer_fence
+from PIL import Image
+
+from .author_storage import (_member, _open_archive_bytes, _open_checked_directory,
+                             _zip_path_info, PublishedContentChanged)
 from .managed_downloads import MAX_PAGE_BYTES, MAX_TOTAL, MAX_PAGES, _image, _safe_path
 
-_ARCHIVE = re.compile(r'(.+)\(([1-9][0-9]{0,19})\)\.zip', re.I)
-_PAGE = re.compile(r'([^/]*)\(([1-9][0-9]{0,19})\)(?:_([1-9][0-9]{0,3}))?\.(?:png|jpe?g|webp)', re.I)
-_FOLDER = re.compile(r'([^/]*)\(([1-9][0-9]{0,19})\)/([1-9][0-9]{0,19})_p([0-9]{1,4})\.(?:png|jpe?g|webp)', re.I)
+_AUTHOR = re.compile(r'(.+)\(([1-9][0-9]{0,19})\)(\.zip)?', re.I)
+_ID = r'([1-9][0-9]{0,19})'
+_EXT = r'\.(png|jpe?g|webp|gif)'
+_PAGE = re.compile(r'([^/]*)\(' + _ID + r'\)(?:_([1-9][0-9]{0,3}))?' + _EXT, re.I)
+_FOLDER = re.compile(r'([^/]*)\(' + _ID + r'\)/\2_p([0-9]{1,4})' + _EXT, re.I)
+_ERRORS = (ValueError, OSError, BadZipFile, EOFError, RuntimeError, zlib.error)
 
 
-def _pages(archive, excluded):
-    groups = defaultdict(list)
-    for info in archive.infolist():
-        match = _PAGE.fullmatch(info.filename)
+class Store(NamedTuple):
+    container: str
+    archive_stamp: tuple | None
+    author: str
+    saved_at: str
+
+
+class Page(NamedTuple):
+    number: int
+    title: str
+    extension: str
+    name: str
+    size: int
+    stamp: tuple
+    store: Store
+
+
+class ExternalBinding(NamedTuple):
+    container: str
+    names: tuple
+    stores: tuple
+    stamps: tuple
+    proofs: dict
+
+    def path(self, parent, index):
+        store = self.stores[index]
+        container = parent / store.container
+        return container if store.archive_stamp else container / self.names[index]
+
+    def checked_receipt(self, receipt):
+        if len(self.proofs) == receipt['page_count']:
+            return dict(receipt, tags=list(receipt['tags']),
+                        files=[self.proofs[i].copy() for i in range(receipt['page_count'])])
+        return None
+
+
+def copy_receipt(receipt):
+    # The only containers inside an original listing are its files and tags.
+    return dict(receipt, files=[entry.copy() for entry in receipt['files']], tags=list(receipt['tags']))
+
+
+def _folder_stamp(info):
+    return (info.st_size, info.st_mtime_ns, getattr(info, 'st_birthtime_ns', 0))
+
+
+def _folder_pages(directory):
+    pending = [(directory, '', False)]
+    while pending:
+        path, prefix, work_folder = pending.pop()
+        _safe_path(path)
+        with os.scandir(path) as entries:
+            for entry in entries:
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
+                    continue
+                name = prefix + entry.name
+                if stat.S_ISREG(info.st_mode) and info.st_nlink in (0, 1):
+                    # A child ending in (id) may itself be a different author's
+                    # store. Only its explicit id_pN layout belongs to this one.
+                    if not work_folder or _FOLDER.fullmatch(name):
+                        yield name, info.st_size, _folder_stamp(info)
+                elif stat.S_ISDIR(info.st_mode) and not work_folder:
+                    pending.append((path / entry.name, name + '/', bool(_AUTHOR.fullmatch(entry.name))))
+
+
+def _pages(entries, store, excluded):
+    groups = defaultdict(dict)
+    for name, size, stamp in entries:
+        match = _PAGE.fullmatch(name.rsplit('/', 1)[-1])
         if match:
-            title, wid, page = match.groups()
-            page = int(page or '1')
+            title, wid, number, ext = match.groups()
+            number = int(number or 1)
         else:
-            match = _FOLDER.fullmatch(info.filename)
-            if not match or match[2] != match[3]:
+            match = _FOLDER.fullmatch(name)
+            if not match:
                 continue
-            title, wid, _, number = match.groups()
-            page = int(number) + 1
+            title, wid, number, ext = match.groups()
+            number = int(number) + 1
         if wid not in excluded:
-            groups[wid].append((page, title, info))
+            # Duplicate names within a single directory are ambiguous. Never
+            # rely on ZipFile.getinfo's last-entry-wins behavior.
+            pages = groups[wid]
+            pages[number] = Page(number, title, ext.lower(), name, size, stamp, store) if number not in pages else None
     return groups
 
 
-def _page_signatures(pages):
-    return [[page, title, entry.filename, entry.file_size, entry.CRC, entry.header_offset,
-             entry.compress_size, entry.compress_type, entry.flag_bits] for page, title, entry in pages]
-
-
-def _match_page_proof(files, pages):
-    if not isinstance(files, list) or len(files) != len(pages):
-        return False
-    for position, (entry, (_, _, info)) in enumerate(zip(files, pages), 1):
-        if type(entry) is not dict:
-            return False
-        fmt = entry.get('format')
-        if not isinstance(fmt, str):
-            return False
-        extension = {'jpeg': 'jpg', 'png': 'png', 'webp': 'webp'}.get(fmt)
-        if (extension is None or entry.get('bytes') != info.file_size
-                or entry.get('name') != f'page-{position}.{extension}'
-                or type(entry.get('width')) is not int or entry['width'] <= 0
-                or type(entry.get('height')) is not int or entry['height'] <= 0
-                or not isinstance(entry.get('sha256'), str)
-                or not re.fullmatch(r'[a-f0-9]{64}', entry['sha256'])):
-            return False
-    return True
-
-
-def _work(archive, path, aid, author, wid, pages, stamp, proof=None):
-    pages.sort(key=lambda row: row[0])
-    if (len(pages) > MAX_PAGES or sum(info.file_size for _, _, info in pages) > MAX_TOTAL
-            or len({title for _, title, _ in pages}) != 1):
-        raise ValueError()
-    names = []
-    for index, (page, title, info) in enumerate(pages, 1):
-        if page != index or not 0 < info.file_size <= MAX_PAGE_BYTES or len(title) > 256:
-            raise ValueError()
-        names.append(_member(info.filename))
-    signatures = _page_signatures(pages)
-    if (isinstance(proof, list) and len(proof) == 2 and proof[0] == signatures
-            and _match_page_proof(proof[1], pages)):
-        files = proof[1]
-    else:
+def _rows(aid, groups):
+    rows = {}
+    for wid, by_number in groups.items():
+        if None in by_number.values():
+            continue
+        pages = [by_number[number] for number in sorted(by_number)]
+        store = pages[0].store
+        saved_at, author = store.saved_at, store.author
+        title = pages[0].title
+        if (len(pages) > MAX_PAGES or len(title) > 256 or sum(p.size for p in pages) > MAX_TOTAL
+                or any(p.number != i or p.title != title or not 0 < p.size <= MAX_PAGE_BYTES
+                       for i, p in enumerate(pages, 1))):
+            continue
+        try:
+            names = tuple(_member(p.name) for p in pages)
+        except ValueError:
+            continue
         files = []
-        for index, (_, _, info) in enumerate(pages, 1):
-            data = archive.read(info)
-            ext, fmt, width, height = _image(data)
-            files.append(dict(name=f'page-{index}.{ext}', bytes=len(data), sha256=sha256(data).hexdigest(),
-                              format=fmt, width=width, height=height))
-    title = pages[0][1]
-    receipt = dict(version=1, source='pixiv-original', author_id=aid, work_id=wid, author_name=author,
-                   page_count=len(files), title=title, files=files, tags=[], created_at='', saved_at=stamp,
-                   illustration_type=0, x_restrict=0)
-    digest = sha256(json.dumps([receipt, names], sort_keys=True).encode()).hexdigest()
-    row = (f'author-zip/work-{wid}-{digest[:32]}/receipt.json', receipt, digest)
-    return (row, (path.name, names)), [signatures, files]
+        for number, _, ext, _, size, _, _ in pages:
+            fmt = 'jpeg' if ext in ('jpg', 'jpeg') else ext
+            suffix = 'jpg' if fmt == 'jpeg' else fmt
+            files.append(dict(name=f'page-{number}.{suffix}', bytes=size, format=fmt,
+                              width=None, height=None, sha256=None))
+        receipt = dict(version=1, source='pixiv-original', author_id=aid, work_id=wid, author_name=author,
+                       page_count=len(files), title=title, files=files, tags=[], created_at='', saved_at=saved_at,
+                       illustration_type=0, x_restrict=0)
+        stamps = tuple(p.stamp for p in pages)
+        binding = ExternalBinding(store.container, names, tuple(p.store for p in pages), stamps, {})
+        digest = sha256(json.dumps([pages, aid, wid],
+                                   separators=(',', ':')).encode()).hexdigest()
+        rows[wid] = ((f'author-zip/work-{wid}-{digest[:32]}/receipt.json', receipt, digest), binding)
+    return rows
 
 
+def _stores(storage, directory, depth=0, *, inside_author=False):
+    # Original find_author_stores searches up to two container levels.
+    # A bookmark collection can have an (id) suffix just like an author.
+    _safe_path(directory)
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            match = _AUTHOR.fullmatch(entry.name)
+            if not match and inside_author:
+                continue
+            path = directory / entry.name
+            if path == storage.base:
+                continue
+            author = match is not None and not entry.name.startswith('☆ブックマーク(')
+            if author:
+                yield path, match[1], match[2], bool(match[3])
+            if depth < 2 and entry.is_dir(follow_symlinks=False):
+                try:
+                    _member(entry.name)
+                    yield from _stores(storage, path, depth + 1, inside_author=author)
+                except _ERRORS:
+                    continue
 
 
 def discover(storage, excluded):
-    """Read the archive only; cache verified metadata in the private ledger."""
-    excluded = frozenset(excluded)
-    archives = defaultdict(list)
-    for path in storage.parent.iterdir():
-        match = _ARCHIVE.fullmatch(path.name)
-        if match and not path.name.startswith('☆ブックマーク(') and not storage.author_held(match[2]):
-            archives[match[2]].append((path, match[1]))
     found, ambiguous = {}, set()
-    for aid, paths in archives.items():
-        try:
-            for path, _ in paths:
-                _safe_path(path, file=True)
-            path, author = min(paths, key=lambda item: (-item[0].stat().st_size, item[0].name))
-            if len(paths) > 1:
-                storage.warnings[aid] = f'作者 {aid} のZIPが複数あります。最大のものを使います。'
-            identity = storage._zip_stamped(path)
-            cache = storage.listings.get(aid)
-            if cache is None or cache[:3] != (path, identity, excluded):
-                stamp = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
-                saved = storage._load_zip_listing(aid, path, identity)
-                if cache is not None and cache[:2] == (path, identity):
-                    saved.update(cache[4])
-                proofs, rows = dict(saved), {}
-                with _open_archive_bytes(path) as stream, _open_checked_directory(stream) as archive:
-                    if storage._zip_stamped(path, stream) != identity or not archive.infolist():
-                        raise BadZipFile()
-                    for wid, pages in _pages(archive, excluded).items():
-                        try:
-                            rows[wid], proofs[wid] = _work(
-                                archive, path, aid, author, wid, pages, stamp, saved.get(wid))
-                        except (ValueError, BadZipFile, EOFError, zlib.error):
-                            storage.warnings[aid] = f'作者 {aid} のZIPで一部の作品を確認できません。'
-                if storage._zip_stamped(path) != identity:
-                    raise ValueError()
-                cache = storage.listings[aid] = (path, identity, excluded, rows, proofs)
-                if proofs != saved and not getattr(storage, 'read_only', False):
-                    try:
-                        with writer_fence(storage.writer.root, blocking=False):
-                            storage._check()
-                            if (not storage.author_held(aid)
-                                    and storage._zip_stamped(path) == identity):
-                                storage._store_zip_listing(aid, path, identity, proofs)
-                    except (OSError, ValueError, JobFailure):
-                        pass  # any missing cache repeats validation, never weakens it
+    stores = defaultdict(list)
+    for path, author, aid, zipped in _stores(storage, storage.parent):
+        if len(author) <= 256 and not storage.author_held(aid):
+            try:
+                _safe_path(path, file=zipped)
+                stores[aid].append((path, author, zipped))
+            except _ERRORS:
+                continue
+    for aid, candidates in stores.items():
+        # find_author_stores walks sorted names; pick_all_pages takes the
+        # first matching source of each page (also for bookmark copies).
+        candidates.sort(key=lambda item: item[0].parts)
+        groups = defaultdict(dict)
+        for path, author, zipped in candidates:
+            container = path.relative_to(storage.parent).as_posix()
+            try:
+                _member(container)
+                saved_at = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
+                if zipped:
+                    with _open_archive_bytes(path) as stream, _open_checked_directory(stream) as archive:
+                        identity = tuple(storage._zip_stamped(path, stream))
+                        entries = ((i.filename, i.file_size, (i.header_offset, i.CRC, i.compress_size))
+                                   for i in archive.infolist())
+                        partial = _pages(entries, Store(container, identity, author, saved_at), excluded)
+                        if tuple(storage._zip_stamped(path, stream)) != identity:
+                            raise ValueError('archive changed during discovery')
+                else:
+                    partial = _pages(_folder_pages(path), Store(container, None, author, saved_at), excluded)
+                for wid, pages in partial.items():
+                    for number, page in pages.items():
+                        groups[wid].setdefault(number, page)
+            except _ERRORS:
+                storage.warnings[aid] = f'作者 {aid} の保存先を読み取れません。内容を確認してください。'
+        author_rows = _rows(aid, groups)
+        ambiguous.update(author_rows.keys() & found.keys())
+        found.update(author_rows)
+    for wid in ambiguous:
+        del found[wid]
+    return found
 
-            for wid, item in cache[3].items():
-                if wid in excluded:
-                    continue
-                if wid in found:
-                    ambiguous.add(wid)
-                found[wid] = item
-        except (ValueError, OSError, BadZipFile, EOFError, RuntimeError, zlib.error):
-            storage.warnings[aid] = f'作者 {aid} のZIPを読み取れません。内容を確認してください。'
-    return {wid: item for wid, item in found.items() if wid not in ambiguous}
+
+def _inspect(data, entry):
+    if entry['format'] == 'gif':
+        from .viewer_gif import gif_info
+        metadata = gif_info(data, require_loop=False)
+        return 'gif', metadata['width'], metadata['height']
+    _, fmt, width, height = _image(data)
+    return fmt, width, height
+
+
+def read(storage, binding, index, entry):
+    """Check the pinned location and bounded content before publishing a page proof."""
+    path = binding.path(storage.parent, index)
+    size = entry['bytes']
+    archive_stamp = binding.stores[index].archive_stamp
+    try:
+        with _open_archive_bytes(path) as stream:
+            if archive_stamp:
+                if tuple(storage._zip_stamped(path, stream)) != archive_stamp:
+                    raise ValueError('archive changed')
+                with _open_checked_directory(stream) as archive:
+                    info = archive.getinfo(binding.names[index])
+                    if (info.file_size != size or (info.header_offset, info.CRC, info.compress_size)
+                            != binding.stamps[index]):
+                        raise ValueError('member changed')
+                    with archive.open(info) as member:
+                        data = member.read(size + 1)
+                if tuple(storage._zip_stamped(path, stream)) != archive_stamp:
+                    raise ValueError('archive changed')
+            else:
+                if _folder_stamp(_zip_path_info(stream, path)) != binding.stamps[index]:
+                    raise ValueError('folder page changed')
+                data = stream.read(size + 1)
+                if _folder_stamp(_zip_path_info(stream, path)) != binding.stamps[index]:
+                    raise ValueError('folder page changed')
+        if len(data) != size:
+            raise ValueError('size changed')
+        digest = sha256(data).hexdigest()
+        proof = binding.proofs.get(index)
+        if proof is None:
+            fmt, width, height = _inspect(data, entry)
+            if fmt != entry['format']:
+                raise ValueError('format changed')
+            proof = binding.proofs.setdefault(index, dict(entry, width=width, height=height, sha256=digest))
+        if digest != proof['sha256'] or entry['sha256'] not in (None, digest):
+            raise ValueError('content changed')
+        return data
+    except (*_ERRORS, KeyError, SyntaxError, Image.DecompressionBombError):
+        raise PublishedContentChanged('original page unavailable or changed') from None

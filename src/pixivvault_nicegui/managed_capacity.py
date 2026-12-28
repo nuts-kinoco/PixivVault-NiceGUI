@@ -31,6 +31,15 @@ def measure_managed_capacities(owner, author_ids):
         if author not in targets:continue
         try:
             binding = storage.binding(author, digest) if storage else None
+            if binding and hasattr(binding, 'stores'):
+                for number, store in enumerate(binding.stores):
+                    path = storage.checked_location(binding, number)
+                    if store.archive_stamp:
+                        if path in archives:
+                            continue
+                        archives.add(path)
+                    totals[author] = totals.get(author, 0) + path.stat().st_size
+                continue
             if binding and binding[0].lower().endswith('.zip'):
                 path = storage.location(binding, 0)
                 if path not in archives:

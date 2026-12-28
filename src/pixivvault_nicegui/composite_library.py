@@ -94,6 +94,9 @@ def _merge_work(legacy, managed):
         return managed
     if legacy.author_id and managed.author_id and legacy.author_id != managed.author_id:
         raise CompositeIdentityConflict(managed.work_id, "author")
+    if (not managed.work_type_known and legacy.work_type_known and legacy.author_id == managed.author_id
+            and _kind(legacy.work_type) in {'illust', 'manga', 'ugoira'}):
+        managed = replace(managed, work_type=legacy.work_type, work_type_known=True)
     if _kind(legacy.work_type) != _kind(managed.work_type):
         raise CompositeIdentityConflict(managed.work_id, "type")
     artwork = managed.artwork

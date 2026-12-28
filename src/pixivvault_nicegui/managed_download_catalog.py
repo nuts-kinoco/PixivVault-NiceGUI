@@ -90,11 +90,16 @@ def _receipt(relative, receipt, digest):
         name = entry["name"]
         fmt = entry["format"]
         ext = {"png": "png", "jpeg": "jpg", "webp": "webp"}.get(fmt) if type(fmt) is str else None
+        if relative.startswith('author-zip/') and fmt == 'gif':
+            ext = 'gif'
         if ext is None or name != f"page-{index}.{ext}":
             raise ValueError("invalid page filename or format")
         if type(entry["bytes"]) is not int or not 0 < entry["bytes"] <= _MAX_SOURCE:
             raise ValueError("invalid file length")
         total += entry["bytes"]
+        if (relative.startswith('author-zip/') and entry['sha256'] is None
+                and entry['width'] is None and entry['height'] is None):
+            continue
         if type(entry["sha256"]) is not str or not _SHA.fullmatch(entry["sha256"]):
             raise ValueError("invalid file checksum")
         if not dimensions_ok(entry["width"], entry["height"], max_pixels=_MAX_PIXELS):
@@ -121,7 +126,12 @@ class ManagedDownloadCatalog:
         pinned = []
         source_pages = {}
         for relative, source_receipt, digest in receipts:
-            receipt = _receipt(relative, deepcopy(source_receipt), digest)
+            receipt = _receipt(relative, source_receipt, digest)
+            if relative.startswith('author-zip/'):
+                from .author_zip_catalog import copy_receipt
+                receipt = copy_receipt(receipt)
+            else:
+                receipt = deepcopy(receipt)
             work_id = receipt["work_id"]
             if work_id in entries:
                 raise ValueError("duplicate saved work")
@@ -140,7 +150,7 @@ class ManagedDownloadCatalog:
             first = receipt['files'][visible[0]]
             art = Artwork(work_id, receipt["title"], receipt["author_name"],
                           page_count=len(visible), tags=tuple(receipt["tags"]),
-                          aspect_ratio=first["width"] / first["height"],
+                          aspect_ratio=first["width"] / first["height"] if first["height"] else 1.0,
                           author_id=receipt["author_id"], bookmark_count=receipt.get("bookmark_count"),
                           create_date=receipt["created_at"] or None,
                           x_restrict=None if relative.startswith('author-zip/') else receipt["x_restrict"],
@@ -149,12 +159,13 @@ class ManagedDownloadCatalog:
                 art, receipt["author_id"], last_backup=receipt["saved_at"],
                 author_name=receipt["author_name"],
                 capacity_bytes=sum(receipt['files'][page]['bytes'] for page in visible),
+                work_type_known=not relative.startswith('author-zip/'),
                 work_type="manga" if receipt["illustration_type"] == 1 else "illust")
         if snapshot is not None and set(snapshot.source_pages) != set(source_pages):
             raise ValueError('managed source-page identities changed')
         self.source_pages = MappingProxyType(source_pages)
         # An independent catalog owns its copy of receipt metadata.
-        self._receipts = tuple((relative, deepcopy(receipt), digest) for relative, receipt, digest in pinned)
+        self._receipts = tuple(pinned)
         self._entries = entries
         self.works = works
         self._lock = RLock()
@@ -178,7 +189,9 @@ class ManagedDownloadCatalog:
 
     @property
     def receipts(self):
-        return deepcopy(self._receipts)
+        from .author_zip_catalog import copy_receipt
+        return tuple((relative, copy_receipt(receipt) if relative.startswith('author-zip/')
+                      else deepcopy(receipt), digest) for relative, receipt, digest in self._receipts)
 
     def _entry(self, work_id, page_no, variant):
         if self._closed:
@@ -238,7 +251,7 @@ class ManagedDownloadCatalog:
             (relative,receipt,digest),source_page=self._entry(work_id,page_no,'view')
         self._check_visibility(work_id,source_page)
         raw=self._writer.read_saved_page(relative,source_page,digest)
-        entry=receipt['files'][source_page]
+        entry=self._checked_entry(relative, receipt, digest, source_page)
         if len(raw)!=entry['bytes'] or hashlib.sha256(raw).hexdigest()!=entry['sha256']:
             raise MediaUnavailable('saved image changed')
         owner = self.receipt_owner(relative, digest)
@@ -276,12 +289,24 @@ class ManagedDownloadCatalog:
                 return self._cache.get(key)
             return self._shared_cache.get(key) if promote else self._shared_cache.peek_memory(key)
 
-    def _decode(self, relative, receipt, digest, page_no, variant, cache, generation):
+    def _checked_entry(self, relative, receipt, digest, source_page):
+        entry = receipt['files'][source_page]
+        if entry['sha256'] is not None:
+            return entry
+        owner = self.receipt_owner(relative, digest)
+        binding = owner.author_storage.external_bindings.get((receipt['author_id'], digest))
+        if binding is None or source_page not in binding.proofs:
+            raise MediaUnavailable('original page proof unavailable')
+        return binding.proofs[source_page]
+
+    def _decode(self, relative, receipt, digest, page_no, variant, cache, generation, *, cached=None):
         source_page = self.source_pages[receipt['work_id']][page_no]
         raw = self._writer.read_saved_page(relative, source_page, digest)
-        entry = receipt["files"][source_page]
+        entry = self._checked_entry(relative, receipt, digest, source_page)
         if not isinstance(raw, bytes) or len(raw) != entry["bytes"] or hashlib.sha256(raw).hexdigest() != entry["sha256"]:
             raise MediaUnavailable("saved image has changed")
+        if cached is not None:
+            return cached
         if variant in ('view', 'original'):
             # Keep the managed receipt's exact size, format and SHA-256 checks.
             from .image_original import verified_original_blob, verified_view_blob
@@ -367,6 +392,7 @@ class ManagedDownloadCatalog:
             (relative, receipt, digest), _ = self._entry(work_id, page_no, 'view')
         for number, entry in enumerate(receipt['files']):
             raw = self._writer.read_saved_page(relative, number, digest)
+            entry = self._checked_entry(relative, receipt, digest, number)
             if len(raw) != entry['bytes'] or hashlib.sha256(raw).hexdigest() != entry['sha256']:
                 return False
         fresh = self.get_fresh(work_id, page_no, 'view')
@@ -390,7 +416,9 @@ class ManagedDownloadCatalog:
     def get(self, work_id: str, page_no: int = 0, variant: str = "view") -> ImageBlob:
         with self._lock:
             (relative, receipt, digest), source_page = self._entry(work_id, page_no, variant)
-        self._check_visibility(work_id, source_page)
+        deferred = receipt['files'][source_page]['sha256'] is None
+        if not deferred:
+            self._check_visibility(work_id, source_page)
         with self._lock:
             if self._closed:
                 raise MediaUnavailable("catalog closed")
@@ -400,9 +428,12 @@ class ManagedDownloadCatalog:
             cached = cache.get(key,generation=generation) if cache is not None else self._cache.get(key)
             if cached is not None:
                 if self._shared_cache is None:self._cache.move_to_end(key)
-                return cached
+        if cached is not None and not deferred:
+            return cached
+        # Even a cached external image must pass the pinned file, generation
+        # and visibility checks in the ordinary decode path.
         try:
-            blob = self._decode(relative, receipt, digest, page_no, variant, cache, generation)
+            blob = self._decode(relative, receipt, digest, page_no, variant, cache, generation, cached=cached)
         except (OSError, ValueError, KeyError) as exc:
             raise MediaUnavailable("saved image read failed") from exc
         with self._lock:
@@ -434,20 +465,29 @@ class ManagedDownloadCatalog:
 
 
 def author_archive_capacity(owner, receipt, digest):
+    """Return archive sizes and loose bytes separately for split works."""
     storage = getattr(owner, 'author_storage', None)
+    if storage is not None and (external := getattr(storage, 'external_bindings', {}).get(
+            (receipt['author_id'], digest))) is not None:
+        archives = {store for store in external.stores if store.archive_stamp}
+        if not archives:
+            return None
+        loose = sum(entry['bytes'] for store, entry in zip(external.stores, receipt['files'])
+                    if not store.archive_stamp)
+        return loose, tuple((storage.parent / store.container, store.archive_stamp[3]) for store in archives)
     binding = storage.binding(receipt['author_id'], digest) if storage else None
     if binding and binding[0].lower().endswith('.zip'):
         member = next((i for i, name in enumerate(binding[1]) if name is not None), None)
         if member is not None:
             path = storage.checked_location(binding, member)
-            return path, path.stat().st_size
+            return 0, ((path, path.stat().st_size),)
     return None
 
 
 def build_managed_library(writer, *, snapshot=None):
-    """Build library listing from verified works; isolate per-work defects when supported."""
+    """Combine managed receipts with metadata-only listings of external works."""
     if snapshot is None:
-        reader = getattr(writer, 'catalog_snapshot_tolerant', None)
+        reader = getattr(writer, 'catalog_snapshot_for_display', None) or getattr(writer, 'catalog_snapshot_tolerant', None)
         if not callable(reader):
             reader = getattr(writer, 'catalog_snapshot', None)
         snapshot = reader() if callable(reader) else None
@@ -467,9 +507,10 @@ def build_managed_library(writer, *, snapshot=None):
                        else author_archive_capacity(catalog.receipt_owner(relative, digest), receipt, digest))
             size = work.capacity_bytes
             if archive is not None:
-                path, size = archive
-                if path in archives:
-                    continue
-                archives.add(path)
+                size, containers = archive
+                for path, length in containers:
+                    if path not in archives:
+                        archives.add(path)
+                        size += length
             capacities[aid] = capacities.get(aid, 0) + size
     return LibrarySnapshot(ordered, author_capacities=capacities), catalog, tuple(item.artwork for item in ordered)

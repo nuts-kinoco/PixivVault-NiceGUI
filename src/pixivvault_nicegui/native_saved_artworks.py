@@ -56,6 +56,7 @@ class _RetainedArtworks:
     assert_page_visible = ManagedPixivDownloads.assert_page_visible
     partial_listing_visibility = ManagedPixivDownloads.partial_listing_visibility
     catalog_snapshot_tolerant = ManagedPixivDownloads.catalog_snapshot_tolerant
+    catalog_snapshot_for_display = ManagedPixivDownloads.catalog_snapshot_for_display
     catalog_snapshot_priority = ManagedPixivDownloads.catalog_snapshot_priority
     _catalog_snapshot_tolerant = ManagedPixivDownloads._catalog_snapshot_tolerant
     _verify_cache_paths = ManagedPixivDownloads._verify_cache_paths
@@ -238,7 +239,8 @@ class NativeSavedArtworks:
         if reader is None:
             reader = self._readers[parent] = _RetainedArtworks(parent, self.profile_scope)
         reader.assert_owned()
-        return reader, reader.catalog_snapshot_tolerant(verify_pages=verify_pages)
+        return reader, (reader.catalog_snapshot_for_display() if verify_pages else
+                        reader.catalog_snapshot_tolerant(verify_pages=False))
 
     def build_startup(self, active_writer, *, priority_work_ids=None, priority_limit: int = 24):
         """Verify a bounded active-first set across read-only and writable roots."""
@@ -372,7 +374,7 @@ class NativeSavedArtworks:
                 return self._merge(self._startup_sources, {})
             sources = []
             if active_writer is not None:
-                sources.append((active_writer, active_writer.catalog_snapshot_tolerant()))
+                sources.append((active_writer, active_writer.catalog_snapshot_for_display()))
             past = self.readonly_parents(has_writer=active_writer is not None)
             unavailable = len(self._startup_unavailable)
             reverse = {}
@@ -470,7 +472,13 @@ class NativeSavedArtworks:
                     external = getattr(storage, 'external', {}).get(work_id)
                     archive_only = (allow_archive_only and saved_date is None and external is not None
                                     and external[0] == relative and reader._generations.current(work_id) is None)
-                    # Imported author ZIPs have only filenames and image bytes:
+                    # Compare the verified receipt with the proofs of the same
+                    # listing. The listing itself has no pixel sizes or hashes.
+                    if archive_only and external[2] == digest:
+                        binding = getattr(storage, 'external_bindings', {}).get((author_id, digest))
+                        if binding is not None:
+                            external = (relative, binding.checked_receipt(external[1]), digest)
+                    # Imported author stores have only filenames and image bytes:
                     # their catalog uses 0 as a placeholder, not a confirmed
                     # distinction between an illustration and a manga.
                     archive_manga = (archive_only and illustration_type == 1

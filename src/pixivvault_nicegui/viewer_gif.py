@@ -35,11 +35,11 @@ def validate_metadata(value):
     return value
 
 
-def gif_info(data):
+def gif_info(data, *, require_loop=True):
     if type(data) is not bytes or not 0<len(data)<=MAX_GIF_BYTES or not data.endswith(b';'):
         raise ValueError('displayed GIF rejected')
     with Image.open(BytesIO(data),formats=('GIF',)) as image:
-        if not 0<image.width*image.height<=MAX_FRAME_PIXELS or image.info.get('loop')!=0:
+        if not 0<image.width*image.height<=MAX_FRAME_PIXELS or (require_loop and image.info.get('loop')!=0):
             raise ValueError('displayed GIF geometry rejected')
         delays=[]
         for index in range(MAX_UGOIRA_FRAMES+1):

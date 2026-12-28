@@ -144,6 +144,16 @@ class MediaVerificationState:
                 self._states[kind, key] = (VERIFIED, generation)
                 self._revision += 1
 
+    def observe_listing(self, kind, key, generation):
+        """A changed external location must earn its own byte verification."""
+        with self._lock:
+            previous = self._states.get((kind, key))
+            if (previous and previous[0] in (VERIFIED, CORRUPT)
+                    and isinstance(previous[1], tuple) and previous[1]
+                    and str(previous[1][0]).startswith('author-zip/') and previous[1] != generation):
+                del self._states[kind, key]
+                self._revision += 1
+
 
 def verification_state(owner):
     """An owner without a startup tracker retains its normal per-read verification."""
