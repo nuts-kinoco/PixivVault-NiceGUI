@@ -55,6 +55,7 @@ class LocalTagView:
         subscribe = getattr(tagger, 'subscribe_invalidation', None)
         self._unsubscribe = subscribe(self.invalidate) if subscribe is not None else None
         self._stop = Event()
+        self._gpu_cancel = Event()
         self._gpu_paused = False
         self._resume_request = None
         self._timer = Thread(target=self._periodic, name='pv-local-tag-timer', daemon=True)
@@ -154,7 +155,12 @@ class LocalTagView:
         try:
             while True:
                 try:
-                    with DEFAULT_GPU_ARBITER.stop_scope():
+                    with self._lock:
+                        if self._stop.is_set():
+                            self._running = False
+                            return
+                        self._gpu_cancel = Event()
+                    with DEFAULT_GPU_ARBITER.stop_scope(cancel=self._gpu_cancel):
                         if generation is None or generation != _gpu_stop_generation(DEFAULT_GPU_ARBITER):
                             raise GpuInferenceStopped()
                         self._refresh_batches()
@@ -288,8 +294,13 @@ class LocalTagView:
             counts['seed_saved'] = counts.get('seed_saved', 0) + amount
         return result if snapshot.epoch == self.epoch() else deepcopy(base)
 
+    def request_stop(self):
+        with self._lock:
+            self._stop.set()
+            DEFAULT_GPU_ARBITER.cancel(self._gpu_cancel)
+
     def close(self):
-        self._stop.set()
+        self.request_stop()
         self._timer.join()
         if self._unsubscribe is not None:
             self._unsubscribe()

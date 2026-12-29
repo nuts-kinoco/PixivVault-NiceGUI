@@ -11,6 +11,7 @@ import sqlite3
 from threading import Event, RLock
 
 from .discovery_sidecars import DERIVED_TAGS, require_main_bootstrap
+from .gpu_arbiter import DEFAULT_GPU_ARBITER, GpuInferenceStopped
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +119,7 @@ class DerivedTagWorker:
         self.store, self.predict, self.is_current = store, predict, is_current
         self.can_run = can_run
         self._wake = Event()
+        self._gpu_cancel = Event()
         self._lock = RLock()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='pv-d2-derived-tags')
         self._epoch = 0
@@ -201,13 +203,22 @@ class DerivedTagWorker:
                 return False
             if self.store.read(identity) is not None:
                 return False
-            predicted = self.predict(identity)
+            with self._lock:
+                if self._closed or self._paused or epoch != self._epoch:
+                    return False
+                self._gpu_cancel = Event()
+            with DEFAULT_GPU_ARBITER.stop_scope(cancel=self._gpu_cancel):
+                predicted = self.predict(identity)
             if predicted is None:
                 return False
             with self._lock:
                 if self._closed or self._paused or epoch != self._epoch or not self.is_current(identity):
                     return False
                 return self.store.publish(identity, predicted)
+        except GpuInferenceStopped:
+            if not self._closed:
+                raise
+            return False
         except (OSError, ValueError, RuntimeError, sqlite3.Error):
             return False
 
@@ -229,6 +240,7 @@ class DerivedTagWorker:
     def close(self):
         with self._lock:
             self._closed = True
+            DEFAULT_GPU_ARBITER.cancel(self._gpu_cancel)
             self._epoch += 1
             self._wake.set()
         self._executor.shutdown(wait=True, cancel_futures=False)

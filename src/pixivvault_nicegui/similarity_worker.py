@@ -68,6 +68,7 @@ class SimilarityWorker:
         self._lock = RLock()
         self._signal = Event()
         self._yield_wake = Event()
+        self._gpu_cancel = Event()
         self._thread: Thread | None = None
         self._started = False
         self._stop_requested = False
@@ -155,6 +156,7 @@ class SimilarityWorker:
             if thread is current_thread():
                 raise RuntimeError('worker cannot join itself')
             self._stop_requested = True
+            DEFAULT_GPU_ARBITER.cancel(self._gpu_cancel)
             self._generation += 1
             self._signal.set()
             self._yield_wake.set()
@@ -195,12 +197,17 @@ class SimilarityWorker:
 
     def _scan_once(self, generation: int) -> None:
         with self._lock:
+            if self._stop_requested:
+                return
+            # A shared GPU release can set this event too. Resume needs a
+            # fresh scope, while stop must wake the exact pending acquisition.
+            self._gpu_cancel = Event()
             gpu_generation = self._resume_scan_generation
             self._resume_scan_generation = None
         if gpu_generation is None:
             gpu_generation = _gpu_stop_generation(DEFAULT_GPU_ARBITER)
         try:
-            with DEFAULT_GPU_ARBITER.stop_scope():
+            with DEFAULT_GPU_ARBITER.stop_scope(cancel=self._gpu_cancel):
                 if gpu_generation is None or gpu_generation != _gpu_stop_generation(DEFAULT_GPU_ARBITER):
                     raise GpuInferenceStopped()
                 self._scan_pages(generation)
