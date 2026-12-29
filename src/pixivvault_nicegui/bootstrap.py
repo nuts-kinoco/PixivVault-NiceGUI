@@ -779,6 +779,12 @@ def register_pages(learning_sandbox: Path | None = None,
         if lease is None and save_snapshot is not None and save_snapshot.save_parent is not None and managed_network_stop_scope is not None:
             from .native_save_drain import SaveRootLease
             lease = SaveRootLease(save_snapshot.save_parent, managed_network_stop_scope)
+        if _runtime_startups is None and native_profile is not None:
+            from .gpu_arbiter import DEFAULT_GPU_ARBITER, load_profile_gpu_lease
+            root = getattr(getattr(native_profile, 'store', None), 'root', None)
+            helper = load_profile_gpu_lease(root) if root is not None else None
+            if helper is not None:
+                DEFAULT_GPU_ARBITER.configure_shared_lease(helper)
         services = get_services(services_app, learning_sandbox=learning_sandbox,
             library_readonly_db=library_readonly_db, library_image_root=library_image_root,
             live_client=live_client, download_sandbox=download_sandbox,

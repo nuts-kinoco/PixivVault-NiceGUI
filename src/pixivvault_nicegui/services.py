@@ -2050,7 +2050,6 @@ class ApplicationServices:
                           protected_paths=tuple(path for path in protected if path is not None))
 
     def _open_visual_worker(self, reader, account):
-        from .gpu_arbiter import SharedGpuLease
         from .visual_preference_store import VisualPreferenceStore
         from .visual_preference_worker import VisualPreferenceWorker
 
@@ -2059,7 +2058,7 @@ class ApplicationServices:
         provider = 'cpu' if requested == 'cpu' else 'cuda'
         worker = VisualPreferenceWorker(
             VisualPreferenceStore(root, **scope), model_path,
-            provider=provider, shared_lease=SharedGpuLease() if provider == 'cuda' else None,
+            provider=provider,
             scope_current=lambda: self._visual_identity_is_current((reader, account)),
             saved_ids=self._visual_saved_library_ids,
         )
