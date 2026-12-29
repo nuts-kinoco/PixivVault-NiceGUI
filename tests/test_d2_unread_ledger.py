@@ -150,7 +150,7 @@ def test_baseline_rejects_untracked_old_generation_even_after_startup(tmp_path):
 
 def test_viewer_records_unread_only_after_current_image_load():
     from types import SimpleNamespace
-    from pixivvault_nicegui.ui.viewer_controller import ViewerController
+    from pixivvault_nicegui.ui.viewer_controller import ViewerController, _SPREAD_DEFAULTS
 
     events = []
     ai_events = []
@@ -181,6 +181,10 @@ def test_viewer_records_unread_only_after_current_image_load():
     controller._record_displayed_work = lambda: None
     controller._stage2_pin = None
     controller._prefetch_next_view_page = lambda: None
+    controller._spread_settings = _SPREAD_DEFAULTS.copy()
+    controller._spread_space = False
+    controller._spread_animation = False
+    controller._spread_peer_result = None
     controller._image_loaded(SimpleNamespace(args='/media/other'))
     assert events == []
     controller._image_loaded(SimpleNamespace(args='/media/current'))
