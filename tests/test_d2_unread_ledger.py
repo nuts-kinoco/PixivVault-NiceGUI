@@ -168,7 +168,7 @@ def test_viewer_records_unread_only_after_current_image_load():
     controller._quality = 'view'
     controller._quality_available = True
     controller._viewer_state = SimpleNamespace(finish_image=finish,
-        selected_artwork=SimpleNamespace(work_id='1'), selected_page=0)
+        selected_artwork=SimpleNamespace(work_id='1'), selected_page=0, selected_id='1')
     controller.viewer_image = SimpleNamespace(style=lambda *_: None, props={})
     controller.viewer = SimpleNamespace(root=SimpleNamespace(props={}), set_zoom_ready=lambda *_: None,
         set_quality_mode=lambda *_args, **_kwargs: None, set_status=lambda *_: None,

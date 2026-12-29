@@ -1750,10 +1750,20 @@ class LibraryView(ViewerController):
             if (self.navigation_view != 'bookmarks' and self.subview == 'downloaded'
                     and callable(apply_sparse)):
                 # The service snapshot and all other views remain unchanged.
-                initial_pin = (_projection[2] if _projection is not None else
-                               self.services.acquire_library_images())
-                initial_token = getattr(initial_pin, "token", None)
-                snapshot, initial_pin = apply_sparse(snapshot, initial_pin)
+                try:
+                    initial_pin = (_projection[2] if _projection is not None else
+                                   self.services.acquire_library_images())
+                    initial_token = getattr(initial_pin, "token", None)
+                    snapshot, initial_pin = apply_sparse(snapshot, initial_pin)
+                except Exception:
+                    # This is a provider failure, not an empty or unreadable snapshot.
+                    # Keep the previous cards, provider, and viewer until a load succeeds.
+                    if initial_pin is not None:
+                        initial_pin.close()
+                    self.load_error = self.load_error or self._rendered_source is None
+                    self.refresh_error = not self.load_error
+                    self._sync_panels()
+                    return
             if self.search_scope == 'pixiv' and self._pixiv_works:
                 existing = {work.work_id for work in snapshot.works} | self._excluded_search_ids()
                 snapshot = LibrarySnapshot(snapshot.works + tuple(

@@ -279,7 +279,7 @@ async def test_first_premium_setup_shows_its_requirements_once(tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('remote', [False, True])
+@pytest.mark.parametrize('remote', [False, True, 'overlay'])
 async def test_library_provider_failure_keeps_previous_cards_state_and_viewer(library, monkeypatch, remote):
     view, services, client = library
     with client:
@@ -307,7 +307,10 @@ async def test_library_provider_failure_keeps_previous_cards_state_and_viewer(li
             return pin
 
         with monkeypatch.context() as patch:
-            if remote:
+            if remote == 'overlay':
+                patch.setattr(services, 'acquire_library_images', new_local)
+                patch.setattr(services, 'library_sparse_snapshot', fail)
+            elif remote:
                 patch.setattr(view, 'search_scope', 'pixiv')
                 patch.setattr(view, '_pixiv_records', (record(1),))
                 patch.setattr(services, 'acquire_library_images', new_local)
@@ -319,7 +322,7 @@ async def test_library_provider_failure_keeps_previous_cards_state_and_viewer(li
             assert view.viewer.is_open
             assert old_pages == view.page_cards
             assert view.error_row.visible and view.refresh_error and not view.load_error
-            assert len(closed) == int(remote) and view._image_provider not in closed
+            assert len(closed) == int(bool(remote)) and view._image_provider not in closed
         view.reload()
         assert not view.error_row.visible and view.state is not old[0]
 
