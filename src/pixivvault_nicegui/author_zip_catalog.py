@@ -167,8 +167,12 @@ def _stores(storage, directory, depth=0, *, inside_author=False):
                     continue
 
 
-def discover(storage, excluded):
+def discover(storage, excluded, *, sparse=None):
+    publish_sparse = getattr(storage, '_replace_sparse_display', None) if sparse is None else None
+    if publish_sparse is not None:
+        sparse = {}
     found, ambiguous = {}, set()
+    sparse_ambiguous, prior = set(), {}
     stores = defaultdict(list)
     for path, author, aid, zipped in _stores(storage, storage.parent):
         if len(author) <= 256 and not storage.author_held(aid):
@@ -203,10 +207,20 @@ def discover(storage, excluded):
             except _ERRORS:
                 storage.warnings[aid] = f'作者 {aid} の保存先を読み取れません。内容を確認してください。'
         author_rows = _rows(aid, groups)
+        if sparse is not None:
+            from .sparse_display import rows
+            sparse_ambiguous.update(groups.keys() & prior.keys())
+            prior.update(dict.fromkeys(groups))
+            sparse.update(rows(aid, groups))
         ambiguous.update(author_rows.keys() & found.keys())
         found.update(author_rows)
     for wid in ambiguous:
         del found[wid]
+    if sparse is not None:
+        for wid in sparse_ambiguous | found.keys():
+            sparse.pop(wid, None)
+        if publish_sparse is not None:
+            publish_sparse(sparse)
     return found
 
 

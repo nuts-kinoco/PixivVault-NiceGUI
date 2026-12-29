@@ -287,6 +287,32 @@ class LibraryImageRegistry:
             parent.refs += 1
             return PinnedLibraryImages(self, token)
 
+    def acquire_display_overlay(self, base, local) -> PinnedLibraryImages:
+        """Add a view-private display facade without publishing a new saved source."""
+        from .sparse_display import Catalog
+        with self._lock:
+            if (self._closed or base.closed or base.registry is not self
+                    or type(local) is not Catalog or not self.shelf_is_current(base.token)):
+                raise MediaUnavailable("saved listing retired")
+            parent = self._version(base.token)
+            if (local.complete_catalog is not parent.local
+                    or (parent.parent is not None and parent.parent != self._current)):
+                raise MediaUnavailable("saved listing source changed")
+            self._prune()
+            if len(self._versions) >= self._max_versions:
+                raise MediaUnavailable("saved listing capacity exhausted")
+            token = uuid4().hex
+            self._versions[token] = _Version(local, None, refs=1, pins=1, parent=base.token)
+            parent.refs += 1
+            return PinnedLibraryImages(self, token)
+
+    def display_overlay_base(self, pin):
+        with self._lock:
+            if (self._closed or pin.closed or pin.registry is not self
+                    or not self.shelf_is_current(pin.token)):
+                raise MediaUnavailable("saved listing retired")
+            return self._version(pin.token).local
+
     def acquire_catalog(self, remote) -> PinnedLibraryImages:
         """Own a non-current catalog; ranking refresh never replaces library media."""
         with self._lock:
@@ -357,6 +383,11 @@ class LibraryImageRegistry:
             if not callable(covers) or not covers(work_id):
                 return None
         if provider is version.local:
+            source_base = getattr(provider, "listing_thumbnail_source_base", None)
+            if source_base is not None:
+                provider = source_base(work_id)
+                if provider is None:
+                    return None  # Display-only data must not borrow thumbnail aliases.
             work = provider.works.get(work_id)
             pages = getattr(provider, 'source_pages', {}).get(work_id)
             if work is None or (pages is not None and not pages):
@@ -507,6 +538,11 @@ class LibraryImageRegistry:
             provider = self._provider(version, work_id)
             version.refs += 1
         try:
+            can_open_some = getattr(provider, "display_can_open_work", None)
+            if can_open_some is not None:
+                verdict = can_open_some(work_id)
+                if verdict is not None:
+                    return verdict
             provider.url(work_id, 0, "view")
             return True
         except (ValueError, RuntimeError):
@@ -588,6 +624,11 @@ class LibraryImageRegistry:
             return False
         # A still-open private reader survives unrelated publications, but not
         # the retirement of its actual storage owner. No network policy changes.
+        from .sparse_display import Catalog
+        if type(projection.local) is Catalog:
+            parent = self._versions.get(projection.parent)
+            return (not projection.local.closed and parent is not None
+                    and (projection.parent == self._current or parent.parent == self._current))
         guard = getattr(projection.local, 'source_active', None)
         return guard() if guard is not None else projection.parent == self._current
 
@@ -865,7 +906,8 @@ class LibraryImageRegistry:
         with self._lock:
             version = self._version(token)
             work = getattr(version.local, 'works', {}).get(work_id)
-            return (getattr(work, 'work_type', None) in {'illustration', 'illust', 'manga'}
+            return (not getattr(work, 'display_only_pages', ())
+                    and getattr(work, 'work_type', None) in {'illustration', 'illust', 'manga'}
                     and self._provider(version, work_id, 'thumb') is version.local)
 
     def is_remote_view(self, work_id: str, *, token=None) -> bool:

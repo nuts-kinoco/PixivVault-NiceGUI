@@ -28,6 +28,8 @@ class LibraryWork:
     # An original-format filename identifies a work, but does not record
     # Pixiv's illustration/manga/ugoira classification.
     work_type_known: bool = True
+    # View-only physical page map; never marks incomplete originals as saved.
+    display_only_pages: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.artwork, Artwork):
@@ -39,6 +41,13 @@ class LibraryWork:
             raise TypeError("author_name must be a string or None")
         if self.last_backup is not None and not isinstance(self.last_backup, str):
             raise TypeError("last_backup must be a string or None")
+        sparse = self.display_only_pages
+        if (type(sparse) is not tuple or (sparse and (
+                self.saved_source_pages or not self.page_count_known
+                or len(sparse) != self.artwork.page_count
+                or any(type(page) is not int or page < 0 for page in sparse)
+                or tuple(sorted(set(sparse))) != sparse))):
+            raise ValueError("invalid display-only page identity")
         if type(self.page_count_known) is not bool:
             raise TypeError("page_count_known must be bool")
         if type(self.has_thumbnail_url) is not bool:

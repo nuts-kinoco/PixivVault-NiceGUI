@@ -1539,6 +1539,20 @@ class LibraryView(ViewerController):
                                        if not card['disabled']))
         return ()
 
+    def _viewer_display_only(self, work_id):
+        work = self.state.snapshot.work_for_id(work_id)
+        return bool(work and work.display_only_pages)
+
+    def _sync_page_position(self):
+        art = self._viewer_state.selected_artwork
+        work = self.state.snapshot.work_for_id(art.work_id) if art is not None else None
+        if work and work.display_only_pages:
+            shown = tuple(work.display_only_pages[i] for i in self._shown_spread())
+            self.viewer.set_page_position(shown, work.display_only_pages[-1] + 1,
+                                          self._viewer_reading_position())
+            return
+        super()._sync_page_position()
+
     def _saved_display_identity(self, work_id, page):
         provider = self._image_provider
         try:
@@ -1576,6 +1590,11 @@ class LibraryView(ViewerController):
             return
         if self.subview == 'bookmarks':
             self.open_bookmark(work_id)
+        elif self._viewer_display_only(work_id):
+            for (wid, page), card in self.page_cards.items():
+                if wid == work_id and not card['disabled']:
+                    self.open_page(wid, page)
+                    break
         else:
             self.open_page(work_id, 0)
 
@@ -1720,11 +1739,21 @@ class LibraryView(ViewerController):
         saved_author = previous_state.selected_author_id
         saved_author_limit = previous_state.shown_author_count
         saved_page_limit = previous_state.shown_page_count
+        initial_pin = None
+        initial_token = None
         try:
             if _projection is None:
                 base_snapshot = snapshot = self.services.library_snapshot()
             else:
                 base_snapshot, snapshot = _projection[:2]
+            apply_sparse = getattr(self.services, 'library_sparse_snapshot', None)
+            if (self.navigation_view != 'bookmarks' and self.subview == 'downloaded'
+                    and callable(apply_sparse)):
+                # The service snapshot and all other views remain unchanged.
+                initial_pin = (_projection[2] if _projection is not None else
+                               self.services.acquire_library_images())
+                initial_token = getattr(initial_pin, "token", None)
+                snapshot, initial_pin = apply_sparse(snapshot, initial_pin)
             if self.search_scope == 'pixiv' and self._pixiv_works:
                 existing = {work.work_id for work in snapshot.works} | self._excluded_search_ids()
                 snapshot = LibrarySnapshot(snapshot.works + tuple(
@@ -1747,6 +1776,8 @@ class LibraryView(ViewerController):
                             else GalleryState(work.artwork for work in snapshot.works))
         except Exception:
             # 読取失敗を「保存済み0件」へ置き換えない。例外内容を画面へ出さない。
+            if initial_pin is not None:
+                initial_pin.close()
             load_failed = True
             state = LibraryState(LibrarySnapshot(()))
             viewer_state = GalleryState(())
@@ -1754,7 +1785,8 @@ class LibraryView(ViewerController):
             load_failed = False
             local = None
             try:
-                local = _projection[2] if _projection is not None else self.services.acquire_library_images()
+                local = (initial_pin if initial_pin is not None else _projection[2] if _projection is not None
+                         else self.services.acquire_library_images())
                 provider = local
                 if self.search_scope == 'pixiv' and self._pixiv_records:
                     local_ids = {w.work_id for w in base_snapshot.works} | self._excluded_search_ids()
@@ -1800,7 +1832,8 @@ class LibraryView(ViewerController):
         if isinstance(provider, _SearchImages) and isinstance(provider.remote, PinnedLibraryImages):
             provider.remote.reuse_list_thumbnails(previous.remote if isinstance(previous, _SearchImages) else None)
         self._image_provider = provider
-        self._rendered_source = self._reload_source(base_snapshot, _projection[3] if _projection is not None else local.token)
+        self._accepted_partial_input = _projection[2] if _projection is not None else None
+        self._rendered_source = self._reload_source(base_snapshot, _projection[3] if _projection is not None else initial_token or local.token)
         # A history refresh can update counts while leaving every page action
         # unchanged. Let CardGrid compare the new cards before retiring clicks.
         retained_detail = (_projection is not None and preserve and saved_author is not None
@@ -2235,12 +2268,13 @@ class LibraryView(ViewerController):
         count = work.artwork.bookmark_count
         partial_saved = bool(work.saved_source_pages)
         page_label = (work.saved_source_pages[page.page_no] + 1
-                      if partial_saved else page.legacy_page_no)
+                      if partial_saved else work.display_only_pages[page.page_no] + 1
+                      if work.display_only_pages else page.legacy_page_no)
         source = self._image_provider.url(work.work_id, page.page_no, variant)
         saved_thumb = bool(source) and variant == 'thumb' and self._saved_thumbnail(work.work_id)
         can_external = (bool(source) and getattr(self.services, 'desktop', None) is not None
                         and self._image_provider.can_open_external(work.work_id))
-        can_similar = bool(source) and self.similarity is not None
+        can_similar = bool(source) and self.similarity is not None and not work.display_only_pages
         from ..viewer_metadata import pixiv_url
         url = pixiv_url(work.work_id)
         menu_id = f'library-page-ctx-{work.work_id}-{page.page_no}'
@@ -2260,7 +2294,8 @@ class LibraryView(ViewerController):
                     disabled=not source or not self._image_provider.can_open(work.work_id),
                     info=f'p.{page_label} ／ {"部分保存 ／ " if partial_saved else ""}{saved}',
                     partial_saved=partial_saved,
-                    downloaded=work.work_id not in getattr(self._image_provider, 'remote_ids', ()),
+                    downloaded=(not work.display_only_pages and
+                                work.work_id not in getattr(self._image_provider, 'remote_ids', ())),
                     count=f'★ {count:,}' if count is not None else None,
                     external=can_external,
                     similar=can_similar,

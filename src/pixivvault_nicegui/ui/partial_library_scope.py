@@ -296,8 +296,13 @@ class PartialLibraryScope:
                 refresh_bookmark_view=False,
                 _projection=(s.library_snapshot(), displayed, pin, key[0]),
             )
-            if v._image_provider is pin:
+            if v._image_provider is pin or getattr(v, "_accepted_partial_input", None) is pin:
                 self.adopted = pin.token != key[0]
+                sparse = tuple(w for w in v.state.snapshot.works if w.display_only_pages)
+                if self.adopted and sparse:
+                    from ..sparse_display import overlay_snapshot
+                    snapshot = overlay_snapshot(snapshot, sparse)
+                    private_history = []
                 self.raw_snapshot = snapshot if self.adopted else None
                 self.history_cache = private_history if self.adopted else []
         finally:
