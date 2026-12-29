@@ -231,3 +231,30 @@ def test_similarity_tagger_and_visual_use_same_optional_lease(monkeypatch, tmp_p
         egara.close()
         tagger.close()
         arbiter.return_unused_shared_lease()
+
+
+def test_documented_busy_reply_retries_only_acquire_then_releases(monkeypatch, tmp_path):
+    helper = gpu.SharedGpuLease(tmp_path / 'python.exe', tmp_path / 'lease.py')
+    cancel, calls, delays = Event(), [], []
+
+    @contextmanager
+    def fixture_pid():
+        yield 31
+
+    def call(command, *args, timeout, owner_pid):
+        calls.append((command, args, owner_pid))
+        if len(calls) == 1:
+            return SimpleNamespace(returncode=2, stdout='busy null free_gib 0')
+        if command == 'acquire':
+            return SimpleNamespace(returncode=0, stdout='acquired ' + json.dumps(
+                {'token': 'fixture_grant', 'expires': gpu.time() + 600}))
+        return SimpleNamespace(returncode=0, stdout='released')
+
+    monkeypatch.setattr(helper, '_owner_pid', fixture_pid)
+    monkeypatch.setattr(helper, '_call', call)
+    monkeypatch.setattr(cancel, 'wait', lambda delay: delays.append(delay) or False)
+    with helper.acquire(cancel):
+        assert delays == [gpu._LEASE_RETRY_SECONDS]
+        assert all(row[1][-2:] == ('--wait', '0') for row in calls)
+    assert [row[0] for row in calls] == ['acquire', 'acquire', 'release']
+    assert calls[-1][1] == ('--token', 'fixture_grant') and all(row[2] == 31 for row in calls)
