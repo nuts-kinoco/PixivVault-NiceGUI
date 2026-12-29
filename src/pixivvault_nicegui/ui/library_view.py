@@ -10,7 +10,7 @@ from dataclasses import replace
 from logging import getLogger
 from time import monotonic
 from uuid import uuid4
-from ..crash_evidence import record_startup_phase
+from ..crash_evidence import record_library_cards, record_startup_phase
 from .view_lifetime import register_view_cleanup, save_generation_retired
 
 from nicegui import ui
@@ -247,6 +247,8 @@ class LibraryView(ViewerController):
     def __init__(self, services: ApplicationServices, *, card_size: str = "large",
                  on_size_change=None, on_premium_search=None, navigation_view=None,
                  opening_bookmarks=False, on_open_preferences=None) -> None:
+        if navigation_view == 'downloaded':
+            record_startup_phase('library_view_begin')
         self.services = services
         self.client = ui.context.client
         self._image_provider = services.acquire_library_images()
@@ -1812,7 +1814,10 @@ class LibraryView(ViewerController):
             if self.bookmarks is not None:
                 self.bookmarks.refresh(reset_controls=not after_viewer)
         # The dedicated bookmark tab constructs its viewer state on open.
-        if self.navigation_view != 'bookmarks':
+        if self.navigation_view == 'downloaded' and bookmark_state is None:
+            # The validated gallery above already contains this entire projection.
+            self._viewer_state_key = (snapshot, (), (), provider)
+        elif self.navigation_view != 'bookmarks':
             self._build_viewer_state()
         self.load_error = False
         self.refresh_error = False
@@ -2167,6 +2172,8 @@ class LibraryView(ViewerController):
                                     action_fields=('representative_id', 'src', 'profile', 'menu', 'open_without_image'),
                                     context=(self.state.query, self.state.filters, self.search_scope)):
             self._author_session = object()
+        if self.navigation_view == 'downloaded' and self.search_scope == 'library':
+            record_library_cards(self.author_cards)
         total = self.state.total_author_count
         matched = self.state.matched_author_count
         filtered = bool(self.state.query) or self.filters != LibraryFilters() or self._new_unread_enabled

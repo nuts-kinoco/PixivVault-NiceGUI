@@ -11,6 +11,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import Response
 from PIL import Image
 
+from .crash_evidence import begin_library_thumbnail, record_startup_phase
 from .media import DemoImageCatalog
 
 
@@ -55,6 +56,16 @@ def register_media_routes(app, catalog: DemoImageCatalog, *, current_catalog=Non
         return Response(content=source.data, media_type='image/gif', headers=headers)
 
     def serve(work_id: str, page_no: str, variant: str, request: Request) -> Response:
+        if variant == 'thumb' and request.method == 'GET':
+            number = begin_library_thumbnail(request)
+            if number is not None:
+                try:
+                    return serve_media(work_id, page_no, variant, request)
+                finally:
+                    record_startup_phase('library_thumb_end', count=number)
+        return serve_media(work_id, page_no, variant, request)
+
+    def serve_media(work_id, page_no, variant, request):
         catalog = current_catalog()
         cache_policy = (catalog.cache_control(work_id) if hasattr(catalog, "cache_control")
                         else "private, max-age=3600")

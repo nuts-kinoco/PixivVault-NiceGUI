@@ -154,6 +154,61 @@ async def test_real_learning_await_and_append_boundaries(trace, outcome):
         assert [r['stage'] for r in rows] == ['learning_fetch_begin','learning_initial_interrupted']
 
 
+@pytest.mark.asyncio
+async def test_first_library_cards_and_bounded_thumbnail_requests(trace, monkeypatch):
+    from fastapi import FastAPI, HTTPException, Request
+    from nicegui import Client, ui
+    from pixivvault_nicegui.library_media_registry import PinnedLibraryImages
+    from pixivvault_nicegui.media_routes import register_media_routes
+    from pixivvault_nicegui.services import ApplicationServices
+
+    original_url = PinnedLibraryImages.url
+    monkeypatch.setattr(PinnedLibraryImages, 'url',
+                        lambda *args: original_url(*args) + '?catalog=demo')
+    services = ApplicationServices(120)
+    client = Client(ui.page('/_library_trace'))
+    try:
+        with client:
+            view = LibraryView(services, navigation_view='downloaded')
+            cards = view.author_grid.props['cards']
+            view.render_authors()
+        assert len(cards) == 4
+
+        def read(_version, work, *_args):
+            if work == cards[1]['representative_id']:
+                raise ValueError
+            return SimpleNamespace(etag='demo', data=b'', media_type='image/png')
+
+        app = FastAPI()
+        register_media_routes(app, SimpleNamespace(get_versioned=read))
+        serve = next(route.endpoint for route in app.routes if route.name == 'serve')
+
+        def get(index, method='GET', extra=b''):
+            card = cards[index]
+            path, _, query = card['src'].partition('?')
+            request = Request(dict(type='http', method=method, path=path,
+                                   query_string=query.encode() + extra, headers=[]))
+            return serve(card['representative_id'], '0', 'thumb', request)
+
+        get(0, 'HEAD')
+        get(0, extra=b'-other')
+        get(3)
+        assert [r['stage'] for r in trace()] == ['library_view_begin', 'library_cards_published']
+        assert trace()[1]['visible'] == '4'
+        get(0)
+        get(0)
+        get(2)
+        with pytest.raises(HTTPException) as error:
+            get(1)
+        assert error.value.status_code == 404
+        assert [(r['stage'], r['count']) for r in trace()[2:]] == [
+            ('library_thumb_' + phase, number)
+            for number in ('1', '3', '2') for phase in ('begin', 'end')]
+    finally:
+        client.delete()
+        services.close()
+
+
 def test_existing_grid_records_changed_aggregate_without_rendering_media(trace):
     from contextlib import nullcontext
     from pixivvault_nicegui.ui import library_view

@@ -33,6 +33,48 @@ def event_for(view):
 
 
 @pytest.mark.asyncio
+async def test_downloaded_first_gallery_built_once(monkeypatch):
+    from pixivvault_nicegui.ui import library_view
+
+    original = library_view.GalleryState
+    builds = []
+
+    def track(artworks):
+        items = tuple(artworks)
+        if items:  # Exclude the empty viewer placeholder.
+            builds.append(items)
+        return original(items)
+
+    monkeypatch.setattr(library_view, 'GalleryState', track)
+    services = ApplicationServices(12)
+    client = Client(ui.page('/_downloaded_first'))
+    try:
+        with client:
+            view = LibraryView(services, navigation_view='downloaded')
+            assert len(builds) == 1
+            assert builds[0] == tuple(work.artwork for work in services.library.works)
+            view._build_viewer_state()
+            assert len(builds) == 1
+    finally:
+        client.delete()
+        services.close()
+
+
+@pytest.mark.asyncio
+async def test_mixed_gallery_keeps_local_and_resolves_remote_only(library):
+    view, services, client = library
+    local = services.library.works[0].artwork
+    remote = replace(local, work_id='90001', title='remote')
+    resolved = replace(remote, title='resolved')
+    with client:
+        view.bookmark_state.adopt_cache([replace(local, title='shadow'), remote], [], None)
+        view._resolved_bookmark_artwork[remote.work_id] = resolved
+        view._build_viewer_state()
+        assert view._viewer_state.artworks == (
+            *[work.artwork for work in services.library.works], resolved)
+
+
+@pytest.mark.asyncio
 async def test_author_name_search_includes_authors_beyond_first_page(library):
     view, services, client = library
     works = tuple(replace(work, author_id=str(i), author_name=f'作家 {i:02}', view_count=0)

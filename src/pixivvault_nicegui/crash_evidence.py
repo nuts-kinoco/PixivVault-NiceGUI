@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import faulthandler
+from itertools import islice
 import os
 from pathlib import Path
 import sys
@@ -17,6 +18,7 @@ import traceback
 
 _active = None
 _STARTUP_STAGES = frozenset((
+    'library_view_begin', 'library_cards_published', 'library_thumb_begin', 'library_thumb_end',
     'media_start', 'media_initial_interrupted', 'library_first_begin', 'library_first_published',
     'background_begin', 'background_verified', 'background_ready', 'background_drained',
     'background_interrupted', 'library_final_begin', 'library_final_published', 'library_final_reused',
@@ -41,7 +43,7 @@ def record_startup_phase(stage, *, count=None, authors=None, visible=None):
     clock = perf_counter_ns()
     try:
         grid = stage in ('library_grid_early', 'library_grid_final')
-        limit = 8 if grid else 3 if stage.startswith(('learning_', 'author_counts_')) else 1
+        limit = 8 if grid else 3 if stage.startswith(('learning_', 'author_counts_', 'library_thumb_')) else 1
         stamp = datetime.now(timezone.utc).isoformat(timespec='milliseconds')
         with capture.startup_lock:
             hits = capture.startup_events.get(stage, 0)
@@ -63,11 +65,37 @@ def record_startup_phase(stage, *, count=None, authors=None, visible=None):
         pass
 
 
+def record_library_cards(cards):
+    capture = _active
+    if capture is None or not cards or capture.library_sample is not None:
+        return
+    # Match the first three visible covers once, without retaining their URLs.
+    capture.library_sample = {
+        hash(card['src']): number
+        for number, card in enumerate(islice(cards.values(), 3), 1) if card.get('src')
+    }
+    record_startup_phase('library_cards_published', visible=len(cards))
+
+
+def begin_library_thumbnail(request):
+    capture = _active
+    if capture is None or not capture.library_sample:
+        return None
+    query = request.scope.get('query_string', b'').decode('latin-1')
+    key = hash(request.scope['path'] + ('?' + query if query else ''))
+    with capture.startup_lock:
+        number = capture.library_sample.pop(key, None)
+    if number is not None:
+        record_startup_phase('library_thumb_begin', count=number)
+    return number
+
+
 class _Capture:
     def __init__(self, stream):
         self.stream = stream
         self.startup_clock = perf_counter_ns()
         self.startup_events = {}
+        self.library_sample = None
         self.startup_grid_totals = {}
         self.startup_lock = threading.Lock()
         self.previous_sys = sys.excepthook
