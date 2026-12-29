@@ -465,3 +465,59 @@ def test_quasar_preview_uses_same_skeleton_and_respects_reduced_motion(image_pag
     resolve(page, pending, 'preview')
     expect(skeleton).to_be_hidden()
     expect(page.locator('img')).to_have_js_property('naturalWidth', 160)
+
+def test_sparse_library_context_menu_stays_local(image_page):
+    """Use the product card payload and rendered menu; abort all external traffic."""
+    from types import SimpleNamespace
+    from pixivvault_nicegui.author_zip_catalog import Store, _pages
+    from pixivvault_nicegui import sparse_display
+    from pixivvault_nicegui.ui.library_view import LibraryView
+
+    source = Store('author(456)', None, 'author', '2026-12-30T00:00:00+00:00')
+    pages = _pages([('work(123)_1.png', 10, (1,)), ('work(123)_3.png', 10, (3,))],
+                   source, ())
+    work = sparse_display.rows('456', pages)['123'].library_work()
+    view = LibraryView.__new__(LibraryView)
+    view.services = SimpleNamespace(desktop=object())
+    view.similarity = object()
+    view._saved_thumbnail = lambda *_: False
+    view._image_provider = SimpleNamespace(
+        url=lambda *_: '/media/sparse', can_open=lambda *_: True,
+        can_open_external=lambda *_: False)
+    card = view._make_page_card(SimpleNamespace(work=work, page_no=1, legacy_page_no=2))
+    assert work.display_only_pages == (0, 2)
+    assert [(e['key'], e['enabled'], e['href']) for e in card['menu']] == [
+        ('similar', False, None), ('external', False, None),
+        ('pixiv', True, 'https://www.pixiv.net/artworks/123'),
+    ]
+
+    page, pending, expect = image_page
+    page.add_script_tag(path=UI / 'focus_recovery.js')
+    outbound = []
+    popups = []
+    page.context.on('request', lambda req: outbound.append(req.url)
+                    if not req.url.startswith(('data:', 'blob:', ORIGIN + '/')) else None)
+    page.on('popup', lambda popup: popups.append(popup.url))
+    page.evaluate("""card => {
+        window.path_prefix = '';
+        window.cardEvents = [];
+        Vue.createApp({render:() => Vue.h(CardGrid, {
+            cards:[card], layout:'library-page', grid_active:true, render_epoch:1, retry_epoch:0,
+            onCardAction:event => cardEvents.push(event),
+        })}).use(Quasar).mount('#app');
+    }""", card)
+    resolve(page, pending, 'sparse')
+    tile = page.locator('.pv-library-page-card')
+    expect(tile).to_be_visible()
+    assert outbound == [] and popups == [] and page.evaluate('cardEvents') == []
+    tile.click(button='right')
+    menu = page.get_by_role('menu')
+    expect(menu).to_be_visible()
+    expect(menu.get_by_test_id(card['menu'][2]['testid'])).to_have_attribute(
+        'href', 'https://www.pixiv.net/artworks/123')
+    for item in card['menu'][:2]:
+        assert menu.get_by_test_id(item['testid']).get_attribute('href') is None
+    assert outbound == [] and popups == [] and page.evaluate('cardEvents') == []
+    page.keyboard.press('Escape')
+    expect(menu).not_to_be_visible()
+    assert outbound == [] and popups == [] and page.evaluate('cardEvents') == []
