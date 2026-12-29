@@ -83,6 +83,7 @@ def read_page(owner, work, logical_page, variant, *, proofs=None):
     from .author_zip_catalog import ExternalBinding, read
     from .image_budget import open_bounded_image, thumbnail_png, MAX_ORIGINAL_PIXELS
     from .image_original import verified_view_blob
+    from .managed_download_catalog import _DECODE, _MAX_SOURCE
     from .managed_downloads import _STAND_IN_SHA
     from .media import ImageBlob
     page = checked_page(owner, work, logical_page)
@@ -90,17 +91,19 @@ def read_page(owner, work, logical_page, variant, *, proofs=None):
     binding = ExternalBinding(page.store.container, (page.name,), (page.store,), (page.stamp,),
                               {} if proofs is None else proofs)
     fmt = "jpeg" if page.ext in ("jpg", "jpeg") else page.ext
-    data = read(owner.author_storage, binding, 0, {"bytes": page.size, "format": fmt, "sha256": None})
-    proof = binding.proofs[0]
-    if proof["sha256"] == _STAND_IN_SHA:
-        raise ValueError("sparse page quarantined")
-    if variant == "thumb":
-        with open_bounded_image(data, max_pixels=MAX_ORIGINAL_PIXELS) as image:
-            content = thumbnail_png(image)
-        blob = ImageBlob(content, "image/png", '"' + sha256(content).hexdigest() + '"')
-    else:
-        blob = verified_view_blob(data, expected_size=(proof["width"], proof["height"]),
-                                  known_sha256=proof["sha256"], already_decoded=True)
+    with _DECODE:
+        data = read(owner.author_storage, binding, 0, {"bytes": page.size, "format": fmt, "sha256": None})
+        proof = binding.proofs[0]
+        if proof["sha256"] == _STAND_IN_SHA:
+            raise ValueError("sparse page quarantined")
+        if variant == "thumb":
+            with open_bounded_image(data, max_pixels=MAX_ORIGINAL_PIXELS) as image:
+                content = thumbnail_png(image)
+            blob = ImageBlob(content, "image/png", '"' + sha256(content).hexdigest() + '"')
+        else:
+            blob = verified_view_blob(data, expected_size=(proof["width"], proof["height"]),
+                                      known_sha256=proof["sha256"], already_decoded=True,
+                                      max_bytes=_MAX_SOURCE)
     if checked_page(owner, work, logical_page) != page:
         raise ValueError("sparse page changed after reading")
     return blob
