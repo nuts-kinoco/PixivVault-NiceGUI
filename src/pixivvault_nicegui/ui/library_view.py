@@ -2955,6 +2955,8 @@ class LibraryView(ViewerController):
     def explicit_save_refreshed(self):
         if not self.closed and self.active:
             with self.client:
+                # This banner is independent of deferred viewer/scope redraws.
+                self._sync_recovery_notice()
                 if getattr(self, 'bookmark_state', None) is not None:
                     self._refresh_bookmark_projection(refresh_local=True)
                 else:

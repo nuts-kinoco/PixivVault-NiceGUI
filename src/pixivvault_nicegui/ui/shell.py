@@ -376,13 +376,11 @@ class DemoShell:
         self._startup_notice.delete()
         record_startup_phase('startup_notice_cleared')
         DemoShell._sync_startup_preferences(self)
-        for view in (getattr(self, 'library', None), getattr(self, 'bookmarks_host', None)):
-            refresh = getattr(view, 'reload', None)
-            if callable(refresh) and getattr(view, 'active', False):
-                refresh(preserve=True, after_viewer=True)
-        from .ugoira_view import UgoiraLibraryView
-        if isinstance(getattr(self, 'library', None), UgoiraLibraryView):
-            self.library.explicit_save_refreshed()
+        # Registered display owners are the real children (including wrappers'
+        # children), rather than shell attributes tied to one navigation shape.
+        for view in tuple(getattr(self.services, '_explicit_save_views', ())):
+            view.explicit_save_refreshed()
+        record_startup_phase('startup_catalog_views_notified')
         download = getattr(self, 'job_views', {}).get('download')
         refresh_counts = getattr(download, 'refresh_counts_after_verification', None)
         if callable(refresh_counts):

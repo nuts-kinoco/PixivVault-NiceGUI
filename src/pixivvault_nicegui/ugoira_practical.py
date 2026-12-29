@@ -289,8 +289,8 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
             identity = (key[0], entry.get('gif_receipt', entry['proof']['receipt']))
             distinct.setdefault(identity, (key, entry))
         return tuple(entry for key, entry in sorted(distinct.values(), key=lambda pair: pair[0]))
-    def saved_work_keys(self):
-        """Count verified completion metadata without opening animation payloads."""
+    def saved_work_keys(self, *, metadata_only=False):
+        """Count completion metadata; startup summaries must never verify payloads."""
         keys, seen = set(), set()
         for job in self._completed_jobs():
             try:
@@ -298,8 +298,11 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
                 key = spec['work_id'], spec['output']
                 if key in seen:
                     continue
-                from .saved_media_guard import media_status, UNTRACKED
-                if media_status(self, 'ugoira', job.job_id, generation=job.result) == UNTRACKED:
+                from .saved_media_guard import CORRUPT, PENDING, UNTRACKED, media_status
+                status = media_status(self, 'ugoira', job.job_id, generation=job.result)
+                if metadata_only and status in (CORRUPT, PENDING):
+                    continue
+                if status == UNTRACKED and not metadata_only:
                     self.entry(job)
                 self._verify_count_receipt(job, spec)
             except (OSError, ValueError, TypeError):
@@ -308,6 +311,9 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
             seen.add(key)
             keys.add((spec['author_id'], spec['work_id']))
         return keys
+
+    def saved_work_keys_metadata(self):
+        return self.saved_work_keys(metadata_only=True)
 
     def _verify_count_frames(self, path, spec, *, expected=None):
         match = re.fullmatch(r'frames/([a-f0-9]{32})/receipt[.]json', path or '')

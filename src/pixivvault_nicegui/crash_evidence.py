@@ -23,6 +23,9 @@ _STARTUP_STAGES = frozenset((
     'library_grid_early', 'library_grid_final', 'startup_notice_cleared',
     'learning_requested', 'learning_fetch_begin', 'learning_fetch_end',
     'learning_apply_begin', 'learning_apply_end', 'learning_initial_interrupted',
+    'startup_catalog_views_notified', 'learning_restore_begin', 'learning_restore_end',
+    'learning_restore_interrupted', 'author_counts_begin', 'author_counts_end',
+    'author_counts_interrupted',
 ))
 
 
@@ -38,7 +41,7 @@ def record_startup_phase(stage, *, count=None, authors=None, visible=None):
     clock = perf_counter_ns()
     try:
         grid = stage in ('library_grid_early', 'library_grid_final')
-        limit = 8 if grid else 3 if stage.startswith('learning_') else 1
+        limit = 8 if grid else 3 if stage.startswith(('learning_', 'author_counts_')) else 1
         stamp = datetime.now(timezone.utc).isoformat(timespec='milliseconds')
         with capture.startup_lock:
             hits = capture.startup_events.get(stage, 0)

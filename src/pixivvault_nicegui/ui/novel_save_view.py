@@ -390,6 +390,7 @@ class NovelDownloadView:
 
 class NovelLibraryView:
     PAGE_CHARS = 8000
+    explicit_save_kind_prefix = 'novel-'
 
     def __init__(self, services, **_):
         self.services = services
@@ -439,6 +440,18 @@ class NovelLibraryView:
                 window.pvFocus.restore({{origin: button, near: root}});
         }}""")
         register_view_cleanup(self.client, self.close)
+        owners = getattr(services, '_explicit_save_views', None)
+        if owners is not None:
+            owners.add(self)
+
+    def explicit_save_refreshed(self):
+        if not self._valid():
+            return
+        self.epoch += 1
+        self.root.props["data-epoch"] = str(self.epoch)
+        self.root.update()
+        if not self.busy:
+            self._loading_task = asyncio.create_task(self.refresh())
 
     def _js(self):
         return (f"() => {{const d=document.getElementById('{self.root.html_id}').dataset;"

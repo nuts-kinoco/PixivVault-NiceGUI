@@ -369,7 +369,9 @@ async def test_shell_keeps_pending_notice_until_background_finishes(stale):
     generation = object()
     reloads = []
     shell = SimpleNamespace(closed=False, services=SimpleNamespace(
-            closing=False, preferences=object(), preference_consumers=lambda: (), media_startup=startup),
+            closing=False, preferences=object(), preference_consumers=lambda: (), media_startup=startup,
+            _explicit_save_views=(SimpleNamespace(explicit_save_refreshed=lambda: reloads.append(
+                {'preserve': True, 'after_viewer': True})),)),
         _startup=startup, _settings_generation=lambda: generation if startup.background_done else None,
         _startup_notice=notice, _startup_preferences_view=SimpleNamespace(opened=True,
             sync_startup_editing=lambda token, **options: reason.set_text(

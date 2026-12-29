@@ -534,10 +534,18 @@ class DiscoveryLearningService(LearningService):
         return self._submit(self._trend_snapshot, snapshot).result()['rows']
 
     async def open_session(self):
-        if self.local_tag_view is not None:
-            self.refresh_saved_seeds()
-        snapshot = self.local_tag_view.snapshot() if self.local_tag_view else None
-        return await self._wait(self._submit(self._open_session, snapshot))
+        from .crash_evidence import record_startup_phase
+        record_startup_phase('learning_restore_begin')
+        try:
+            if self.local_tag_view is not None:
+                self.refresh_saved_seeds()
+            snapshot = self.local_tag_view.snapshot() if self.local_tag_view else None
+            result = await self._wait(self._submit(self._open_session, snapshot))
+        except BaseException:
+            record_startup_phase('learning_restore_interrupted')
+            raise
+        record_startup_phase('learning_restore_end')
+        return result
 
     def _open_session(self, local_snapshot=None):
         snapshot = super()._open_session()

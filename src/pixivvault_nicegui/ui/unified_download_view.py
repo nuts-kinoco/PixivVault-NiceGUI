@@ -772,11 +772,15 @@ class UnifiedDownloadView:
                 return False
             if not (force or changed) and time.monotonic() - self._counts_at < 30.0:
                 return False
+            from ..crash_evidence import record_startup_phase
+            record_startup_phase('author_counts_begin')
             try:
                 work_counts = dict(await asyncio.to_thread(counts))
             except Exception:
+                record_startup_phase('author_counts_interrupted')
                 self._counts_failed_revision = revision
                 return False
+            record_startup_phase('author_counts_end', authors=len(work_counts))
             if self.closed:
                 return False
             self.work_counts = work_counts

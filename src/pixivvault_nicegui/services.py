@@ -2359,9 +2359,17 @@ class ApplicationServices:
         await asyncio.to_thread(self.sync_visual_preference)
 
     def saved_discovery_ids(self):
+        """Use the published visible generation for candidate exclusions only."""
         if self.closing:
             return frozenset()
-        return self._saved_library_ids()
+        # A listing is not proof of a readable page. Verified reads, destructive
+        # actions and download decisions continue to use their own checks.
+        published = self.library
+        saved = {work.work_id for work in published.works}
+        if self.ugoira is not None:
+            metadata_keys = getattr(self.ugoira, 'saved_work_keys_metadata', self.ugoira.saved_work_keys)
+            saved.update(work_id for _author_id, work_id in metadata_keys())
+        return frozenset(saved)
 
     def _visual_saved_library_ids(self):
         if self.closing:
@@ -6021,13 +6029,16 @@ class ApplicationServices:
             raise MediaVerificationPending('保存データを確認中です。')
         repository = self.library_repository
         legacy_works = repository.saved_work_keys() if repository is not None else ()
-        with_dates = getattr(self.managed_downloads, 'saved_receipts_with_dates_tolerant', None) or getattr(self.managed_downloads, 'saved_receipts_with_dates', None)
-        receipts = with_dates(verify_pages=False) if callable(with_dates) else ()
+        counts = (getattr(self.managed_downloads, 'saved_receipts_for_author_counts', None)
+                  or getattr(self.managed_downloads, 'saved_receipts_with_dates_tolerant', None)
+                  or getattr(self.managed_downloads, 'saved_receipts_with_dates', None))
+        receipts = counts(verify_pages=False) if callable(counts) else ()
         other_works = set()
         if self.novel_jobs is not None:
             other_works.update(self.novel_jobs.saved_work_keys())
         if self.ugoira is not None:
-            other_works.update(self.ugoira.saved_work_keys())
+            metadata_keys = getattr(self.ugoira, 'saved_work_keys_metadata', self.ugoira.saved_work_keys)
+            other_works.update(metadata_keys())
         return saved_counts_by_author(receipts, legacy_works=legacy_works, other_managed_works=other_works)
 
     async def _confirm_bookmark_run_account(self):

@@ -570,3 +570,12 @@ def test_low_level_saved_media_call_sites_are_audited():
     preload = functions['managed_download_catalog.py', 'ManagedDownloadCatalog.preload_blob_valid']
     assert sum(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                and node.func.attr == 'preload_permitted' for node in ast.walk(preload)) == 2
+
+
+
+def test_metadata_only_count_does_not_verify_untracked_playback(deferred_owner):
+    owner, _ = deferred_owner
+    reads = []
+    owner.entry = lambda job: reads.append(job.job_id)
+    owner.saved_work_keys_metadata()
+    assert reads == []

@@ -1628,6 +1628,18 @@ class ManagedPixivDownloads:
                          for relative, receipt, digest in snapshot.receipts)
         raise ManagedDownloadError('managed catalog snapshot changed')
 
+    def saved_receipts_for_author_counts(self, *, verify_pages=False):
+        """Metadata-only projection. It grants no permission to open or reuse bytes."""
+        from .saved_media_guard import CORRUPT, media_status
+        if verify_pages:
+            raise ValueError('author counts must not read image payloads')
+        snapshot, _ = self._catalog_snapshot_tolerant(verify_pages=False, list_external=True)
+        return tuple((relative, receipt, digest, None)
+                     for relative, receipt, digest in snapshot.receipts
+                     if snapshot.source_pages.get(receipt['work_id'])
+                     and media_status(self, 'image', receipt['work_id'],
+                                      generation=(relative, digest)) != CORRUPT)
+
     def visible_source_pages(self, work_id: str) -> tuple[int, ...]:
         if self.closed or type(work_id) is not str or not _ID.fullmatch(work_id):
             raise ManagedDownloadError('managed page identity rejected')
