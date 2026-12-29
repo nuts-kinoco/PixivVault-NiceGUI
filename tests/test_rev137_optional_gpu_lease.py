@@ -178,3 +178,56 @@ def test_absent_or_self_referential_runtime_is_optional(monkeypatch, tmp_path):
     monkeypatch.setattr(gpu.sys, 'frozen', True, raising=False)
     monkeypatch.setattr(gpu.sys, 'executable', str(py))
     assert gpu.load_profile_gpu_lease(tmp_path) is None
+
+
+def test_similarity_tagger_and_visual_use_same_optional_lease(monkeypatch, tmp_path):
+    from pixivvault_nicegui.visual_preference_worker import VisualPreferenceWorker
+    from test_gpuarb_inference import fake_ort, make_egara, make_tagger
+
+    events, saved = [], Event()
+    def run(provider, tagging):
+        assert provider == 'CUDAExecutionProvider'
+        events.append('tag' if tagging else 'embed')
+
+    class InProcessHelper:
+        @contextmanager
+        def acquire(self, *_args):
+            events.append('acquire')
+            try:
+                yield SimpleNamespace(expires=gpu.time() + 600, renew=lambda: gpu.time() + 600)
+            finally:
+                assert egara.provider_active is None and tagger.session is None
+                events.append('release')
+
+    def commit(*_args, **_kwargs):
+        saved.set()
+        return True
+
+    store = SimpleNamespace(capture_event_epoch=lambda: 0, capture_embedding_epoch=lambda: 0,
+                            has_candidate_embedding=lambda _: False,
+                            put_candidate_embedding=commit, invalidate=lambda _: None)
+    arbiter = gpu.GpuInferenceArbiter(shared_lease=InProcessHelper())
+    fake_ort(monkeypatch, run=run)
+    egara = make_egara(tmp_path, provider='cuda', gpu_arbiter=arbiter)
+    tagger = make_tagger(monkeypatch, tmp_path, gpu_arbiter=arbiter)
+    worker = VisualPreferenceWorker(store, egara.model_path, model_sha=egara.model_sha256,
+                                   gpu_arbiter=arbiter, provider='cuda')
+    try:
+        assert egara.infer_with_meta(b'neutral')[1] == 'cuda'
+        assert tagger.predict(b'neutral') == [('synthetic', .97)]
+        worker.start()
+        assert worker.submit_image('1', 0, SimpleNamespace(data=b'neutral', variant='regular_view'))
+        assert saved.wait(3)
+        worker.stop()
+        assert events == ['acquire', 'embed', 'tag', 'embed']
+        egara.close()
+        assert arbiter.return_unused_shared_lease() is False
+        assert events == ['acquire', 'embed', 'tag', 'embed']
+        tagger.close()
+        assert arbiter.return_unused_shared_lease()
+        assert events == ['acquire', 'embed', 'tag', 'embed', 'release']
+    finally:
+        worker.stop()
+        egara.close()
+        tagger.close()
+        arbiter.return_unused_shared_lease()

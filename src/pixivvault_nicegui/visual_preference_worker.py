@@ -435,6 +435,7 @@ class VisualPreferenceWorker:
                     if release:
                         predictor.close()
                         predictor = None
+                        self._arbiter.return_unused_shared_lease()
                 with self._condition:
                     self._in_flight = False
                     while self._check_running():
@@ -514,6 +515,8 @@ class VisualPreferenceWorker:
             try:
                 if predictor is not None:
                     predictor.close()
+                    if self.provider == 'cuda':
+                        self._arbiter.return_unused_shared_lease()
             except SharedGpuLeaseReleaseError:
                 phase, error = 'failed', 'lease_release_failure'
                 self._lease_release_unconfirmed = True

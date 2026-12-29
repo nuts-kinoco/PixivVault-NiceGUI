@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 import json
 import logging
+import os
 import re
 from math import isfinite
 from pathlib import Path
@@ -34,13 +35,17 @@ _LEASE_FILE = 'gpu-lease.json'
 _LOG = logging.getLogger(__name__)
 
 
+def _absolute_local(path):
+    return path.is_absolute() and (os.name != 'nt' or len(path.drive) == 2 and path.drive.endswith(':'))
+
+
 def load_profile_gpu_lease(profile_root):
     """Opt in only with two present, absolute, local paths. Default is off."""
     from .managed_downloads import _json_unique, _read_bounded, _safe_path
     from .test_owner_runtime import require_inside
     try:
         path = Path(profile_root) / _LEASE_FILE
-        if not path.is_absolute():
+        if not _absolute_local(path):
             return None
         require_inside(path)
         _safe_path(path, file=True)
@@ -50,7 +55,7 @@ def load_profile_gpu_lease(profile_root):
         if any(type(value) is not str for value in data.values()):
             return None
         python, script = (Path(data[key]) for key in ('python', 'script'))
-        if (not python.is_absolute() or not script.is_absolute() or script.suffix.lower() != '.py'
+        if (not _absolute_local(python) or not _absolute_local(script) or script.suffix.lower() != '.py'
                 or not re.fullmatch(r'python(?:w|[0-9.]+)?(?:\.exe)?', python.name.lower())):
             return None
         for target in (python, script):
@@ -182,8 +187,8 @@ class SharedGpuLease:
                                       owner_pid=owner_pid)
             except SharedGpuLeaseError:
                 raise SharedGpuLeaseReleaseError('shared GPU lease release unconfirmed') from None
-            if (released.returncode and not
-                    released.stdout.startswith(('token mismatch', 'not holder'))):
+            if not ((released.returncode == 0 and released.stdout.strip() == 'released') or
+                    (released.returncode == 1 and released.stdout.startswith(('token mismatch', 'not holder')))):
                 raise SharedGpuLeaseReleaseError('shared GPU lease release unconfirmed')
 
 
@@ -467,6 +472,17 @@ class GpuInferenceArbiter:
                 self._stop_listeners.discard(callback)
 
         return unsubscribe
+
+    def return_unused_shared_lease(self):
+        """Return an unused external token without evicting another engine's model."""
+        with self._condition:
+            held = self._held_lease
+            if held is None:
+                return True
+        try:
+            return self._release(stop=False, expected_lease=held, only_if_empty=True)
+        except ExceptionGroup:
+            raise SharedGpuLeaseReleaseError('shared GPU lease release unconfirmed') from None
 
     def release_idle(self):
         """Release retained sessions if neither a job nor a waiter needs them."""
