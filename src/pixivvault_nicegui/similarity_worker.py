@@ -222,13 +222,34 @@ class SimilarityWorker:
         except Exception:
             return False
 
+    def _try_release_idle(self, warned: bool) -> tuple[bool, bool]:
+        try:
+            return DEFAULT_GPU_ARBITER.release_idle(), warned
+        except ExceptionGroup:
+            if not warned:
+                _LOG.warning('Similarity GPU idle release did not complete')
+                warned = True
+            return False, warned
+
     def _wait_while_yielding(self, generation: int) -> bool:
+        release_at = None
+        released = False
+        warned = False
         while self._is_current(generation):
             DEFAULT_GPU_ARBITER.check_scope()
             self._yield_wake.clear()
             if not self._should_yield():
                 return True
-            self._yield_wake.wait(_YIELD_POLL_SECONDS)
+            now = monotonic()
+            if release_at is None:
+                release_at = now + self._idle_seconds
+            if not released and now >= release_at:
+                released, warned = self._try_release_idle(warned)
+                if not released:
+                    release_at = monotonic() + _IDLE_RELEASE_RETRY_SECONDS
+            wait_seconds = (_YIELD_POLL_SECONDS if released else
+                            min(_YIELD_POLL_SECONDS, max(0.0, release_at - monotonic())))
+            self._yield_wake.wait(wait_seconds)
         return False
 
     def _scan_pages(self, generation: int) -> None:
@@ -331,13 +352,7 @@ class SimilarityWorker:
         deadline = None if timeout is None else monotonic() + timeout
         warned = False
         while not self._signal.is_set():
-            try:
-                released = DEFAULT_GPU_ARBITER.release_idle()
-            except ExceptionGroup:
-                if not warned:
-                    _LOG.warning('Similarity GPU idle release did not complete')
-                    warned = True
-                released = False
+            released, warned = self._try_release_idle(warned)
             remaining = None if deadline is None else max(0, deadline - monotonic())
             if released or remaining == 0:
                 self._signal.wait(remaining)
