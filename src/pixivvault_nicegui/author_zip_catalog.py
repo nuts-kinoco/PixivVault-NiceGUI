@@ -1,7 +1,7 @@
 """Read-only index of original-format author folders and ZIP directories."""
 from collections import defaultdict
 from datetime import datetime, timezone
-from hashlib import sha256
+from hashlib import blake2b, sha256
 import json
 import os
 import re
@@ -217,6 +217,58 @@ def _inspect(data, entry):
         return 'gif', metadata['width'], metadata['height']
     _, fmt, width, height = _image(data)
     return fmt, width, height
+
+
+_THUMB_SAMPLE_BYTES = 4096
+
+
+def _sample_file_digest(stream, size):
+    """Bounded head+mid+tail digest to catch same-size/same-mtime edits without full read."""
+    hasher = blake2b(digest_size=16)
+    if size <= _THUMB_SAMPLE_BYTES * 3:
+        stream.seek(0)
+        hasher.update(stream.read(size))
+    else:
+        stream.seek(0)
+        hasher.update(stream.read(_THUMB_SAMPLE_BYTES))
+        stream.seek((size - _THUMB_SAMPLE_BYTES) // 2)
+        hasher.update(stream.read(_THUMB_SAMPLE_BYTES))
+        stream.seek(size - _THUMB_SAMPLE_BYTES)
+        hasher.update(stream.read(_THUMB_SAMPLE_BYTES))
+    return hasher.hexdigest()
+
+
+def thumb_disk_key(storage, binding, index, entry, work_id, source_page, digest):
+    """Validate pinned file/ZIP identity without decompressing or decoding pixels."""
+    path = binding.path(storage.parent, index)
+    size = entry['bytes']
+    archive_stamp = binding.stores[index].archive_stamp
+    try:
+        with _open_archive_bytes(path) as stream:
+            if archive_stamp:
+                if tuple(storage._zip_stamped(path, stream)) != archive_stamp:
+                    raise ValueError('archive changed')
+                with _open_checked_directory(stream) as archive:
+                    info = archive.getinfo(binding.names[index])
+                    if (info.file_size != size or (info.header_offset, info.CRC, info.compress_size)
+                            != binding.stamps[index]):
+                        raise ValueError('member changed')
+                if tuple(storage._zip_stamped(path, stream)) != archive_stamp:
+                    raise ValueError('archive changed')
+                stamp_str = ':'.join(str(x) for x in archive_stamp)
+                return (
+                    f'managed-ext-thumb-v1:{work_id}:{source_page}:{digest}:zip:'
+                    f'{stamp_str}:{info.CRC}:{info.file_size}:{info.compress_size}:{info.header_offset}'
+                )
+            if _folder_stamp(_zip_path_info(stream, path)) != binding.stamps[index]:
+                raise ValueError('folder page changed')
+            sample = _sample_file_digest(stream, size)
+            if _folder_stamp(_zip_path_info(stream, path)) != binding.stamps[index]:
+                raise ValueError('folder page changed')
+            stamp_str = ':'.join(str(x) for x in binding.stamps[index])
+            return f'managed-ext-thumb-v1:{work_id}:{source_page}:{digest}:file:{stamp_str}:{sample}'
+    except (*_ERRORS, KeyError):
+        raise PublishedContentChanged('original page unavailable or changed') from None
 
 
 def read(storage, binding, index, entry):

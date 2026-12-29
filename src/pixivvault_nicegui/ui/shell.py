@@ -1112,7 +1112,7 @@ class DemoShell:
                     from .media_views import MediaLibraryView
                     self.library = MediaLibraryView(self.services, card_size=self.card_size,
                                                    on_size_change=self.change_card_size,on_premium_search=self.open_premium_search, navigation_view="downloaded",
-                                                   on_open_preferences=self.open_preferences)
+                                                   on_open_preferences=self.open_preferences, active=True)
                 elif 'ugoira' in self.saved_media_kinds:
                     from .ugoira_view import UgoiraLibraryView
                     self.library = UgoiraLibraryView(self.services)

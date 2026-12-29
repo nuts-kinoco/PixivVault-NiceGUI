@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import BoundedSemaphore, RLock, local
 from types import MappingProxyType
 import hashlib
+import os
 import re
 
 from PIL import Image, UnidentifiedImageError
@@ -24,7 +25,7 @@ _ID = re.compile(r"[1-9][0-9]{0,19}\Z")
 _SHA = re.compile(r"[a-f0-9]{64}\Z")
 _PATH = re.compile(r"(?:outputs|generations|author-zip)/work-([1-9][0-9]{0,19})-[a-f0-9]{32}/receipt\.json\Z")
 _CONTROL_RECEIPT_TEXT = re.compile(r'[\x00-\x1f\x7f]')
-_DECODE = BoundedSemaphore(2)
+_DECODE = BoundedSemaphore(min(8, max(4, os.cpu_count() or 4)))
 _CACHE_LIMIT = 32 * 1024 * 1024
 _MAX_SOURCE = IMAGE_LIMIT
 _card_batch = local()
@@ -302,6 +303,38 @@ class ManagedDownloadCatalog:
 
     def _decode(self, relative, receipt, digest, page_no, variant, cache, generation, *, cached=None):
         source_page = self.source_pages[receipt['work_id']][page_no]
+        key = (receipt["work_id"], page_no, variant)
+        probed_disk_key = None
+        if variant == "thumb":
+            probe = getattr(self._writer, "thumbnail_disk_key", None)
+            if callable(probe):
+                disk_enabled = (
+                    cache is not None
+                    and (not hasattr(cache, "owner") or cache.owner.disk is not None)
+                )
+                if cached is not None:
+                    probed_disk_key = probe(relative, source_page, digest)
+                    if probed_disk_key is not None:
+                        with self._lock:
+                            self._entry(receipt["work_id"], page_no, variant)
+                            if self._closed:
+                                raise MediaUnavailable("catalog closed")
+                        return cached
+                elif disk_enabled:
+                    try:
+                        probed_disk_key = probe(relative, source_page, digest, post_check=False)
+                    except TypeError:
+                        probed_disk_key = probe(relative, source_page, digest)
+                    if probed_disk_key is not None:
+                        hit = cache.get(key, disk_key=probed_disk_key, generation=generation)
+                        if hit is not None:
+                            with self._lock:
+                                self._entry(receipt["work_id"], page_no, variant)
+                            self._check_visibility(receipt["work_id"], source_page)
+                            with self._lock:
+                                if self._closed:
+                                    raise MediaUnavailable("catalog closed")
+                            return hit
         raw = self._writer.read_saved_page(relative, source_page, digest)
         entry = self._checked_entry(relative, receipt, digest, source_page)
         if not isinstance(raw, bytes) or len(raw) != entry["bytes"] or hashlib.sha256(raw).hexdigest() != entry["sha256"]:
@@ -340,6 +373,22 @@ class ManagedDownloadCatalog:
                 return blob
             except ValueError:
                 raise MediaUnavailable('saved original image could not be verified') from None
+        disk_key = (
+            probed_disk_key
+            if probed_disk_key is not None
+            else ("managed-thumbnail-v1:" + receipt["work_id"] + ":" + str(source_page) + ":" + entry["sha256"] + ":" + digest)
+            if variant == "thumb" else None
+        )
+        if cache is not None and disk_key is not None and probed_disk_key is None:
+            hit = cache.get(key, disk_key=disk_key, generation=generation)
+            if hit is not None:
+                with self._lock:
+                    self._entry(receipt["work_id"], page_no, variant)
+                self._check_visibility(receipt["work_id"], source_page)
+                with self._lock:
+                    if self._closed:
+                        raise MediaUnavailable("catalog closed")
+                return hit
         with _DECODE:
             with self._lock:
                 self._entry(receipt["work_id"], page_no, variant)
@@ -347,11 +396,6 @@ class ManagedDownloadCatalog:
             with self._lock:
                 if self._closed:
                     raise MediaUnavailable("catalog closed")
-            disk_key=("managed-thumbnail-v1:"+receipt["work_id"]+":"+str(source_page)+":"+entry["sha256"]+":"+digest) if variant=="thumb" else None
-            key=(receipt["work_id"],page_no,variant)
-            if cache is not None and disk_key is not None:
-                cached=cache.get(key,disk_key=disk_key,generation=generation)
-                if cached is not None:return cached
             try:
                 with open_bounded_image(raw, max_pixels=_MAX_PIXELS) as img:
                     if img.width != entry["width"] or img.height != entry["height"]:

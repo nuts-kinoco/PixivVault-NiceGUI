@@ -1901,6 +1901,85 @@ class ManagedPixivDownloads:
         if state is not None:
             state.reject_verified('image', work_id, (relative, digest))
 
+    def thumbnail_disk_key(self, relative_receipt: str, page_no: int, expected_receipt_sha256: str,
+                           *, post_check: bool = True) -> str | None:
+        """Bounded identity probe for thumbnail disk-cache lookup without full payload decode."""
+        if self.closed:
+            raise ManagedDownloadError('managed download is closed')
+        if (type(page_no) is not int or type(expected_receipt_sha256) is not str
+                or not _SHA.fullmatch(expected_receipt_sha256)):
+            raise ManagedDownloadError('saved page request rejected')
+        if self.author_storage and isinstance(relative_receipt, str) and relative_receipt.startswith('author-zip/'):
+            from .author_zip_catalog import thumb_disk_key
+            receipt, binding = _external_page(self, relative_receipt, expected_receipt_sha256, page_no)
+            generation = (relative_receipt, expected_receipt_sha256)
+            try:
+                disk_key = thumb_disk_key(
+                    self.author_storage, binding, page_no, receipt['files'][page_no],
+                    receipt['work_id'], page_no, expected_receipt_sha256,
+                )
+            except ValueError:
+                self._reject_changed_page(receipt['work_id'], *generation)
+                raise
+            if post_check:
+                _external_page(self, relative_receipt, expected_receipt_sha256, page_no)
+            return disk_key
+        receipt, digest = self._receipt(relative_receipt, verify_pages=False, recover=False)
+        if digest != expected_receipt_sha256 or not 0 <= page_no < receipt['page_count']:
+            raise ManagedDownloadError('saved page snapshot changed')
+        wid = receipt['work_id']
+        self.assert_page_visible(wid, page_no)
+        if page_no in _stand_in_pages(receipt):
+            raise ManagedPageQuarantined('managed page is quarantined')
+        entry = receipt['files'][page_no]
+        from .author_storage import _open_archive_bytes, _open_checked_directory, _zip_path_info
+        from .author_zip_catalog import _sample_file_digest
+        binding = self.author_binding(receipt, digest)
+        if binding and binding[1][page_no] is not None:
+            path = self.author_storage.checked_location(binding, page_no)
+            member = binding[1][page_no]
+            with _open_archive_bytes(path) as stream:
+                before = _zip_path_info(stream, path)
+                if binding[0].lower().endswith('.zip'):
+                    with _open_checked_directory(stream) as archive:
+                        info = archive.getinfo(member)
+                        if info.file_size != entry['bytes']:
+                            raise ManagedDownloadError('saved page size changed')
+                        member_tag = f'zip:{info.CRC}:{info.file_size}:{info.compress_size}:{info.header_offset}'
+                else:
+                    if before.st_size != entry['bytes']:
+                        raise ManagedDownloadError('saved page size changed')
+                    member_tag = 'file:' + _sample_file_digest(stream, before.st_size)
+                after = _zip_path_info(stream, path)
+                if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != (
+                        before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns):
+                    raise ManagedDownloadError('saved page changed during probe')
+            disk_key = (
+                f"managed-thumbnail-v2:{wid}:{page_no}:{entry['sha256']}:{digest}:"
+                f"{before.st_dev}:{before.st_ino}:{before.st_size}:{before.st_mtime_ns}:{member_tag}"
+            )
+        else:
+            path = native_io_path(self.root / relative_receipt).parent / entry['name']
+            _safe_path(path, file=True)
+            if not path.exists():
+                return None  # Relocated quarantine page falls back to full verification.
+            with _open_archive_bytes(path) as stream:
+                before = _zip_path_info(stream, path)
+                if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size != entry['bytes']:
+                    raise ManagedDownloadError('saved page attributes changed')
+                sample = _sample_file_digest(stream, before.st_size)
+                after = _zip_path_info(stream, path)
+                if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != (
+                        before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns):
+                    raise ManagedDownloadError('saved page changed during probe')
+            disk_key = (
+                f"managed-thumbnail-v2:{wid}:{page_no}:{entry['sha256']}:{digest}:"
+                f"{before.st_dev}:{before.st_ino}:{before.st_size}:{before.st_mtime_ns}:file:{sample}"
+            )
+        if post_check:
+            self.assert_page_visible(wid, page_no)
+        return disk_key
+
     def saved_page_token(self, relative_receipt, page_no, expected_receipt_sha256):
         if self.closed:
             raise ManagedDownloadError('managed download is closed')

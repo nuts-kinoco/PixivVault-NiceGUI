@@ -139,13 +139,14 @@ class DiscoveryLearningService(LearningService):
                 self._legacy_history[candidate['work_id']]=candidate
                 self._metadata[candidate['work_id']]={'tags':candidate['tags'],'author_id':candidate['author_id'],
                     'author_name':candidate['author_name'],'source':candidate['source'],'thumbnail_url':candidate['thumbnail_url']}
-                try:self._record_for(candidate)
+                try:record=self._record_for(candidate)
                 except (ValueError,TypeError):pass
-                else:self._accept_metadata(candidate)
+                else:self._accept_metadata(candidate, copy=False, rebuild_artworks=False, record=record)
             rows = db.conn.execute('SELECT payload FROM managed_discovery_candidate ORDER BY rowid').fetchall()
             for row in rows:
                 candidate = json.loads(row[0])
-                self._accept_metadata(candidate)
+                self._accept_metadata(candidate, copy=False, rebuild_artworks=False)
+            self.artworks = tuple(artwork for _, artwork in self._candidate_media.values())
             self._loaded = True
         return db
 
@@ -273,17 +274,19 @@ class DiscoveryLearningService(LearningService):
         description=cls._description_for(candidate)
         return replace(work, description=description) if description is not None else work
 
-    def _accept_metadata(self, candidate):
-        record = self._record_for(candidate)
+    def _accept_metadata(self, candidate, *, copy=True, rebuild_artworks=True, record=None):
+        if record is None:
+            record = self._record_for(candidate)
         artwork = record.as_artwork()
         description = self._description_for(candidate)
         if description is not None:
             artwork = replace(artwork, description=description)
-        self._candidates[record.work_id] = deepcopy(candidate)
+        self._candidates[record.work_id] = deepcopy(candidate) if copy else candidate
         self._candidate_media[record.work_id] = (record, artwork)
         self._metadata[record.work_id] = {'tags':record.tags,'author_id':record.author_id,
                 'author_name':record.author_name,'source':candidate['source'], 'thumbnail_url':record.thumbnail}
-        self.artworks = tuple(artwork for _, artwork in self._candidate_media.values())
+        if rebuild_artworks:
+            self.artworks = tuple(artwork for _, artwork in self._candidate_media.values())
         for session in self._sessions.values():
             session.repository.artwork_metadata[record.work_id] = deepcopy(self._metadata[record.work_id])
 
@@ -407,9 +410,9 @@ class DiscoveryLearningService(LearningService):
             ordered,frames=self._rank(db,
                 [c for wid,c in self._candidates.items() if wid not in excluded and c.get('author_id') not in hidden],
                 snapshot, saved)
-            records=tuple(self._record_for(c) for c in ordered)
-            all_records=tuple(self._record_for(c) for c in self._candidates.values())
-            return DiscoveryBatch(tuple(self._artwork_for(c) for c in ordered),records,frames,(),(),
+            records=tuple(self._candidate_media[c['work_id']][0] for c in ordered)
+            all_records=tuple(record for record, _ in self._candidate_media.values())
+            return DiscoveryBatch(tuple(self._candidate_media[c['work_id']][1] for c in ordered),records,frames,(),(),
                 {c['work_id']:self._description_for(c) for c in ordered}),all_records
         return await self._wait(self._submit(read))
 
@@ -443,22 +446,27 @@ class DiscoveryLearningService(LearningService):
         valid, rejected = [], False
         for candidate in result.items:
             if candidate.get('author_id') in hidden_authors: continue
-            try: self._record_for(candidate)
+            try: record = self._record_for(candidate)
             except (ValueError, TypeError): rejected = True; continue
-            valid.append(candidate)
+            valid.append((candidate, record))
         # Persist metadata before a UI can accept a judgment. Never create a works
         # row: acquiring/queuing an image is not proof of a managed saved receipt.
         with db._transaction() as conn:
-            for candidate in valid:
+            for candidate, _ in valid:
                 conn.execute('INSERT INTO managed_discovery_candidate VALUES (?,?) ON CONFLICT(work_id) DO NOTHING',
                     (candidate['work_id'], json.dumps(candidate,ensure_ascii=False,sort_keys=True)))
-        for candidate in valid:
-            if candidate['work_id'] not in self._candidates: self._accept_metadata(candidate)
+        accepted_any = False
+        for candidate, record in valid:
+            if candidate['work_id'] not in self._candidates:
+                self._accept_metadata(candidate, rebuild_artworks=False, record=record)
+                accepted_any = True
+        if accepted_any:
+            self.artworks = tuple(artwork for _, artwork in self._candidate_media.values())
         if getattr(result, 'cancelled', False):
             return None
-        unique = {c['work_id']:c for c in pending+valid}.values()
-        records = tuple(self._record_for(c) for c in unique)
-        return DiscoveryBatch(tuple(self._artwork_for(c) for c in unique), records, {},
+        unique = {c['work_id']:c for c in pending + [item for item, _ in valid]}.values()
+        records = tuple(self._candidate_media[c['work_id']][0] for c in unique)
+        return DiscoveryBatch(tuple(self._candidate_media[c['work_id']][1] for c in unique), records, {},
                      tuple(result.ok), tuple(result.failed) + (('invalid_metadata',) if rejected else ()),
                      {c['work_id']:self._description_for(c) for c in unique})
 
@@ -558,7 +566,7 @@ class DiscoveryLearningService(LearningService):
             [c for wid,c in self._candidates.items() if wid not in snapshot.judged_ids and wid not in saved and wid not in hidden_works and c.get('author_id') not in hidden_authors],
             local_snapshot, saved)
         remainder = [c for c in self._candidates.values() if c['work_id'] in snapshot.judged_ids]
-        self.artworks = tuple(self._record_for(c).as_artwork() for c in ordered + remainder)
+        self.artworks = tuple(self._candidate_media[c['work_id']][1] for c in ordered + remainder)
         return snapshot
 
     def _review_snapshot(self, session_id):

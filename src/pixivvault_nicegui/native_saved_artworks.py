@@ -78,6 +78,7 @@ class _RetainedArtworks:
     _reject_changed_page = ManagedPixivDownloads._reject_changed_page
     _receipt_for_internal_proof = ManagedPixivDownloads._receipt_for_internal_proof
     read_saved_page = ManagedPixivDownloads.read_saved_page
+    thumbnail_disk_key = ManagedPixivDownloads.thumbnail_disk_key
     saved_page_token = ManagedPixivDownloads.saved_page_token
     has_decoded_receipt = ManagedPixivDownloads.has_decoded_receipt
     verified_saved_receipt = ManagedPixivDownloads.verified_saved_receipt
@@ -140,6 +141,11 @@ class _PinnedArtworkRoutes:
 
     def read_saved_page(self, relative, page_no, digest):
         return self.receipt_owner(relative, digest).read_saved_page(relative, page_no, digest)
+
+    def thumbnail_disk_key(self, relative, page_no, digest, *, post_check=True):
+        return self.receipt_owner(relative, digest).thumbnail_disk_key(
+            relative, page_no, digest, post_check=post_check
+        )
 
     def saved_page_token(self, relative, page_no, digest):
         return self.receipt_owner(relative, digest).saved_page_token(relative, page_no, digest)

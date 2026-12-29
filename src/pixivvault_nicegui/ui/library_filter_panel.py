@@ -10,6 +10,7 @@ import json
 from uuid import uuid4
 from nicegui import ui
 
+from .deferred_slot import DeferredSlot
 from .management_dialog import focus_after_dialog, managed_dialog
 
 from ..library_filters import LibraryFilters, normalize_tag
@@ -152,77 +153,78 @@ class LibraryFilterPanel:
                 "data-testid=library-filter-now")
         with body:
             with self.container(testid='library-filter-panel', label='ライブラリの絞り込み') as self.root:
-                with ui.row().classes("items-center justify-between w-full"):
-                    ui.label("絞り込み").classes("pv-library-heading")
-                    self.clear_button = ui.button("条件をクリア").classes('pv-hit28').props(
-                        "flat dense no-caps data-testid=library-filter-clear")
-                seats = (
-                    ("date", "期間・日付", "開始日を指定すると、投稿日不明の作品は対象外。"),
-                    ("bookmark", "ブクマ数", "下限を指定すると、ブクマ数不明の作品は対象外。"),
-                    ("exclude", "除外", "AIと判定済みの作品だけ除外します。"),
-                )
-                for key, title, reason in seats:
-                    with ui.column().classes("pv-library-filter-seat").style("flex:0 0 auto").props(
-                            f"data-testid=library-filter-seat-{key}"):
-                        ui.label(title).classes("pv-subtitle")
-                        ui.label(reason).classes("pv-library-filter-reason")
-                        if key == "date":
-                            with ui.row():
-                                self.date_buttons=[]
-                                for years,label in [(1,'1年'),(3,'3年'),('custom','期間指定'),(None,'すべて')]:
-                                    button=ui.button(label).classes('pv-hit28').props(f'flat dense data-testid=library-date-preset-{years or "all"}')
-                                    self.date_buttons.append((button,years))
-                            with ui.row().classes('items-end w-full no-wrap'):
-                                self.date_from=_FilterInput(self,'date_from','開始日',placeholder='YYYY-MM-DD').classes('flex-1 min-w-0').props('outlined dense data-testid=library-date-from')
-                                self.date_from_button=ui.button(icon='calendar_month').classes('pv-hit28').props(
-                                    'flat round dense aria-label="開始日のカレンダーを開く…" data-testid=library-date-from-calendar')
-                            with ui.row().classes('items-end w-full no-wrap'):
-                                self.date_to=_FilterInput(self,'date_to','終了日',placeholder='YYYY-MM-DD').classes('flex-1 min-w-0').props('outlined dense data-testid=library-date-to')
-                                self.date_to_button=ui.button(icon='calendar_month').classes('pv-hit28').props(
-                                    'flat round dense aria-label="終了日のカレンダーを開く…" data-testid=library-date-to-calendar')
-                        elif key == "bookmark":
-                            self.bookmark_min=_FilterNumber(self,'bookmark_min','ブクマ数の下限',value=0,min=0,precision=0).props('outlined dense data-testid=library-bookmark-min')
-                            self.bookmark_slider=_BookmarkSlider(self).classes('w-full').props(
-                                'label aria-label=ブクマ数の下限スライダー data-testid=library-bookmark-slider')
-                            self.bookmark_value=ui.label('指定なし').classes('pv-subtitle').props(
-                                'role=status data-testid=library-bookmark-value')
-                            ui.label('スライダーは0〜1,000（50刻み）。数値欄では任意の下限を指定できます。').classes('pv-library-filter-reason')
-                            self.bookmark_buttons=[]
-                            with ui.row():
-                                for value in (0,100,500,1000):
-                                    button=ui.button('指定なし' if value==0 else f'{value:,}+').classes('pv-hit28').props(f'flat dense data-testid=library-bookmark-preset-{value}')
-                                    self.bookmark_buttons.append((button,value))
-                        elif key == "exclude":
-                            self.exclude_ai=_FilterCheckbox(self,'exclude_ai','AI作品を除外').props('data-testid=library-exclude-ai')
-                ui.separator()
-                ui.label('作者').classes('pv-library-heading')
-                self.author_input=ui.input(placeholder='作者名の一部を入力').props('outlined dense data-testid=library-author-filter-input maxlength=256')
-                self.author_input.props['aria-label'] = '作者名の一部を入力'
-                self.author_add=ui.button('作者を追加').classes('pv-hit28').props('flat dense data-testid=library-author-filter-add')
-                self.author_chips=ui.row().classes('w-full')
-                self.author_notice=ui.label().props('role=status data-testid=library-author-filter-notice').classes('pv-subtitle')
-                self.include_r18=_FilterCheckbox(self,'include_r18','R-18 を含める',value=True).props('data-testid=library-include-r18')
-                self.unread_only=_FilterCheckbox(self,'unread_only','未読のみ').props('data-testid=library-unread-only')
-                self.unfetched_only=_FilterCheckbox(self,'unfetched_only','未取得のみ（マイブックマーク）').props('data-testid=library-unfetched-only')
-                ui.label('未読・R-18の判定が不明な作品は、該当の条件では除外しません。').classes('pv-library-filter-reason')
-                with ui.column().classes("pv-library-tag-controls w-full").props(
-                        "data-testid=library-tag-controls"):
+                with DeferredSlot() as self._content_slot:
                     with ui.row().classes("items-center justify-between w-full"):
-                        ui.label("タグ").classes("pv-library-heading")
-                        self.mode_button = ui.button("すべて含む").classes('pv-hit28').props(
-                            "flat dense no-caps data-testid=library-filter-mode")
-                    self.include_ai_tags=_FilterCheckbox(self,'include_ai_tags','AIタグも検索に含める').props('data-testid=library-include-ai-tags')
-                    self.ai_tag_candidates=_AiTagCandidates(self,'include_ai_tags',{},label='タグ候補').props(
-                        'outlined dense data-testid=library-ai-tag-candidates')
-                    self.ai_tag_candidates.set_visibility(False)
-                    self.tag_input = ui.input(placeholder="タグを追加").props(
-                        "outlined dense data-testid=library-filter-tag-input maxlength=256")
-                    self.tag_input.props["aria-label"] = "絞り込むタグを入力"
-                    self.add_button = ui.button("追加").classes('pv-hit28').props(
-                        "flat dense no-caps data-testid=library-filter-tag-add")
-                    self.tags = ui.row().classes("pv-library-tag-chips w-full").props(
-                        "data-testid=library-filter-tags")
-                    ui.label("＋／−で含む・除外を切替、×で削除").classes("pv-library-filter-reason")
+                        ui.label("絞り込み").classes("pv-library-heading")
+                        self.clear_button = ui.button("条件をクリア").classes('pv-hit28').props(
+                            "flat dense no-caps data-testid=library-filter-clear")
+                    seats = (
+                        ("date", "期間・日付", "開始日を指定すると、投稿日不明の作品は対象外。"),
+                        ("bookmark", "ブクマ数", "下限を指定すると、ブクマ数不明の作品は対象外。"),
+                        ("exclude", "除外", "AIと判定済みの作品だけ除外します。"),
+                    )
+                    for key, title, reason in seats:
+                        with ui.column().classes("pv-library-filter-seat").style("flex:0 0 auto").props(
+                                f"data-testid=library-filter-seat-{key}"):
+                            ui.label(title).classes("pv-subtitle")
+                            ui.label(reason).classes("pv-library-filter-reason")
+                            if key == "date":
+                                with ui.row():
+                                    self.date_buttons=[]
+                                    for years,label in [(1,'1年'),(3,'3年'),('custom','期間指定'),(None,'すべて')]:
+                                        button=ui.button(label).classes('pv-hit28').props(f'flat dense data-testid=library-date-preset-{years or "all"}')
+                                        self.date_buttons.append((button,years))
+                                with ui.row().classes('items-end w-full no-wrap'):
+                                    self.date_from=_FilterInput(self,'date_from','開始日',placeholder='YYYY-MM-DD').classes('flex-1 min-w-0').props('outlined dense data-testid=library-date-from')
+                                    self.date_from_button=ui.button(icon='calendar_month').classes('pv-hit28').props(
+                                        'flat round dense aria-label="開始日のカレンダーを開く…" data-testid=library-date-from-calendar')
+                                with ui.row().classes('items-end w-full no-wrap'):
+                                    self.date_to=_FilterInput(self,'date_to','終了日',placeholder='YYYY-MM-DD').classes('flex-1 min-w-0').props('outlined dense data-testid=library-date-to')
+                                    self.date_to_button=ui.button(icon='calendar_month').classes('pv-hit28').props(
+                                        'flat round dense aria-label="終了日のカレンダーを開く…" data-testid=library-date-to-calendar')
+                            elif key == "bookmark":
+                                self.bookmark_min=_FilterNumber(self,'bookmark_min','ブクマ数の下限',value=0,min=0,precision=0).props('outlined dense data-testid=library-bookmark-min')
+                                self.bookmark_slider=_BookmarkSlider(self).classes('w-full').props(
+                                    'label aria-label=ブクマ数の下限スライダー data-testid=library-bookmark-slider')
+                                self.bookmark_value=ui.label('指定なし').classes('pv-subtitle').props(
+                                    'role=status data-testid=library-bookmark-value')
+                                ui.label('スライダーは0〜1,000（50刻み）。数値欄では任意の下限を指定できます。').classes('pv-library-filter-reason')
+                                self.bookmark_buttons=[]
+                                with ui.row():
+                                    for value in (0,100,500,1000):
+                                        button=ui.button('指定なし' if value==0 else f'{value:,}+').classes('pv-hit28').props(f'flat dense data-testid=library-bookmark-preset-{value}')
+                                        self.bookmark_buttons.append((button,value))
+                            elif key == "exclude":
+                                self.exclude_ai=_FilterCheckbox(self,'exclude_ai','AI作品を除外').props('data-testid=library-exclude-ai')
+                    ui.separator()
+                    ui.label('作者').classes('pv-library-heading')
+                    self.author_input=ui.input(placeholder='作者名の一部を入力').props('outlined dense data-testid=library-author-filter-input maxlength=256')
+                    self.author_input.props['aria-label'] = '作者名の一部を入力'
+                    self.author_add=ui.button('作者を追加').classes('pv-hit28').props('flat dense data-testid=library-author-filter-add')
+                    self.author_chips=ui.row().classes('w-full')
+                    self.author_notice=ui.label().props('role=status data-testid=library-author-filter-notice').classes('pv-subtitle')
+                    self.include_r18=_FilterCheckbox(self,'include_r18','R-18 を含める',value=True).props('data-testid=library-include-r18')
+                    self.unread_only=_FilterCheckbox(self,'unread_only','未読のみ').props('data-testid=library-unread-only')
+                    self.unfetched_only=_FilterCheckbox(self,'unfetched_only','未取得のみ（マイブックマーク）').props('data-testid=library-unfetched-only')
+                    ui.label('未読・R-18の判定が不明な作品は、該当の条件では除外しません。').classes('pv-library-filter-reason')
+                    with ui.column().classes("pv-library-tag-controls w-full").props(
+                            "data-testid=library-tag-controls"):
+                        with ui.row().classes("items-center justify-between w-full"):
+                            ui.label("タグ").classes("pv-library-heading")
+                            self.mode_button = ui.button("すべて含む").classes('pv-hit28').props(
+                                "flat dense no-caps data-testid=library-filter-mode")
+                        self.include_ai_tags=_FilterCheckbox(self,'include_ai_tags','AIタグも検索に含める').props('data-testid=library-include-ai-tags')
+                        self.ai_tag_candidates=_AiTagCandidates(self,'include_ai_tags',{},label='タグ候補').props(
+                            'outlined dense data-testid=library-ai-tag-candidates')
+                        self.ai_tag_candidates.set_visibility(False)
+                        self.tag_input = ui.input(placeholder="タグを追加").props(
+                            "outlined dense data-testid=library-filter-tag-input maxlength=256")
+                        self.tag_input.props["aria-label"] = "絞り込むタグを入力"
+                        self.add_button = ui.button("追加").classes('pv-hit28').props(
+                            "flat dense no-caps data-testid=library-filter-tag-add")
+                        self.tags = ui.row().classes("pv-library-tag-chips w-full").props(
+                            "data-testid=library-filter-tags")
+                        ui.label("＋／−で含む・除外を切替、×で削除").classes("pv-library-filter-reason")
         self.root.set_visibility(False)
         self.root.props["data-filter-epoch"] = self._epoch
         self._wire(self.clear_button, "click", self.clear, needs_panel=True)
@@ -459,6 +461,8 @@ class LibraryFilterPanel:
         if not self._allowed():
             return
         self.opened = not self.opened
+        if self.opened:
+            self._content_slot.mount()
         self.root.set_visibility(self.opened)
         self.invalidate()
 

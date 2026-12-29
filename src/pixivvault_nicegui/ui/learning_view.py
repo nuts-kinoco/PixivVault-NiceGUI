@@ -1355,11 +1355,11 @@ class LearningView:
             if not reuse_picture:
                 self._hide_discovery_image()
                 self._release_refill_pins(close=True)
-        self._update_buttons()
-        self._summary_buttons()
         if self.active and self.discovery is not None:
             self.refresh(reuse_picture=reuse_picture)
             self._start_initial_load()
+        else:
+            self._update_buttons()
         if self.active and self.client.has_socket_connection:
             self.client.run_javascript(
                 f"""requestAnimationFrame(() => {{
@@ -1424,9 +1424,13 @@ class LearningView:
                       }}
                       const image=root.querySelector('.pv-view-art img[data-pv-displayed="true"]');
                       const aspect=image?.naturalWidth && image?.naturalHeight ? image.naturalWidth/image.naturalHeight : 1;
-                      root.dispatchEvent(new CustomEvent('trend-measure', {{detail: {{
-                        width:rect.width,height:rect.height,viewport:available,aspect
-                      }}}}));
+                      const measureKey=[rect.width,rect.height,available,aspect,layout?.dataset.mode || ''].join(',');
+                      if (root.__pvLastTrendMeasure !== measureKey) {{
+                        root.__pvLastTrendMeasure=measureKey;
+                        root.dispatchEvent(new CustomEvent('trend-measure', {{detail: {{
+                          width:rect.width,height:rect.height,viewport:available,aspect
+                        }}}}));
+                      }}
                     }}
                   }};
                   root.__pvSummaryResize=resize;
@@ -2423,6 +2427,9 @@ class LearningView:
         mode = layout_mode(width, height, aspect, self._trend_mode)
         rows = self._trend_capacity.update(viewport) if viewport else (self._trend_capacity.rows or 1)
         changed = mode != self._trend_mode or rows != getattr(self, '_trend_rail_rows', None)
+        if not changed and getattr(self, '_trend_measured_once', False):
+            return
+        self._trend_measured_once = True
         if mode != self._trend_mode:
             if mode == 'fold':
                 actions = self.buttons['like'].parent_slot.parent
