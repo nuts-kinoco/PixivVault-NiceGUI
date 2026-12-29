@@ -1,0 +1,9 @@
+# PV rev137 test restoration record
+
+Compared the Python test filenames in `d5a4133feadbb2b3d501a1e46cb897827c969e55` with those in the isolated `96f18ebae7473ca64ec271a246d2058217d007a7` candidate: 146 paths were absent. A name difference shows absence, not whether the original file was intentionally omitted.
+
+Restored eight related visual-preference test modules. The file-level restorations include current catalog fixtures and in-process lease mocks where the earlier cases assumed a per-worker subprocess lease. A guarded run of the eight modules passed 157 parametrized cases. Earlier trial failures: two fixtures used the former catalog API, and one case indirectly required a child process. The fixture API assumptions were updated to match the current product and the positive assertions retained.
+
+Sixteen old test definitions are not restored here: former per-worker lease retries, tests requiring child Python/helper lifetimes, and SQLite crash-cut tests requiring a child process. These cases remain in the original pinned commit and require either independent approval for their isolated runner or a deliberate update to the current centralized contract. New central tests exercise real handler entry points with an in-process fake helper and simulated ONNX, including authentic-vs-false busy responses, frozen-runtime selection, lease renewal, drain-before-release, and the three inference paths sharing a token.
+
+138 absent files are not restored: two visual browser suites need a separately authorized browser runner, one visual GPU verifier requires a missing companion tool and a separate verifier dependency review, and 135 other files have not been individually judged safe and compatible for this focused change. Do not count them as obsolete, tested, or intentionally removed. The broader inventory is separate from the affected regression set.
