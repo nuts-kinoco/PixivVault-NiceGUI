@@ -173,6 +173,7 @@ class ManagedDownloadCatalog:
         self._lock = RLock()
         self._cache = OrderedDict()
         self._cache_bytes = 0
+        self._probe_keys = {}
         self._closed = False
         self._shared_cache=None
         self._shared_owner=None
@@ -184,6 +185,7 @@ class ManagedDownloadCatalog:
             if self._shared_owner is shared_cache: return
             if self._shared_cache is not None: self._shared_cache.close()
             self._cache.clear()
+            self._probe_keys.clear()
             if hasattr(self,"_bytes"):self._bytes=0
             if hasattr(self,"_cache_bytes"):self._cache_bytes=0
             self._shared_owner=shared_cache
@@ -301,10 +303,54 @@ class ManagedDownloadCatalog:
             raise MediaUnavailable('original page proof unavailable')
         return binding.proofs[source_page]
 
+    def _external_probe_key(self, relative, receipt, digest, source_page, raw):
+        if not relative.startswith('author-zip/'):
+            return None
+        owner = self.receipt_owner(relative, digest)
+        storage = getattr(owner, 'author_storage', None)
+        if storage is None:
+            return None
+        binding = storage.external_bindings.get((receipt['author_id'], digest))
+        if binding is None:
+            return None
+        work_id = receipt['work_id']
+        archive_stamp = binding.stores[source_page].archive_stamp
+        if archive_stamp:
+            offset, crc, compress_size = binding.stamps[source_page]
+            stamp_str = ':'.join(str(x) for x in archive_stamp)
+            return (
+                f'managed-ext-thumb-v1:{work_id}:{source_page}:{digest}:zip:'
+                f'{stamp_str}:{crc}:{len(raw)}:{compress_size}:{offset}'
+            )
+        sample_size = 4096
+        hasher = hashlib.blake2b(digest_size=16)
+        size = len(raw)
+        if size <= sample_size * 3:
+            hasher.update(raw)
+        else:
+            mid = (size - sample_size) // 2
+            hasher.update(raw[:sample_size])
+            hasher.update(raw[mid:mid + sample_size])
+            hasher.update(raw[size - sample_size:])
+        stamp_str = ':'.join(str(x) for x in binding.stamps[source_page])
+        return f'managed-ext-thumb-v1:{work_id}:{source_page}:{digest}:file:{stamp_str}:{hasher.hexdigest()}'
+
     def _decode(self, relative, receipt, digest, page_no, variant, cache, generation, *, cached=None):
         source_page = self.source_pages[receipt['work_id']][page_no]
         key = (receipt["work_id"], page_no, variant)
         probed_disk_key = None
+        if cached is not None and variant in ('view', 'original') and relative.startswith('author-zip/'):
+            probe = getattr(self._writer, "thumbnail_disk_key", None)
+            with self._lock:
+                expected_key = self._probe_keys.get((receipt["work_id"], source_page))
+            if callable(probe) and expected_key is not None:
+                probed_key = probe(relative, source_page, digest)
+                if probed_key == expected_key:
+                    with self._lock:
+                        self._entry(receipt["work_id"], page_no, variant)
+                        if self._closed:
+                            raise MediaUnavailable("catalog closed")
+                    return cached
         if variant == "thumb":
             probe = getattr(self._writer, "thumbnail_disk_key", None)
             if callable(probe):
@@ -339,6 +385,10 @@ class ManagedDownloadCatalog:
         entry = self._checked_entry(relative, receipt, digest, source_page)
         if not isinstance(raw, bytes) or len(raw) != entry["bytes"] or hashlib.sha256(raw).hexdigest() != entry["sha256"]:
             raise MediaUnavailable("saved image has changed")
+        external_key = self._external_probe_key(relative, receipt, digest, source_page, raw)
+        if external_key is not None:
+            with self._lock:
+                self._probe_keys[(receipt["work_id"], source_page)] = external_key
         if cached is not None:
             return cached
         if variant in ('view', 'original'):
@@ -357,8 +407,11 @@ class ManagedDownloadCatalog:
                         # The reader has checked these bytes against the exact
                         # receipt, and the catalog verified the page digest above.
                         from .managed_downloads import ManagedPixivDownloads
-                        already_decoded = (isinstance(self._writer, ManagedPixivDownloads)
-                                           and self._writer.has_decoded_receipt(relative, digest))
+                        already_decoded = (
+                            relative.startswith('author-zip/')
+                            or (isinstance(self._writer, ManagedPixivDownloads)
+                                and self._writer.has_decoded_receipt(relative, digest))
+                        )
                         blob = verified_view_blob(raw, expected_size=expected_size,
                                                   known_sha256=entry['sha256'], already_decoded=already_decoded,
                                                   max_bytes=_MAX_SOURCE)
@@ -430,18 +483,18 @@ class ManagedDownloadCatalog:
         return True
 
     def preload_blob_valid(self, work_id, page_no, blob):
-        """Recheck the complete receipt and the cached display bytes, without publishing proof."""
+        """Recheck the requested saved page and its cached display bytes, without publishing proof."""
         if not self.preload_permitted(work_id, page_no):
             return False
         with self._lock:
-            (relative, receipt, digest), _ = self._entry(work_id, page_no, 'view')
-        for number, entry in enumerate(receipt['files']):
-            raw = self._writer.read_saved_page(relative, number, digest)
-            entry = self._checked_entry(relative, receipt, digest, number)
-            if len(raw) != entry['bytes'] or hashlib.sha256(raw).hexdigest() != entry['sha256']:
-                return False
-        fresh = self.get_fresh(work_id, page_no, 'view')
-        return fresh.etag == blob.etag and self.preload_permitted(work_id, page_no)
+            (relative, receipt, digest), source_page = self._entry(work_id, page_no, 'view')
+        raw = self._writer.read_saved_page(relative, source_page, digest)
+        entry = self._checked_entry(relative, receipt, digest, source_page)
+        if len(raw) != entry['bytes'] or hashlib.sha256(raw).hexdigest() != entry['sha256']:
+            return False
+        if blob.etag != '"' + entry['sha256'] + '"' or blob.data != raw:
+            return False
+        return self.preload_permitted(work_id, page_no)
 
     def get_fresh(self, work_id, page_no=0, variant='view'):
         with self._lock:
@@ -506,6 +559,7 @@ class ManagedDownloadCatalog:
             self._closed = True
             if self._shared_cache is not None:self._shared_cache.close()
             self._cache.clear()
+            self._probe_keys.clear()
             self._cache_bytes = 0
 
 

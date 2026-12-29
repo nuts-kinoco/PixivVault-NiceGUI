@@ -217,7 +217,7 @@ def test_managed_pending_generation_is_not_used_for_preload(tmp_path, operation)
 
 
 @pytest.mark.parametrize('operation', ['admission', 'serve'])
-def test_managed_other_page_corruption_blocks_cached_preload(tmp_path, operation):
+def test_managed_requested_page_corruption_blocks_cached_preload(tmp_path, operation):
     from pixivvault_nicegui.library_media_registry import LibraryImageRegistry
     from pixivvault_nicegui.managed_download_catalog import build_managed_library
     from pixivvault_nicegui.media import DemoImageCatalog
@@ -237,8 +237,8 @@ def test_managed_other_page_corruption_blocks_cached_preload(tmp_path, operation
     pin = registry.acquire()
     try:
         assert pin.warm_shelf_page('123', 0, lambda: True)
-        sibling = writer.root / relative.rsplit('/', 1)[0] / row[1]['files'][1]['name']
-        sibling.write_bytes(b'corrupt')
+        requested = writer.root / relative.rsplit('/', 1)[0] / row[1]['files'][0]['name']
+        requested.write_bytes(b'corrupt')
         try:
             if operation == 'admission':
                 assert not pin.warm_shelf_page('123', 0, lambda: True, cached_only=True)
@@ -282,7 +282,7 @@ def test_untracked_managed_page_is_not_speculatively_read(tmp_path, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_managed_shelf_head_rechecks_complete_work(tmp_path):
+async def test_managed_shelf_head_rechecks_requested_page(tmp_path):
     import httpx
     from fastapi import FastAPI
     from pixivvault_nicegui.library_media_registry import LibraryImageRegistry
@@ -312,8 +312,8 @@ async def test_managed_shelf_head_rechecks_complete_work(tmp_path):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                      base_url='http://127.0.0.1') as client:
             assert (await client.head(url)).status_code == 200
-            sibling = writer.root / relative.rsplit('/', 1)[0] / row[1]['files'][1]['name']
-            sibling.write_bytes(b'corrupt')
+            requested = writer.root / relative.rsplit('/', 1)[0] / row[1]['files'][0]['name']
+            requested.write_bytes(b'corrupt')
             assert (await client.head(url)).status_code in (404, 503)
     finally:
         pin.close()

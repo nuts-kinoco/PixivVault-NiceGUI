@@ -1340,7 +1340,8 @@ class ApplicationServices:
             if self._similarity_worker is None:
                 self._similarity_worker = SimilarityWorker(
                     self._similarity_pages, self.analyze_saved_for_similarity,
-                    idle_seconds=self._similarity_idle_seconds, auto=self.similarity_auto_enabled)
+                    idle_seconds=self._similarity_idle_seconds, auto=self.similarity_auto_enabled,
+                    yield_when=self._similarity_yield_needed)
                 self._similarity_worker.start()
             else:
                 self._similarity_worker.wake()
@@ -1771,8 +1772,18 @@ class ApplicationServices:
             self._foreground_viewers.add(owner)
 
     def unregister_foreground_view(self, owner):
+        worker = None
         with self._foreground_lock:
             self._foreground_viewers.discard(owner)
+            if not self._foreground_viewers:
+                worker = self._similarity_worker
+        notify = getattr(worker, 'notify_yield_changed', None)
+        if notify is not None:
+            notify()
+
+    def _similarity_yield_needed(self) -> bool:
+        with self._foreground_lock:
+            return bool(self._foreground_viewers)
 
     def _saved_tag_idle(self):
         if self.closing or self.settled_managed_save_revision() is None:

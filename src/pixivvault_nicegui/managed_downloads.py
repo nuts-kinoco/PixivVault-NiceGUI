@@ -313,10 +313,11 @@ def _read_bounded(path: Path, limit: int) -> bytes:
     _safe_path(path, file=True)
     with path.open('rb') as stream:
         info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size < 0 or info.st_size > limit:
             raise ManagedDownloadError('managed file rejected')
-        data = stream.read(limit + 1)
-        if len(data) > limit:
+        data = stream.read(min(limit + 1, info.st_size + 1))
+        if (len(data) > limit or len(data) != info.st_size
+                or os.fstat(stream.fileno()).st_size != info.st_size):
             raise ManagedDownloadError('managed file rejected')
         return data
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from threading import Event, RLock, Thread, current_thread
 from time import monotonic
 from typing import Callable
@@ -20,6 +21,7 @@ from .local_media_adapter import MediaAmbiguous, MediaMissing, MediaUnavailable
 
 _LOG = logging.getLogger(__name__)
 _IDLE_RELEASE_RETRY_SECONDS = 1.0
+_YIELD_POLL_SECONDS = 0.25
 
 _ERROR_CODES = frozenset(('analysis_error', 'iterator_error', 'invalid_page',
                           'model_error', 'invalid_image', 'missing_input'))
@@ -45,7 +47,8 @@ class SimilarityWorker:
     """
 
     def __init__(self, page_iterator: Callable, analyze_page: Callable, *, idle_seconds=60,
-                 auto: Callable[[], bool] | None = None):
+                 auto: Callable[[], bool] | None = None,
+                 yield_when: Callable[[], bool] | None = None):
         if not callable(page_iterator) or not callable(analyze_page):
             raise TypeError('page iterator and analyzer must be callable')
         if (type(idle_seconds) not in (int, float) or not math.isfinite(idle_seconds)
@@ -58,9 +61,13 @@ class SimilarityWorker:
         # 走査が終わったら wake()/resume() まで待つ（元の「自動実行 OFF」＝勝手に動かない）。
         if auto is not None and not callable(auto):
             raise TypeError('auto must be callable')
+        if yield_when is not None and not callable(yield_when):
+            raise TypeError('yield_when must be callable')
         self._auto = auto
+        self._yield_when = yield_when
         self._lock = RLock()
         self._signal = Event()
+        self._yield_wake = Event()
         self._thread: Thread | None = None
         self._started = False
         self._stop_requested = False
@@ -110,12 +117,16 @@ class SimilarityWorker:
             if not self._stop_requested and self._phase not in ('stopped', 'failed'):
                 self._signal.set()
 
+    def notify_yield_changed(self) -> None:
+        self._yield_wake.set()
+
     def pause(self) -> None:
         with self._lock:
             if not self._stop_requested and self._phase in ('running', 'idle'):
                 self._phase = 'paused'
                 self._generation += 1
                 self._signal.set()
+                self._yield_wake.set()
 
     def resume(self) -> None:
         with self._lock:
@@ -146,6 +157,7 @@ class SimilarityWorker:
             self._stop_requested = True
             self._generation += 1
             self._signal.set()
+            self._yield_wake.set()
             if thread is None:
                 self._phase = 'stopped'
                 return
@@ -202,12 +214,33 @@ class SimilarityWorker:
                     else:
                         self.pause()
 
+    def _should_yield(self) -> bool:
+        if self._yield_when is None:
+            return False
+        try:
+            return bool(self._yield_when())
+        except Exception:
+            return False
+
+    def _wait_while_yielding(self, generation: int) -> bool:
+        while self._is_current(generation):
+            DEFAULT_GPU_ARBITER.check_scope()
+            self._yield_wake.clear()
+            if not self._should_yield():
+                return True
+            self._yield_wake.wait(_YIELD_POLL_SECONDS)
+        return False
+
     def _scan_pages(self, generation: int) -> None:
         pages = None
         cancelled = False
         try:
+            if not self._wait_while_yielding(generation):
+                return
             pages = self._page_iterator()
             for entry in pages:
+                if not self._wait_while_yielding(generation):
+                    return
                 DEFAULT_GPU_ARBITER.check_scope()
                 if not self._is_current(generation):
                     return
@@ -313,6 +346,15 @@ class SimilarityWorker:
                               min(_IDLE_RELEASE_RETRY_SECONDS, remaining))
 
     def _run(self) -> None:
+        if os.name == 'nt':
+            try:
+                import ctypes
+                kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+                kernel.GetCurrentThread.restype = ctypes.c_void_p
+                kernel.SetThreadPriority.argtypes = (ctypes.c_void_p, ctypes.c_int)
+                kernel.SetThreadPriority(kernel.GetCurrentThread(), -1)
+            except (OSError, AttributeError):
+                pass
         try:
             while True:
                 with self._lock:
