@@ -1337,7 +1337,8 @@ class LearningView:
             self._summary_epoch += 1
             self._summary_retrying = False
             if self.discovery is not None:
-                self._retire_discovery_open()
+                self._retire_discovery_open(keep_picture=self.state.ready and not self.state.saving
+                                            and self._storage_ready and not self._storage_busy)
             else:
                 self._stop_prefetch()
                 self._stop_candidate_refill()
@@ -1348,10 +1349,16 @@ class LearningView:
             self.review_dialog.close()
         if not self.active and self.discovery is not None and self._settings_open:
             self._close_settings()
+        reuse_picture = False
+        if self.active and not was_active and self.discovery is not None and self._image_url:
+            reuse_picture = self._can_resume_picture()
+            if not reuse_picture:
+                self._hide_discovery_image()
+                self._release_refill_pins(close=True)
         self._update_buttons()
         self._summary_buttons()
         if self.active and self.discovery is not None:
-            self.refresh()
+            self.refresh(reuse_picture=reuse_picture)
             self._start_initial_load()
         if self.active and self.client.has_socket_connection:
             self.client.run_javascript(
@@ -1599,7 +1606,7 @@ class LearningView:
         return self.discovery is None and (getattr(self.services, 'profile_root', None) is not None
                                            or getattr(self.services, 'native_profile', None) is not None)
 
-    def refresh(self) -> None:
+    def refresh(self, *, reuse_picture=False) -> None:
         item = self.state.current_artwork
         self._summary_sync()
         if self.discovery is not None:
@@ -1616,6 +1623,9 @@ class LearningView:
             label.set_visibility(bool(text))
         self.progress.set_text(f"{self._baseline_count + self.state.index} / {len(self._artworks)} 件判定済み")
         if item is None:
+            if self.discovery is not None and self._image_url:
+                self._hide_discovery_image()
+                self._release_refill_pins()
             self._image_token = None
             self._image_url = ""
             self.picture.set_visibility(False)
@@ -1630,11 +1640,11 @@ class LearningView:
         else:
             allowed = self.discovery is None or self._current_discovery_open() is not None
             self.picture.set_visibility(allowed)
-            if allowed:
-                self.request_image()
-            else:
+            if not allowed:
                 self._hide_discovery_image()
                 self.status.set_text(self._initial_discovery_notice())
+            elif not reuse_picture:
+                self.request_image()
         self._update_buttons()
         self._kick_candidate_refill()
         if self._offline_profile():
@@ -1785,6 +1795,9 @@ class LearningView:
             self._review_session_id = session.session_id
             packet = await self.storage.review_snapshot(session.session_id)
             if self._review_valid(epoch):
+                # A resumed picture needs no new catalog until a thumbnail or next card is requested.
+                if self.discovery is not None and self._discovery_pin is None:
+                    self._replace_discovery_media(self._discovery_records)
                 self._review_rows = tuple(packet['rows'])
                 self._review_undone.clear(); self._review_outcomes.clear()
                 self._review_operations.clear()
@@ -2606,14 +2619,37 @@ class LearningView:
         self._image_url = ''
         self.picture.set_visibility(False)
 
-    def _retire_discovery_open(self):
+    def _can_resume_picture(self):
+        item = self.state.current_artwork
+        pin = self._shadow_image_source
+        if (not self.state.ready or item is None or self._image_token is None
+                or self._image_token.work_id != item.work_id or self.picture.props['src'] != self._image_url
+                or pin is None or getattr(pin, 'closed', False)
+                or isinstance(pin, PinnedLibraryImages) and (pin.registry is not self.services.images or pin.registry.closed)
+                or self._current_discovery_open() is None or self._image_scope is None):
+            return False
+        try:
+            self._image_scope.verify_current(self.services)
+        except AccountMismatch:
+            return False
+        return True
+
+    def _retire_discovery_open(self, *, keep_picture=False):
         self._discovery_scope = None
-        self._hide_discovery_image()
+        displayed = self._shadow_image_source if keep_picture else None
+        if displayed is None:
+            self._hide_discovery_image()
+        else:
+            # The load already finished. Retire old button events without clearing src.
+            self.state.generation += 1
+            self.picture.set_visibility(False)
         self._stop_prefetch(close=True)
         self._stop_candidate_refill()
         self._stop_initial_load()
-        self._release_refill_pins(close=True)
-        if self._discovery_pin is not None:
+        self._release_refill_pins(close=True, keep=displayed)
+        if displayed is not None and self._discovery_pin is displayed:
+            self._refill_retired_pins.append((displayed, self.state.generation))
+        elif self._discovery_pin is not None:
             self._discovery_pin.close()
         self._discovery_pin = None
         self._images = self.services.images
@@ -2771,7 +2807,7 @@ class LearningView:
         return max(0,len(self.state.artworks)-self.state.index)
 
     def _topup_has_room(self):
-        stats=getattr(self._discovery_pin,'prefetch_stats',None)
+        stats=getattr(self._discovery_pin or self._shadow_image_source,'prefetch_stats',None)
         return not callable(stats) or not stats()['full']
 
     def _kick_candidate_refill(self):
@@ -2923,13 +2959,17 @@ class LearningView:
             self._start_prefetch()
         return len(additions)
 
-    def _release_refill_pins(self,*,close=False):
-        retained=[]
-        prefetch_running=self._prefetch_task is not None and not self._prefetch_task.done()
-        for pin,generation in self._refill_retired_pins:
-            if close or (self.state.generation>generation and not prefetch_running):pin.close()
-            else:retained.append((pin,generation))
-        self._refill_retired_pins=retained
+    def _release_refill_pins(self, *, close=False, keep=None):
+        retained = []
+        prefetch_running = self._prefetch_task is not None and not self._prefetch_task.done()
+        for pin, generation in self._refill_retired_pins:
+            if pin is keep:
+                retained.append((pin, self.state.generation))
+            elif close or (self.state.generation > generation and not prefetch_running):
+                pin.close()
+            else:
+                retained.append((pin, generation))
+        self._refill_retired_pins = retained
 
     async def fetch_discovery(self):
         if self._rate_stopped:

@@ -24,7 +24,8 @@ from z_learning_support_20261118 import candidate, seed_candidates
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('mode', ('unverified', 'leave', 'epoch', 'owner', 'prefetch-epoch', 'prefetch-leave'))
+@pytest.mark.parametrize('mode', ('unverified', 'leave', 'epoch', 'owner', 'prefetch-epoch',
+                                  'prefetch-leave', 'prefetch-reentry'))
 async def test_retained_discovery_media_requires_current_voluntary_native_open(tmp_path, monkeypatch, mode):
     real_network = []
     stub_dispatch = []
@@ -139,7 +140,15 @@ async def test_retained_discovery_media_requires_current_voluntary_native_open(t
                 if mode == 'prefetch-epoch':
                     pixiv._auth_epoch += 1
                 else:
+                    src, request_id = view.picture.props['src'], view.picture.props['request_id']
                     click(shell.buttons['download'])
+                    if mode == 'prefetch-reentry':
+                        click(shell.buttons['learning'])
+                        assert shell.learning is view and view.picture.visible
+                        assert (view.picture.props['src'], view.picture.props['request_id']) == (src, request_id)
+                        assert view.buttons['like'].enabled
+                        with pytest.raises((ValueError, RuntimeError)):
+                            await asyncio.to_thread(service.images.get_versioned, token, '1000', 0, 'view')
                 release.set()
                 await asyncio.wait_for(owned_task, 4)
                 assert stub_dispatch == approved
