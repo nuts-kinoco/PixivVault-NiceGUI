@@ -4506,6 +4506,31 @@ class ApplicationServices:
     def acquire_library_images(self):
         return self.images.acquire()
 
+    def library_sparse_snapshot(self, visible, base_pin):
+        """Only a downloaded-library view may borrow a read-only sparse overlay."""
+        owner = self.managed_downloads
+        storage = getattr(owner, "author_storage", None)
+        sparse = getattr(storage, "sparse_display", {})
+        from .library_media_registry import PinnedLibraryImages
+        if not sparse or not isinstance(base_pin, PinnedLibraryImages):
+            return visible, base_pin
+        from .sparse_display import augment
+        registry = self.images
+        standard = registry.display_overlay_base(base_pin)
+        if standard is None:
+            return visible, base_pin
+        projected, overlay = augment(visible, standard,
+                                      tuple((wid, owner, work) for wid, work in sparse.items()))
+        if overlay is standard:
+            return visible, base_pin
+        try:
+            result = registry.acquire_display_overlay(base_pin, overlay)
+        except (OSError, ValueError, RuntimeError):
+            overlay.close()
+            return visible, base_pin
+        base_pin.close()
+        return projected, result
+
     @property
     def failed_records_available(self) -> bool:
         return (self.data_mode == "synthetic" or self.library_readonly_db is not None

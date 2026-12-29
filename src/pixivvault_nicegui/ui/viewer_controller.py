@@ -434,17 +434,22 @@ class ViewerController:
         self._sync_work_navigation()
         self._set_page_saved(None)
         self.viewer.author_button.set_enabled(
-            author_browse_available(self.services, self._viewer_reader(), art.author_id))
-        self.viewer.set_context_target(art, hide_ok=getattr(self.services,'recommendations',None) is not None,
+            not self._viewer_display_only(art.work_id)
+            and author_browse_available(self.services, self._viewer_reader(), art.author_id))
+        self.viewer.set_context_target(art, hide_ok=(not self._viewer_display_only(art.work_id)
+            and getattr(self.services,'recommendations',None) is not None),
                                        folder_ok=False)
         self.viewer.context_items['author'].set_enabled(self.viewer.author_button.enabled)
         page_no = state.selected_page
         self._prepare_viewer_folder(state, art, page_no)
-        self._pixiv_actions.bind(art.work_id, art.author_id, author_name=art.author,
-            **({'confirm_unknown': True} if self._uses_stage2(art.work_id) else {}),
-            is_current=lambda: (self._viewer_active and self._viewer_state is state
-                and not state.closed and state.viewer_open
-                and state.selected_artwork == art and state.selected_page == page_no))
+        if self._viewer_display_only(art.work_id):
+            self._pixiv_actions.clear()
+        else:
+            self._pixiv_actions.bind(art.work_id, art.author_id, author_name=art.author,
+                **({'confirm_unknown': True} if self._uses_stage2(art.work_id) else {}),
+                is_current=lambda: (self._viewer_active and self._viewer_state is state
+                    and not state.closed and state.viewer_open
+                    and state.selected_artwork == art and state.selected_page == page_no))
         # Publish modal ownership before either the static source or the
         # asynchronous animation placeholder can enter its loading state.
         if not self.viewer.is_open:
@@ -454,8 +459,11 @@ class ViewerController:
     def _viewer_provider(self):
         return self._stage2_pin or getattr(self, '_image_provider', self.services.images)
 
+    def _viewer_display_only(self, work_id):
+        return False
+
     def _uses_stage2(self, work_id):
-        return viewer_borrow_enabled(self.services, work_id)
+        return not self._viewer_display_only(work_id) and viewer_borrow_enabled(self.services, work_id)
 
     def _hide_recovery(self, area=None):
         for key in tuple(getattr(self, '_recovery', ())):
@@ -861,6 +869,8 @@ class ViewerController:
         return record
 
     def _record_displayed_work(self):
+        if self._viewer_display_only(self._viewer_state.selected_id):
+            return
         serial = self._open_serial
         if serial in (self._history_recorded_serial, self._history_pending_serial):
             return
@@ -926,7 +936,10 @@ class ViewerController:
                 self.viewer.set_zoom_ready(True)
                 self.viewer.set_quality_mode(self._quality, supported=self._quality_available, ready=True)
                 self.viewer.set_status("")
-                self.viewer.download_button.set_enabled(getattr(self.services, 'managed_downloads', None) is not None and not self._viewer_save.busy)
+                self.viewer.download_button.set_enabled(
+                    not self._viewer_display_only(self._viewer_state.selected_id)
+                    and getattr(self.services, 'managed_downloads', None) is not None
+                    and not self._viewer_save.busy)
                 self.dialog.open()
                 self._record_displayed_work()
                 record_unread = getattr(self.services, 'record_saved_display', None)
@@ -1139,7 +1152,7 @@ class ViewerController:
         click = event.args
         matches = (click.get('serial') == str(generation) and click.get('page') == str(page)
                    if isinstance(click, dict) else click == str(generation) and self._spread_peer_result != 'ready')
-        if (art is None or not matches or self._viewer_save.busy
+        if (art is None or self._viewer_display_only(art.work_id) or not matches or self._viewer_save.busy
                 or self.viewer_image.props.get('aria-busy')!='false'
                 or self._decoded_generation!=generation):return
         def current():
@@ -1193,6 +1206,8 @@ class ViewerController:
                 self.viewer.download_button.set_enabled(getattr(self.services,'managed_downloads',None) is not None)
 
     def toggle_details(self) -> None:
+        if self._viewer_display_only(self._viewer_state.selected_id):
+            return
         if self._viewer_active and self._viewer_state.viewer_open and not self._viewer_state.closed:
             self.detail_open = not self.detail_open
             self._hide_recovery('detail')
@@ -1271,6 +1286,8 @@ class ViewerController:
     def _prepare_viewer_folder(self, state, art, page_no):
         self._folder_request = request = object()
         self._folder_target = None
+        if self._viewer_display_only(art.work_id):
+            return
         desktop = getattr(self.services, 'desktop', None)
         can_open_desktop = getattr(desktop, 'launcher', None) is not None
         if not callable(getattr(self.services, 'acquire_library_images', None)):
@@ -1314,6 +1331,8 @@ class ViewerController:
         self.viewer.action_status.set_visibility(bool(message))
 
     async def _viewer_hide(self, event):
+        if self._viewer_display_only(self._viewer_state.selected_id):
+            return
         """右クリックの「出さない」。おすすめ・ランキングと同じ非表示データへ 1 件書く。"""
         state = self._viewer_state
         art = state.selected_artwork
@@ -1377,6 +1396,8 @@ class ViewerController:
         await self._open_author_art(art)
 
     async def _open_author_art(self,art, *, saved_first=False):
+        if art and self._viewer_display_only(art.work_id):
+            return
         reader=self._viewer_reader()
         if (art is None or not self._viewer_active or self._viewer_state.closed
                 or not art.author_id

@@ -855,6 +855,7 @@ class AuthorStorage:
         self._verified_names = {}
         self.external = {}
         self.external_bindings = {}
+        self.sparse_display = {}
         self._roots = None
         self._check()
         if read_only:
@@ -1030,6 +1031,9 @@ class AuthorStorage:
                 match = re.fullmatch(r'work-([1-9][0-9]{0,19})-(gif|page-[1-9][0-9]{0,3})', folder.name)
                 if match:
                     yield folder, match[1], match[2] == 'gif'
+
+    def _replace_sparse_display(self, sparse):
+        self.sparse_display = sparse
 
     def discover(self, excluded):
         from .author_zip_catalog import discover
