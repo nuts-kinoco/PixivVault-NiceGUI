@@ -441,7 +441,10 @@ class ViewerController:
                                        folder_ok=False)
         self.viewer.context_items['author'].set_enabled(self.viewer.author_button.enabled)
         page_no = state.selected_page
-        self._prepare_viewer_folder(state, art, page_no)
+        # Defer folder resolution until after the new page image finishes loading
+        # so external_target() does not compete with GET/HEAD /media/... on turns.
+        self._folder_request = object()
+        self._folder_target = None
         if self._viewer_display_only(art.work_id):
             self._pixiv_actions.clear()
         else:
@@ -848,6 +851,8 @@ class ViewerController:
                 self.viewer.set_status('うごイラを読み込めませんでした',error=True)
                 self.viewer.download_button.disable()
                 self.dialog.open()
+                if art is not None and self._page_saved is None and self._folder_target is None:
+                    self._prepare_viewer_folder(self._viewer_state, art, self._viewer_state.selected_page)
                 if self._spread_settings['viewer_layout'] == 'spread':
                     self._sync_spread()
 
@@ -955,6 +960,11 @@ class ViewerController:
                 if (self._stage2_pin is not None and self._stage2_read.first_page is not None
                         and self._stage2_current(self._stage2_selection)):
                     self._warm_stage2_pages()
+                self._prepare_viewer_folder(
+                    self._viewer_state,
+                    self._viewer_state.selected_artwork,
+                    self._spread_target(),
+                )
                 self._prefetch_next_view_page()
 
     def _warm_stage2_pages(self):
@@ -1103,6 +1113,8 @@ class ViewerController:
                 self.viewer_image.props["aria-busy"] = "false"
                 self.viewer.root.props["data-viewer-pending"] = "false"
                 self.dialog.open()
+                if art is not None and self._page_saved is None and self._folder_target is None:
+                    self._prepare_viewer_folder(self._viewer_state, art, self._viewer_state.selected_page)
                 if self._spread_settings['viewer_layout'] == 'spread':
                     self._sync_spread()
 
@@ -1214,6 +1226,8 @@ class ViewerController:
             self.viewer.set_details_open(self.detail_open)
             if self.detail_open:
                 art=self._viewer_state.selected_artwork
+                if art is not None and self._page_saved is None and self._folder_target is None:
+                    self._prepare_viewer_folder(self._viewer_state, art, self._spread_target())
                 if self._uses_stage2(art.work_id):
                     if self._stage2_read is None:
                         self._start_stage2(details_only=True)

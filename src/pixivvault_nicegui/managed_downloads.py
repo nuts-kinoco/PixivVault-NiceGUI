@@ -1149,7 +1149,8 @@ class ManagedPixivDownloads:
                 before['revision'])
         raise ManagedDownloadError('managed catalog snapshot changed')
 
-    def catalog_snapshot_tolerant(self, *, verify_pages=True, verified_only=False) -> ManagedReceiptSnapshot:
+    def catalog_snapshot_tolerant(self, *, verify_pages=True, verified_only=False,
+                                  list_external=False) -> ManagedReceiptSnapshot:
         """Pin verified receipts for library display, isolating only per-work defects.
 
         Index, journal, quarantine-manifest and storage-root corruption still
@@ -1158,7 +1159,9 @@ class ManagedPixivDownloads:
         """
         if verified_only and verify_pages:
             raise ValueError('verified-only snapshot cannot initiate verification')
-        snapshot, _ = self._catalog_snapshot_tolerant(verify_pages=verify_pages, verified_only=verified_only)
+        snapshot, _ = self._catalog_snapshot_tolerant(
+            verify_pages=verify_pages, verified_only=verified_only, list_external=list_external,
+        )
         return snapshot
 
     def catalog_snapshot_for_display(self):

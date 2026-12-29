@@ -1060,7 +1060,8 @@ class ApplicationServices:
                     following=self.discovery_following_snapshot, saved_ids=self.saved_discovery_ids,
                     seed_readonly_db=library_readonly_db, tagger=self.local_tagger, local_image=self.images.local_bytes,
                     saved_works=lambda: self.library.works, image_token=self.images.local_image_token,
-                    local_saved_ids=lambda: (work.work_id for work in self.library.works))
+                    local_saved_ids=lambda: (work.work_id for work in self.library.works),
+                    yield_when=self._similarity_yield_needed)
                 self.discovery._event_services = self
                 self.discovery.prepare_library_history = self._project_library_history
                 self.local_tag_view = self.discovery.local_tag_view
@@ -1306,12 +1307,19 @@ class ApplicationServices:
                     self.similarity_index, LazyInference(), str(work_id), page, is_current=current)
             raise ValueError('saved image unavailable for analysis')
 
+    @staticmethod
+    def _listing_catalog_snapshot(writer):
+        try:
+            return writer.catalog_snapshot_tolerant(verify_pages=False, list_external=True)
+        except TypeError:
+            return writer.catalog_snapshot_tolerant(verify_pages=False)
+
     def _similarity_pages(self):
         if not self.similarity_analysis_enabled:
             return ()
         pages, managed = [], set()
         if self.managed_downloads is not None:
-            current = self.managed_downloads.catalog_snapshot_tolerant(verify_pages=False)
+            current = self._listing_catalog_snapshot(self.managed_downloads)
             managed = set(current.source_pages)
             pages.extend((wid, page + 1) for wid, numbers in current.source_pages.items() for page in numbers)
         legacy = self._similarity_legacy_inputs
@@ -1775,13 +1783,16 @@ class ApplicationServices:
 
     def unregister_foreground_view(self, owner):
         worker = None
+        tag_view = None
         with self._foreground_lock:
             self._foreground_viewers.discard(owner)
             if not self._foreground_viewers:
                 worker = self._similarity_worker
-        notify = getattr(worker, 'notify_yield_changed', None)
-        if notify is not None:
-            notify()
+                tag_view = self.local_tag_view
+        for target in (worker, tag_view):
+            notify = getattr(target, 'notify_yield_changed', None)
+            if notify is not None:
+                notify()
 
     def _similarity_yield_needed(self) -> bool:
         with self._foreground_lock:
@@ -6578,7 +6589,7 @@ class ApplicationServices:
 
     def _metadata_candidates(self, ledger, limit):
         from .metadata_policy import MetadataCandidate, select_candidates
-        receipts = self.managed_downloads.catalog_snapshot_tolerant(verify_pages=False).receipts
+        receipts = self._listing_catalog_snapshot(self.managed_downloads).receipts
         rows = []
         for _relative, receipt, digest in receipts:
             try:
@@ -6630,7 +6641,8 @@ class ApplicationServices:
 
             def busy():
                 return (self.closing or self.jobs is None
-                        or (automatic and (not self.metadata_auto_enabled() or metadata_auto_rate_stopped()))
+                        or (automatic and (not self.metadata_auto_enabled() or metadata_auto_rate_stopped()
+                                           or self._similarity_yield_needed()))
                         or self._download_busy()
                         or self._metadata_network_blocked())
             if busy():
@@ -6694,7 +6706,7 @@ class ApplicationServices:
             return MetadataStatus()
         cached = self._metadata_total_cache
         if cached is None or time.monotonic() - cached[0] > 60:
-            total = len(self.managed_downloads.catalog_snapshot_tolerant(verify_pages=False).receipts)
+            total = len(self._listing_catalog_snapshot(self.managed_downloads).receipts)
             cached = self._metadata_total_cache = (time.monotonic(), total)
         total = cached[1]
         counts = self.managed_metadata_progress()

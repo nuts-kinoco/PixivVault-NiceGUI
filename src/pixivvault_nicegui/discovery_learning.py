@@ -80,7 +80,7 @@ class _Reader:
 
 class DiscoveryLearningService(LearningService):
     marker_name = '.pixivvault-managed-discovery.json'
-    def __init__(self, root, reader, *, following=None, saved_ids=(), seed_readonly_db=None, tagger=None, local_image=None, saved_works=None, image_token=None, local_saved_ids=None, shadow_observer=None):
+    def __init__(self, root, reader, *, following=None, saved_ids=(), seed_readonly_db=None, tagger=None, local_image=None, saved_works=None, image_token=None, local_saved_ids=None, shadow_observer=None, yield_when=None):
         super().__init__(root, (), shadow_observer=shadow_observer)
         if reader is None: raise ValueError('explicit discovery reader required')
         self._marker = {'format':'pixivvault-nicegui-managed-discovery-v1', 'database':'learning.sqlite3'}
@@ -91,7 +91,7 @@ class DiscoveryLearningService(LearningService):
             from .local_tag_view import LocalTagView
             self.local_tag_view = LocalTagView(tagger, local_image, saved_works,
                 local_saved_ids or (lambda: self.saved_ids() if callable(self.saved_ids) else self.saved_ids),
-                image_token=image_token)
+                image_token=image_token, yield_when=yield_when)
         self._seed_executor = self.local_tag_view._executor if self.local_tag_view else None
         self.following = following
         self.saved_ids = saved_ids

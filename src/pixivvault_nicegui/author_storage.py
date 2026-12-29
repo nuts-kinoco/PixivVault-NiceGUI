@@ -855,6 +855,7 @@ class AuthorStorage:
         self._verified_names = {}
         self.external = {}
         self.external_bindings = {}
+        self._external_open_cache = None
         self.sparse_display = {}
         self._roots = None
         self._check()
@@ -1046,6 +1047,7 @@ class AuthorStorage:
         self.external_bindings = {
             (row[1]['author_id'], row[2]): self.external_bindings.get((row[1]['author_id'], row[2]), binding)
             for row, binding in entries.values()}
+        self._external_open_cache = None
         self.external = {wid: row for wid, (row, binding) in entries.items()}
         return tuple(self.external.values())
 
@@ -1059,25 +1061,54 @@ class AuthorStorage:
                 self.read(binding, index, entry)
         return binding.checked_receipt(receipt)
 
+    def _external_open_index(self):
+        bindings = self.external_bindings
+        cached = self._external_open_cache
+        if cached is not None and cached[0] is bindings and cached[1] == len(bindings):
+            return cached[2], cached[3]
+        files = set()
+        dirs = set()
+        parent = self.parent
+        for binding in bindings.values():
+            for index, store in enumerate(binding.stores):
+                files.add(binding.path(parent, index))
+                if not store.archive_stamp:
+                    dirs.add(parent / store.container)
+        frozen_files = frozenset(files)
+        frozen_dirs = frozenset(dirs)
+        self._external_open_cache = (bindings, len(bindings), frozen_files, frozen_dirs)
+        return frozen_files, frozen_dirs
+
     def can_open(self, target):
         self._check()
         path = native_io_path(target)
         if path == self.parent:
             return True
-        if not path.is_relative_to(self.parent):
+        if not path.is_relative_to(self.parent) or path.is_relative_to(self.base):
             return False
-        for binding in self.external_bindings.values():
-            for index, store in enumerate(binding.stores):
-                if path == binding.path(self.parent, index):
-                    _safe_path(path, file=True)
-                    return True
-                if not store.archive_stamp and path == self.parent / store.container:
-                    _safe_path(path)
-                    return True
+        files, dirs = self._external_open_index()
+        if path in files:
+            _safe_path(path, file=True)
+            return True
+        if path in dirs:
+            _safe_path(path)
+            return True
+        top = path.relative_to(self.parent).parts[0]
+        if not top.startswith('☆ブックマーク('):
+            match = re.fullmatch(r'.+\(([1-9][0-9]{0,19})\)(?:\.zip)?', top, re.I)
+            if match is not None:
+                for container, names in self._index(match[1]).values():
+                    if container != top:
+                        continue
+                    for name in names:
+                        item = _target(self.parent, container, name)
+                        if path == item or path == item.parent:
+                            return True
+                return False
         for index in self.ledger.glob('*.json'):
             if _ID.fullmatch(index.stem):
                 for container, names in self._index(index.stem).values():
-                    if container != path.relative_to(self.parent).parts[0]:
+                    if container != top:
                         continue
                     for name in names:
                         item = _target(self.parent, container, name)
