@@ -6,8 +6,10 @@ start a thread until explicitly asked. Page numbers are 1-based.
 """
 from __future__ import annotations
 
+import logging
 import math
 from threading import Event, RLock, Thread, current_thread
+from time import monotonic
 from typing import Callable
 
 from .egara_inference import EgaraInferenceError, EgaraInvalidImage
@@ -15,6 +17,9 @@ from .gpu_arbiter import DEFAULT_GPU_ARBITER, GpuInferenceStopped
 from .local_tag_view import _gpu_stop_generation
 from .local_media_adapter import MediaAmbiguous, MediaMissing, MediaUnavailable
 
+
+_LOG = logging.getLogger(__name__)
+_IDLE_RELEASE_RETRY_SECONDS = 1.0
 
 _ERROR_CODES = frozenset(('analysis_error', 'iterator_error', 'invalid_page',
                           'model_error', 'invalid_image', 'missing_input'))
@@ -287,6 +292,26 @@ class SimilarityWorker:
         except Exception:
             return False
 
+    def _wait_while_idle(self, timeout=None) -> None:
+        # No worker lock, GPU lease, or pinned iterator is held here. If
+        # another engine is using the GPU, retry release without rescanning.
+        deadline = None if timeout is None else monotonic() + timeout
+        warned = False
+        while not self._signal.is_set():
+            try:
+                released = DEFAULT_GPU_ARBITER.release_idle()
+            except ExceptionGroup:
+                if not warned:
+                    _LOG.warning('Similarity GPU idle release did not complete')
+                    warned = True
+                released = False
+            remaining = None if deadline is None else max(0, deadline - monotonic())
+            if released or remaining == 0:
+                self._signal.wait(remaining)
+                return
+            self._signal.wait(_IDLE_RELEASE_RETRY_SECONDS if remaining is None else
+                              min(_IDLE_RELEASE_RETRY_SECONDS, remaining))
+
     def _run(self) -> None:
         try:
             while True:
@@ -302,7 +327,7 @@ class SimilarityWorker:
                         self._signal.clear()
                         can_scan = True
                 if not can_scan:
-                    self._signal.wait()
+                    self._wait_while_idle()
                     continue
 
                 self._scan_once(generation)
@@ -316,7 +341,7 @@ class SimilarityWorker:
                     signaled = self._signal.is_set()
                 if signaled:
                     continue
-                self._signal.wait(self._idle_seconds if self._timed_rescan() else None)
+                self._wait_while_idle(self._idle_seconds if self._timed_rescan() else None)
         finally:
             with self._lock:
                 self._phase = 'stopped'
