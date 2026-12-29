@@ -1727,6 +1727,8 @@ class ApplicationServices:
             return
         enabled = self.preferences.get_setting('local_saved_tag_backfill_enabled', '0') == '1'
         with self._saved_tag_lock:
+            if self.closing:
+                return
             if enabled != getattr(self, '_saved_tag_enabled_state', False):
                 self._saved_tag_enabled_state = enabled
                 self._saved_tag_revision = getattr(self, '_saved_tag_revision', 0) + 1
@@ -5449,6 +5451,10 @@ class ApplicationServices:
                 # leave owned resources open, but do not strand the unrelated
                 # scheduler, discovery, export or metadata workers running.
                 self._similarity_stop.set()
+                # Discovery's prediction can hold the tagger lock needed by backfill.
+                tag_worker = getattr(self.discovery, 'local_tag_view', None)
+                if tag_worker is not None:
+                    tag_worker.request_stop()
                 self._startup_discovery_stop.set()
                 self._legacy_export_stop.set()
                 self._scheduler_cancel_event.set()
@@ -5566,9 +5572,13 @@ class ApplicationServices:
             self._unread_ledger.close()
             self._unread_ledger = self._unread_coordinator = None
         with self._saved_tag_lock:
-            if self._saved_tag_backfill is not None:
-                self._saved_tag_backfill.close()
-                self._saved_tag_backfill = None
+            backfill = self._saved_tag_backfill
+        # Executor shutdown joins the thread running _saved_tag_finished,
+        # which needs _saved_tag_lock. Keep its store open through the join.
+        if backfill is not None:
+            backfill.close()
+        with self._saved_tag_lock:
+            self._saved_tag_backfill = None
             if self._saved_tag_store is not None:
                 self._saved_tag_store.close()
                 self._saved_tag_store = None
@@ -5678,6 +5688,10 @@ class ApplicationServices:
             raise vault_shutdown_error
         if not confirmation_stopped:
             raise RuntimeError('scheduler confirmation shutdown unverified')
+        # Native shutdown can exit before the next lease maintenance tick.
+        # Never evict a session or interrupt another owner's active work.
+        from .gpu_arbiter import DEFAULT_GPU_ARBITER
+        DEFAULT_GPU_ARBITER.return_unused_shared_lease()
 
     def clear_shared_image_cache(self):
         """Clear the owned cache and record only the confirmed outcome."""
