@@ -6,6 +6,7 @@ import json
 import os
 import re
 import stat
+import struct
 from typing import NamedTuple
 from zipfile import BadZipFile
 import zlib
@@ -181,10 +182,69 @@ def discover(storage, excluded, *, sparse=None):
                 stores[aid].append((path, author, zipped))
             except _ERRORS:
                 continue
+    prev_cache = getattr(storage, '_zip_discover_cache', None)
+    if not isinstance(prev_cache, dict):
+        prev_cache = {}
+    next_cache = {}
     for aid, candidates in stores.items():
         # find_author_stores walks sorted names; pick_all_pages takes the
         # first matching source of each page (also for bookmark copies).
         candidates.sort(key=lambda item: item[0].parts)
+        if len(candidates) == 1 and candidates[0][2]:
+            path, author, _ = candidates[0]
+            container = path.relative_to(storage.parent).as_posix()
+            try:
+                _member(container)
+                saved_at = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
+                with _open_archive_bytes(path) as stream:
+                    identity = tuple(storage._zip_stamped(path, stream))
+                    cache_key = (aid, container, identity, author, saved_at)
+                    cached = prev_cache.get(cache_key)
+                    if cached is not None:
+                        if tuple(storage._zip_stamped(path, stream)) != identity:
+                            raise ValueError('archive changed during discovery')
+                        raw_groups, full_rows, full_sparse = cached
+                        next_cache[cache_key] = cached
+                    else:
+                        with _open_checked_directory(stream) as archive:
+                            entries = ((i.filename, i.file_size, (i.header_offset, i.CRC, i.compress_size))
+                                       for i in archive.infolist())
+                            raw_groups = _pages(entries, Store(container, identity, author, saved_at), frozenset())
+                            if tuple(storage._zip_stamped(path, stream)) != identity:
+                                raise ValueError('archive changed during discovery')
+                        full_rows = _rows(aid, raw_groups)
+                        full_sparse = None
+                        if sparse is not None:
+                            from .sparse_display import rows as sparse_rows
+                            full_sparse = sparse_rows(aid, raw_groups)
+                        next_cache[cache_key] = (raw_groups, full_rows, full_sparse)
+                if not excluded or not (raw_groups.keys() & excluded):
+                    author_rows = {
+                        wid: (row, ExternalBinding(b.container, b.names, b.stores, b.stamps, {}))
+                        for wid, (row, b) in full_rows.items()
+                    }
+                    if sparse is not None:
+                        if full_sparse is None:
+                            from .sparse_display import rows as sparse_rows
+                            full_sparse = sparse_rows(aid, raw_groups)
+                            next_cache[cache_key] = (raw_groups, full_rows, full_sparse)
+                        sparse_ambiguous.update(raw_groups.keys() & prior.keys())
+                        prior.update(dict.fromkeys(raw_groups))
+                        sparse.update(full_sparse)
+                else:
+                    groups = {wid: pages for wid, pages in raw_groups.items() if wid not in excluded}
+                    author_rows = _rows(aid, groups)
+                    if sparse is not None:
+                        from .sparse_display import rows as sparse_rows
+                        sparse_ambiguous.update(groups.keys() & prior.keys())
+                        prior.update(dict.fromkeys(groups))
+                        sparse.update(sparse_rows(aid, groups))
+                ambiguous.update(author_rows.keys() & found.keys())
+                found.update(author_rows)
+                continue
+            except _ERRORS:
+                storage.warnings[aid] = f'作者 {aid} の保存先を読み取れません。内容を確認してください。'
+                continue
         groups = defaultdict(dict)
         for path, author, zipped in candidates:
             container = path.relative_to(storage.parent).as_posix()
@@ -214,6 +274,10 @@ def discover(storage, excluded, *, sparse=None):
             sparse.update(rows(aid, groups))
         ambiguous.update(author_rows.keys() & found.keys())
         found.update(author_rows)
+    try:
+        storage._zip_discover_cache = next_cache
+    except AttributeError:
+        pass
     for wid in ambiguous:
         del found[wid]
     if sparse is not None:
@@ -252,6 +316,32 @@ def _sample_file_digest(stream, size):
     return hasher.hexdigest()
 
 
+def _verify_zip_local_header(stream, name, size, stamp):
+    """Fast local-header check for standard ZIPs; returns False when central directory fallback is needed."""
+    offset, expected_crc, expected_csize = stamp
+    if offset < 0 or size >= 0xFFFFFFFF or expected_csize >= 0xFFFFFFFF:
+        return False
+    stream.seek(offset)
+    header = stream.read(30)
+    if len(header) != 30:
+        raise ValueError('member changed')
+    sig, _ver, flags, _method, _mtime, _mdate, crc, csize, usize, fname_len, _extra_len = struct.unpack(
+        '<IHHHHHIIIHH', header)
+    if sig != 0x04034B50:
+        raise ValueError('member changed')
+    if (flags & 0x08) or csize == 0xFFFFFFFF or usize == 0xFFFFFFFF:
+        return False
+    if crc != expected_crc or csize != expected_csize or usize != size:
+        raise ValueError('member changed')
+    raw_name = stream.read(fname_len)
+    if len(raw_name) != fname_len:
+        raise ValueError('member changed')
+    decoded = raw_name.decode('utf-8' if (flags & 0x800) else 'cp437')
+    if decoded != name:
+        raise ValueError('member changed')
+    return True
+
+
 def thumb_disk_key(storage, binding, index, entry, work_id, source_page, digest):
     """Validate pinned file/ZIP identity without decompressing or decoding pixels."""
     path = binding.path(storage.parent, index)
@@ -262,17 +352,19 @@ def thumb_disk_key(storage, binding, index, entry, work_id, source_page, digest)
             if archive_stamp:
                 if tuple(storage._zip_stamped(path, stream)) != archive_stamp:
                     raise ValueError('archive changed')
-                with _open_checked_directory(stream) as archive:
-                    info = archive.getinfo(binding.names[index])
-                    if (info.file_size != size or (info.header_offset, info.CRC, info.compress_size)
-                            != binding.stamps[index]):
-                        raise ValueError('member changed')
+                offset, crc, compress_size = binding.stamps[index]
+                if not _verify_zip_local_header(stream, binding.names[index], size, binding.stamps[index]):
+                    with _open_checked_directory(stream) as archive:
+                        info = archive.getinfo(binding.names[index])
+                        if (info.file_size != size or (info.header_offset, info.CRC, info.compress_size)
+                                != binding.stamps[index]):
+                            raise ValueError('member changed')
                 if tuple(storage._zip_stamped(path, stream)) != archive_stamp:
                     raise ValueError('archive changed')
                 stamp_str = ':'.join(str(x) for x in archive_stamp)
                 return (
                     f'managed-ext-thumb-v1:{work_id}:{source_page}:{digest}:zip:'
-                    f'{stamp_str}:{info.CRC}:{info.file_size}:{info.compress_size}:{info.header_offset}'
+                    f'{stamp_str}:{crc}:{size}:{compress_size}:{offset}'
                 )
             if _folder_stamp(_zip_path_info(stream, path)) != binding.stamps[index]:
                 raise ValueError('folder page changed')

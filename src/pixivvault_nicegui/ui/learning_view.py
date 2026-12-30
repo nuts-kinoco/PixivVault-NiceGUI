@@ -892,26 +892,34 @@ class LearningView:
         self._summary_page=max(0,min(self._summary_page,len(self._summary_pages)-1))
         lines=self._summary_pages[self._summary_page]
         self._summary_page_text='\n'.join(''.join(run.text for run in line) for line in lines)
-        self.summary_body.clear()
-        with self.summary_body:
-            with ui.row().classes('w-full items-start flex-nowrap gap-3'):
-                for col in range(self._summary_cols):
-                    with ui.column().classes('min-w-0 flex-1 gap-0'):
-                        for line in lines[col*self._summary_rows:(col+1)*self._summary_rows]:
-                            with ui.row().classes('w-full gap-0 items-start flex-nowrap').style(
-                                    'height:17px;overflow:hidden;'):
-                                if not line:
-                                    ui.label(' ').style('font-size:11.5px;line-height:17px')
-                                for run in line:
-                                    if run.url:
-                                        link = ui.link(run.text + (' ↗' if run.external else ''),
-                                            run.url, new_tab=True).classes('min-w-0').style(
+        render_key = (
+            self._summary_page, len(self._summary_pages), self._summary_cols,
+            self._summary_rows, self._summary_width, self._summary_height,
+            self._summary_page_text,
+        )
+        has_children = bool(getattr(getattr(self.summary_body, 'default_slot', None), 'children', ()))
+        if not (has_children and getattr(self, '_summary_render_key', None) == render_key):
+            self.summary_body.clear()
+            with self.summary_body:
+                with ui.row().classes('w-full items-start flex-nowrap gap-3'):
+                    for col in range(self._summary_cols):
+                        with ui.column().classes('min-w-0 flex-1 gap-0'):
+                            for line in lines[col*self._summary_rows:(col+1)*self._summary_rows]:
+                                with ui.row().classes('w-full gap-0 items-start flex-nowrap').style(
+                                        'height:17px;overflow:hidden;'):
+                                    if not line:
+                                        ui.label(' ').style('font-size:11.5px;line-height:17px')
+                                    for run in line:
+                                        if run.url:
+                                            link = ui.link(run.text + (' ↗' if run.external else ''),
+                                                run.url, new_tab=True).classes('min-w-0').style(
+                                                    'font-size:11.5px;line-height:17px;white-space:pre;')
+                                            link.props('rel=noopener noreferrer')
+                                            link.tooltip(run.url)
+                                        else:
+                                            ui.label(run.text).classes('min-w-0').style(
                                                 'font-size:11.5px;line-height:17px;white-space:pre;')
-                                        link.props('rel=noopener noreferrer')
-                                        link.tooltip(run.url)
-                                    else:
-                                        ui.label(run.text).classes('min-w-0').style(
-                                            'font-size:11.5px;line-height:17px;white-space:pre;')
+            self._summary_render_key = render_key
         total=len(self._summary_pages)
         self.summary_pager.set_visibility(total>1)
         self.summary_prev.set_visibility(total>1)

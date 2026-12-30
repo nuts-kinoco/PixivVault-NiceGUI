@@ -30,14 +30,16 @@ def add_library_card_titles(grid, *, caption, action):
             const title = card.querySelector({json.dumps(caption)});
             const opener = card.matches('[role=button]') ? card : card.querySelector('[role=button]');
             if (!title || !opener) continue;
-            title.title = title.textContent;
-            opener.classList.add('pv-focus-ring');
-            opener.setAttribute('aria-label', {json.dumps(action)} + '：' + title.textContent + '…');
+            const text = title.textContent;
+            if (title.title !== text) title.title = text;
+            if (!opener.classList.contains('pv-focus-ring')) opener.classList.add('pv-focus-ring');
+            const label = {json.dumps(action)} + '：' + text + '…';
+            if (opener.getAttribute('aria-label') !== label) opener.setAttribute('aria-label', label);
             const author = card.querySelector('.pv-card-author');
-            if (author) author.title = author.textContent;
+            if (author && author.title !== author.textContent) author.title = author.textContent;
         }}
         for (const button of el.querySelectorAll('.pv-library-profile, [data-testid=library-external-open], [data-testid=library-similar-open], [data-testid=library-more], [data-testid=bookmark-more]'))
-            button.classList.add('pv-hit28');
+            if (!button.classList.contains('pv-hit28')) button.classList.add('pv-hit28');
     }}"""
     for hook in (':onVnodeMounted', ':onVnodeUpdated'):
         grid.props[hook] = script
@@ -221,7 +223,7 @@ class BookmarkView:
             self.on_displayed_rows(tuple(item.work_id for item in visible))
         if retired or active_changed:
             self._session = object()
-        if reset_controls or (active_changed and self.state.active):
+        if (reset_controls or (active_changed and self.state.active)) and self.cards:
             self.grid.retry_failed_images()
         has_more = len(visible) < len(matches)
         self.more_cell.set_visibility(has_more)

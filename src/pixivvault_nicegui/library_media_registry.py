@@ -1008,6 +1008,10 @@ class LibraryImageRegistry:
             return self.demo.get(work_id, page_no, variant)
         if not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{32}", token):
             raise ValueError("invalid image snapshot")
+        if not thumbnail_prefetch and variant in ('thumb', 'bookmark_thumb'):
+            notify = getattr(self, '_on_foreground_activity', None)
+            if callable(notify):
+                notify(0.35)
         recommendation_key = None
         with self._lock:
             key = self._thumbnail_version(token, work_id, page_no, variant)

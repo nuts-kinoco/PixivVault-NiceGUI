@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import sqlite3
 from threading import Event, Lock, RLock
+from time import monotonic
 from weakref import WeakSet
 
 from .discovery_sidecars import DERIVED_TAGS, UNREAD
@@ -305,6 +306,7 @@ class ApplicationServices:
         self._saved_tag_manual_paused = False
         self._foreground_lock = RLock()
         self._foreground_viewers = WeakSet()
+        self._foreground_ui_yield_until = 0.0
         self._unread_lock = RLock()
         self._unread_executor = None
         self._unread_init_future = None
@@ -646,6 +648,7 @@ class ApplicationServices:
             own_cdn.concurrency if own_cdn is not None else DisplayImageConcurrency())
         self.images = LibraryImageRegistry(DemoImageCatalog(self.artworks),
                                            display_concurrency=self._display_image_concurrency)
+        self.images._on_foreground_activity = self.note_foreground_ui_activity
         self.library_repository = None
         self.live_client = live_client
         self._remote_records = ()
@@ -1061,7 +1064,7 @@ class ApplicationServices:
                     seed_readonly_db=library_readonly_db, tagger=self.local_tagger, local_image=self.images.local_bytes,
                     saved_works=lambda: self.library.works, image_token=self.images.local_image_token,
                     local_saved_ids=lambda: (work.work_id for work in self.library.works),
-                    yield_when=self._similarity_yield_needed)
+                    yield_when=self._viewer_foreground_active)
                 self.discovery._event_services = self
                 self.discovery.prepare_library_history = self._project_library_history
                 self.local_tag_view = self.discovery.local_tag_view
@@ -1794,9 +1797,21 @@ class ApplicationServices:
             if notify is not None:
                 notify()
 
-    def _similarity_yield_needed(self) -> bool:
+    def note_foreground_ui_activity(self, duration: float = 1.0) -> None:
+        if duration <= 0 or self.closing:
+            return
+        deadline = monotonic() + float(duration)
+        with self._foreground_lock:
+            if deadline > self._foreground_ui_yield_until:
+                self._foreground_ui_yield_until = deadline
+
+    def _viewer_foreground_active(self) -> bool:
         with self._foreground_lock:
             return bool(self._foreground_viewers)
+
+    def _similarity_yield_needed(self) -> bool:
+        with self._foreground_lock:
+            return bool(self._foreground_viewers) or monotonic() < self._foreground_ui_yield_until
 
     def _saved_tag_idle(self):
         if self.closing or self.settled_managed_save_revision() is None:

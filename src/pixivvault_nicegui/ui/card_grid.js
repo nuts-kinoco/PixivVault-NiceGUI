@@ -45,6 +45,7 @@ const CardThumbnail = {
   watch: {
     src: {flush: 'post', handler() { this.updateLoading(); }},
     active() { if (this.saved) this.updateLoading(); },
+    eager() { if (this.saved) this.updateLoading(); },
     retry() {
       if (this.failed) {
         this.failed = false;
@@ -58,7 +59,7 @@ const CardThumbnail = {
   methods: {
     updateLoading() {
       if (this.saved && !this.admitted) {
-        libraryThumbs.request(this, this.active && this.src && !this.failed);
+        libraryThumbs.request(this, this.active && (this.eager || this.near) && this.src && !this.failed);
       }
       if (!this.near || this.failed) return;
       const image = this.$refs.image;

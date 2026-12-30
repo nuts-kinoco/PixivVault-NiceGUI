@@ -1081,6 +1081,10 @@ class DemoShell:
         if tab in PROCESSES:
             self.automation.open(tab)
             return
+        if not self._startup_navigation:
+            note = getattr(self.services, 'note_foreground_ui_activity', None)
+            if callable(note):
+                note(1.2)
         previous = self.active_tab
         if self.view_history is not None:
             self.view_history.forget_resume()
@@ -1105,6 +1109,7 @@ class DemoShell:
                                                   on_open_preferences=self.open_preferences)
         if tab == "learning":
             self._ensure_learning_view()
+        created_library_active = False
         if tab == "library" and self.library is None:
             from .library_view import LibraryView
             with self.content:
@@ -1113,6 +1118,7 @@ class DemoShell:
                     self.library = MediaLibraryView(self.services, card_size=self.card_size,
                                                    on_size_change=self.change_card_size,on_premium_search=self.open_premium_search, navigation_view="downloaded",
                                                    on_open_preferences=self.open_preferences, active=True)
+                    created_library_active = True
                 elif 'ugoira' in self.saved_media_kinds:
                     from .ugoira_view import UgoiraLibraryView
                     self.library = UgoiraLibraryView(self.services)
@@ -1205,7 +1211,7 @@ class DemoShell:
             self.gallery.set_viewer_active(True)
         if self.library is not None:
             self.library.root.set_visibility(tab == "library")
-            if tab == "library":
+            if tab == "library" and not created_library_active:
                 self.library.set_active(True)
         if self._startup_bookmarks_host is not None:
             view = self._startup_bookmarks_host

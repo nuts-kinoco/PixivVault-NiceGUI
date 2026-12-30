@@ -518,7 +518,8 @@ class ManagedDownloadView:
         self._sync_direct_button()
         self.selection_count.set_text(f"対象 {len(self.selected)} 件")
         self._render_estimate()
-        self.targets.clear()
+        if self.targets.default_slot.children:
+            self.targets.clear()
         with self.targets:
             for record in self.selected.values():
                 with ui.row().classes("w-full items-center"):
@@ -805,7 +806,8 @@ class ManagedDownloadView:
         if self.author_scan_button is not None:
             self.author_scan_button.set_enabled(
                 self.active and not self.author_loading and len(self.author_targets) == 1)
-        self.author_chips.clear()
+        if self.author_chips.default_slot.children:
+            self.author_chips.clear()
         with self.author_chips:
             for author in self.author_targets[:self.author_chips_shown]:
                 with ui.row().classes('w-full items-center'):
@@ -832,7 +834,8 @@ class ManagedDownloadView:
 
     def _render_author_differences(self):
         """All inspected classifications, including deferred legacy states."""
-        self.author_diff_list.clear()
+        if self.author_diff_list.default_slot.children:
+            self.author_diff_list.clear()
         if self.author_diff_revision != self.author_revision:
             return
         titles = {
@@ -856,7 +859,8 @@ class ManagedDownloadView:
                 button.set_enabled(self.active and not self.author_loading)
 
     def _render_remote_absent(self):
-        self.author_remote_absent_list.clear()
+        if self.author_remote_absent_list.default_slot.children:
+            self.author_remote_absent_list.clear()
         if self.author_diff_revision != self.author_revision:
             return
         with self.author_remote_absent_list:

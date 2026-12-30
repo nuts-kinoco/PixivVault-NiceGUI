@@ -84,13 +84,19 @@ class MediaView:
         self.active = bool(active) and not self.closed
         for key, button in self.tab_buttons.items():
             selected = key == self.selected
-            button.classes(add='pv-tab-active' if selected else '', remove='' if selected else 'pv-tab-active')
-            button.props['aria-pressed'] = str(selected).lower()
-            button.update()
+            pressed = str(selected).lower()
+            has_active = 'pv-tab-active' in button._classes
+            if button.props.get('aria-pressed') != pressed or has_active != selected:
+                button.classes(add='pv-tab-active' if selected else '', remove='' if selected else 'pv-tab-active')
+                button.props['aria-pressed'] = pressed
+                button.update()
         for key, view in self.views.items():
             visible = self.active and key == self.selected
-            view.root.set_visibility(visible)
-            view.set_active(visible)
+            if view.root.visible != visible:
+                view.root.set_visibility(visible)
+            if getattr(view, 'active', None) != visible or not getattr(view, '_media_activated_once', False):
+                view._media_activated_once = True
+                view.set_active(visible)
 
     def apply_card_size(self, size):
         self._card_size = size

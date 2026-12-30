@@ -1179,11 +1179,16 @@ class LibraryView(ViewerController):
             self._retain_unread_origin_for = None
             self._new_unread_ids = self._new_unread_owner = None
             self._new_unread_enabled = False
-            self.new_unread_filter.set_value(False)
-            self.new_unread_filter.set_text('新着未読')
-            self.new_unread_filter.disable()
-            self.new_unread_button.disable()
-            self.new_unread_tooltip.set_visibility(False)
+            if self.new_unread_filter.value:
+                self.new_unread_filter.set_value(False)
+            if self.new_unread_filter.text != '新着未読':
+                self.new_unread_filter.set_text('新着未読')
+            if self.new_unread_filter.enabled:
+                self.new_unread_filter.disable()
+            if self.new_unread_button.enabled:
+                self.new_unread_button.disable()
+            if self.new_unread_tooltip.visible:
+                self.new_unread_tooltip.set_visibility(False)
             if self.state.set_new_unread((), enabled=False):
                 self.render_authors()
             if owner is not None:
@@ -1192,17 +1197,23 @@ class LibraryView(ViewerController):
         self._new_unread_owner = owner
         self._new_unread_ids = tuple(values)
         count = len(values)
-        self.new_unread_filter.set_text(f'新着未読（{count}件）')
-        self.new_unread_filter.enable()
+        label = f'新着未読（{count}件）'
+        if self.new_unread_filter.text != label:
+            self.new_unread_filter.set_text(label)
+        if not self.new_unread_filter.enabled:
+            self.new_unread_filter.enable()
         # The last viewed work can exhaust the unread list while its viewer is
         # still open. A natively disabled button cannot receive Esc return focus.
         if getattr(self, '_retain_unread_origin_for', None) != owner:
             self._retain_unread_origin_for = None
         if not count and self._unread_tour is not None and self._unread_tour_owner == owner:
             self._retain_unread_origin_for = owner
-        self.new_unread_button.set_enabled(count > 0 or (
-            owner is not None and getattr(self, '_retain_unread_origin_for', None) == owner))
-        self.new_unread_tooltip.set_visibility(count == 0)
+        button_enabled = count > 0 or (
+            owner is not None and getattr(self, '_retain_unread_origin_for', None) == owner)
+        if self.new_unread_button.enabled != button_enabled:
+            self.new_unread_button.set_enabled(button_enabled)
+        if self.new_unread_tooltip.visible != (count == 0):
+            self.new_unread_tooltip.set_visibility(count == 0)
         if self._new_unread_enabled and not self._viewer_state.viewer_open:
             if self.state.set_new_unread(values, enabled=True):
                 self.render_authors()
@@ -3033,27 +3044,36 @@ class LibraryView(ViewerController):
         scope = getattr(self, '_partial_scope', None)
         if scope is not None:
             scope.enable(self.active)
+        bookmark_reentry = active and changed and self.subview == 'bookmarks' and self.navigation_view == 'bookmarks'
+        if bookmark_reentry:
+            self.bookmark_state.replace_local(self.services.bookmark_local_snapshot())
+            self._sync_bookmark_view_history()
+            self._sync_managed_bookmarks()
+            self.reload(preserve=True, after_viewer=True, refresh_bookmark_view=False)
+            self._acknowledge_managed_save()
         if getattr(self, 'bookmarks', None) is not None:
-            history_changed = self._sync_bookmark_view_history() if self.active and self.subview == "bookmarks" else False
+            history_changed = (False if bookmark_reentry else
+                               self._sync_bookmark_view_history() if self.active and self.subview == "bookmarks" else False)
             self.bookmarks.set_active(self.active and self.subview == "bookmarks")
             if history_changed and not changed:
                 self.bookmarks.refresh()
         self._sync_card_grids_active()
         if active:
-            if changed and (self.services.library_snapshot() is not self.state.snapshot
+            if changed and not bookmark_reentry and (self.services.library_snapshot() is not self.state.snapshot
                             or self.services.managed_library_revision != self._managed_save_seen):
                 self.reload(preserve=True, after_viewer=True)
             self.refresh_search_scope()
             if self._reload_after_viewer:
                 self.reload(preserve=True, after_viewer=True, history_only=self._history_only_after_viewer)
-        self._zip_export_epoch = uuid4().hex
-        self.root.props['data-zip-export-epoch'] = self._zip_export_epoch
-        self.zip_export_status.set_text('')
-        self.zip_export_button.set_enabled(
-            self.active and not self._zip_export_busy
-            and self.state.selected_author_id is not None
-            and bool(getattr(self.services, 'legacy_zip_export_available', False)))
-        self.root.props["data-active"] = str(self.active).lower()
+        if changed:
+            self._zip_export_epoch = uuid4().hex
+            self.root.props['data-zip-export-epoch'] = self._zip_export_epoch
+            self.zip_export_status.set_text('')
+            self.zip_export_button.set_enabled(
+                self.active and not self._zip_export_busy
+                and self.state.selected_author_id is not None
+                and bool(getattr(self.services, 'legacy_zip_export_available', False)))
+            self.root.props["data-active"] = str(self.active).lower()
         if self._viewer_active != self.active:
             self.set_viewer_active(active)
         if self.similarity is not None:self.similarity.set_active(self.active and not self.load_error)
@@ -3062,15 +3082,13 @@ class LibraryView(ViewerController):
                 self._bookmark_projection_pending = False
                 self._refresh_bookmark_projection()
             if self.subview == 'bookmarks':
-                if self.navigation_view == 'bookmarks' and changed:
-                    self.bookmark_state.replace_local(self.services.bookmark_local_snapshot())
-                    self._refresh_bookmark_projection()
                 self._show_saved_bookmarks()
             elif (self.search_scope == 'pixiv' and self.state.query
                   and (self.navigation_view is None or self.state.query.strip() == self._requested_pixiv_query)
                   and (self.pixiv_query is None or self._pixiv_ai_dirty)):
                 self._schedule_pixiv_search()
-            self._restore_scroll(self.pages_scroll if self.state.selected_author else self.authors_scroll)
+            if changed:
+                self._restore_scroll(self.pages_scroll if self.state.selected_author else self.authors_scroll)
             self._schedule_legacy_capacity_restore()
 
     def close(self) -> None:

@@ -542,37 +542,50 @@ class LibraryFilterPanel:
 
     def refresh(self) -> None:
         filters, session = self.get_filters(), self._session
-        self.tags.clear()
-        self.now.clear()
-        self.author_chips.clear()
-        for name in ('date_from','date_to','bookmark_min','include_r18','exclude_ai','unread_only','unfetched_only','include_ai_tags'):
-            getattr(self,name).set_value(getattr(filters,name))
+        names = self.get_authors() if filters.authors else {}
+        author_pairs = tuple((author, names.get(author, author)) for author in sorted(filters.authors))
+        if self._date_preset is None and (filters.date_from or filters.date_to):
+            self._date_preset = 'custom'
+        render_key = (filters, self.subview, author_pairs, self._date_preset, self.opened)
         # Preserve the exact numeric threshold, including manual values outside
         # the original slider's range; only the visible thumb is clamped.
         # A numeric edit/preset can keep the panel epoch. Retire only slider
         # packets here, without rejecting later keystrokes in the number field.
         self._bookmark_revision = uuid4().hex
         self.bookmark_slider.props['data-bookmark-revision'] = self._bookmark_revision
-        self.bookmark_slider.set_value(min(1000,filters.bookmark_min))
+        if (getattr(self, '_render_key', None) == render_key
+                and not filters.authors and not filters.include and not filters.exclude):
+            return
+        if self.tags.default_slot.children:
+            self.tags.clear()
+        if self.now.default_slot.children:
+            self.now.clear()
+        if self.author_chips.default_slot.children:
+            self.author_chips.clear()
+        for name in ('date_from','date_to','bookmark_min','include_r18','exclude_ai','unread_only','unfetched_only','include_ai_tags'):
+            control = getattr(self, name)
+            target_value = getattr(filters, name)
+            if control.value != target_value:
+                control.set_value(target_value)
+        slider_value = min(1000, filters.bookmark_min)
+        if self.bookmark_slider.value != slider_value:
+            self.bookmark_slider.set_value(slider_value)
         self.bookmark_value.set_text('指定なし' if filters.bookmark_min == 0 else f'{filters.bookmark_min:,}+')
         for button,value in self.bookmark_buttons:
             selected = filters.bookmark_min == value
             button.props['aria-pressed'] = str(selected).lower()
             button.props['flat'] = not selected
-        if self._date_preset is None and (filters.date_from or filters.date_to):
-            self._date_preset = 'custom'
         for button,years in self.date_buttons:
             selected = self._date_preset == years
             button.props['aria-pressed'] = str(selected).lower()
             button.props['flat'] = not selected
         self.unfetched_only.set_visibility(self.subview=='bookmarks')
         self.include_ai_tags.set_visibility(self.subview=='downloaded')
-        names=self.get_authors()
-        for author in sorted(filters.authors):
+        for author, display_name in author_pairs:
             with self.author_chips:
-                ui.button(names.get(author,author)+' ×',on_click=lambda _,a=author,s=session:self.remove_author(a,s)).classes('pv-hit28').props('flat dense data-testid=library-author-filter-remove')
+                ui.button(display_name+' ×',on_click=lambda _,a=author,s=session:self.remove_author(a,s)).classes('pv-hit28').props('flat dense data-testid=library-author-filter-remove')
             with self.now:
-                ui.button('作者: '+names.get(author,author)+' ×',on_click=lambda _,a=author,s=session:self.remove_author(a,s)).classes('pv-hit28').props('flat dense data-testid=library-author-now-chip')
+                ui.button('作者: '+display_name+' ×',on_click=lambda _,a=author,s=session:self.remove_author(a,s)).classes('pv-hit28').props('flat dense data-testid=library-author-now-chip')
         with self.now:
             for active,label in [(bool(filters.date_from or filters.date_to),f'投稿日: {filters.date_from or "…"}〜{filters.date_to or "…"}'),
                 (bool(filters.bookmark_min),f'ブクマ: {filters.bookmark_min}+'),(not filters.include_r18,'R-18除外'),
@@ -605,3 +618,4 @@ class LibraryFilterPanel:
         self.mode_button.set_text("すべて含む" if filters.mode == "and" else "どれか")
         self.mode_button.props["data-mode"] = filters.mode
         self._sync_toggles()
+        self._render_key = render_key

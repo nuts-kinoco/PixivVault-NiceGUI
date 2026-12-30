@@ -32,7 +32,8 @@ class CardGrid(ui.element, component='card_grid.js'):
         self._action_context = context
         if retired:
             self._retire_actions()
-        self.props['cards'] = cards
+        if cards != previous:
+            self.props['cards'] = cards
         return retired
 
     def set_active(self, active):

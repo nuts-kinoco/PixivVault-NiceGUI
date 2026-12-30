@@ -717,9 +717,11 @@ class UnifiedDownloadView:
         snapshot = getattr(self.services, "unified_download_author_snapshot", None)
         read = getattr(self.services, "unified_download_authors", None)
         account = None
-        self._author_loading = True
-        self._author_load_error = False
-        self.render_list()
+        first_load = not self._loaded
+        if first_load:
+            self._author_loading = True
+            self._author_load_error = False
+            self.render_list()
         try:
             if callable(snapshot):
                 account, rows = await asyncio.to_thread(snapshot)
@@ -733,7 +735,11 @@ class UnifiedDownloadView:
             return False
         if self.closed:
             return False
+        previous_authors = list(self.authors)
+        previous_account = getattr(self, 'author_snapshot_account', None)
+        previous_error = self._author_load_error
         self._author_loading = False
+        self._author_load_error = False
         self._replace_authors(rows, account)
         if self._starting():
             self._loaded = True
@@ -747,14 +753,23 @@ class UnifiedDownloadView:
                 pass  # Keep the history hidden until the reader is verified.
             if self.closed:
                 return False
-        await self._read_saved_counts(force=force_counts)
+        counts_changed = await self._read_saved_counts(force=force_counts)
         if self.closed:
             return False
         self._loaded = True
-        self.sync_engine()
+        engine_changed = self.sync_engine()
+        prev_resumable = self.resumable
         self.refresh_resumable()
+        prev_layout = (self.bm_hierarchical, self.bm_work_folder)
         self.refresh_bookmark_layout()
-        self.render_all()
+        authors_changed = (
+            first_load or previous_error or previous_account != account
+            or self.authors != previous_authors
+        )
+        if (authors_changed or counts_changed or engine_changed
+                or self.resumable != prev_resumable
+                or (self.bm_hierarchical, self.bm_work_folder) != prev_layout):
+            self.render_all()
         return True
 
     def _settled_save_revision(self):
@@ -1050,6 +1065,7 @@ class UnifiedDownloadView:
             if added is not None and str(added["user_id"]) not in self._chips and self.mode == "followed":
                 with self.chip_list:
                     self._chip(added)
+            self._targets_render_key = self._current_targets_render_key()
             self._sync_target_header()
         self.render_controls()
         if self.legacy_open:
@@ -1467,6 +1483,10 @@ class UnifiedDownloadView:
         self._render_band()
 
     def _set_disabled(self, element, disabled):
+        disabled = bool(disabled)
+        has_disabled = bool(element.props.get("disabled"))
+        if has_disabled == disabled:
+            return
         if disabled:
             element.props["disabled"] = True
         else:
@@ -1628,18 +1648,40 @@ class UnifiedDownloadView:
 
     def _sync_header_check(self):
         state = self.header_check_state()
-        self.header_check.props["data-state"] = state
-        self.header_check.props["aria-checked"] = "mixed" if state == "partial" else "true" if state == "all" else "false"
-        self.header_check.update()
-        self.header_check_icon.props["name"] = "remove" if state == "partial" else "check"
-        self.header_check_icon.update()
+        aria = "mixed" if state == "partial" else "true" if state == "all" else "false"
+        if (self.header_check.props.get("data-state") != state
+                or self.header_check.props.get("aria-checked") != aria):
+            self.header_check.props["data-state"] = state
+            self.header_check.props["aria-checked"] = aria
+            self.header_check.update()
+        icon_name = "remove" if state == "partial" else "check"
+        if self.header_check_icon.props.get("name") != icon_name:
+            self.header_check_icon.props["name"] = icon_name
+            self.header_check_icon.update()
         self.header_check_icon.set_visibility(state in ("all", "partial"))
+
+    def _current_targets_render_key(self):
+        if self.mode != "followed":
+            return (self.mode, (), 0)
+        return (
+            self.mode,
+            tuple((str(t["user_id"]), str(t.get("name") or ""), t.get("origin")) for t in self.targets[:400]),
+            len(self.targets),
+        )
 
     def render_targets(self):
         """この回の対象チップを全部作り直す（まとめて増減したとき・モードを替えたとき）。"""
         if self.closed:
             return
-        self.chip_list.clear()
+        render_key = self._current_targets_render_key()
+        expected_chips = len(render_key[1])
+        if (getattr(self, "_targets_render_key", None) == render_key
+                and len(self._chips) == expected_chips):
+            self.refresh_chip_status()
+            self._sync_target_header()
+            return
+        if self.chip_list.default_slot.children:
+            self.chip_list.clear()
         self._chips = {}
         self._chip_overflow = self.mode == "followed" and len(self.targets) > 400
         if self.mode == "followed":
@@ -1649,6 +1691,7 @@ class UnifiedDownloadView:
                 remaining = len(self.targets) - len(self._chips)
                 if remaining:
                     ui.label(f"ほか {remaining} 人").classes("pv-ud-sub").props("data-testid=unified-chip-overflow")
+        self._targets_render_key = render_key
         self._sync_target_header()
 
     def _chip_status(self, uid):
