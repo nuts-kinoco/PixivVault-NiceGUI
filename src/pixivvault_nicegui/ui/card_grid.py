@@ -7,6 +7,13 @@ from .management_dialog import install_focus_recovery
 class CardGrid(ui.element, component='card_grid.js'):
     def __init__(self, on_action):
         progress_slot = ui.element('div').classes('pv-image-progress-anchor')
+        # Keep the feedback outside the scrolling cards. Other grids (e.g.
+        # recommendation sections) don't have their own scroll viewport.
+        scroll = progress_slot.parent_slot.parent
+        if 'pv-gallery-scroll' in scroll.classes or 'pv-tone-b-history-list' in scroll.classes:
+            panel = scroll.parent_slot
+            progress_slot.classes('pv-image-progress-row')
+            progress_slot.move(panel.parent, panel.children.index(scroll))
         super().__init__()
         self.props['progress_slot'] = progress_slot.html_id
         install_focus_recovery(self.client)

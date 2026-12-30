@@ -198,6 +198,11 @@ def save_page(owner, work_id, page_no, page_count, author_id, load_record):
                                     expected_work_state_token=work_state_token)
         data = read_saved_image(owner.client, urls[page_no])
         ext, fmt, width, height = _image(data)
+        suffix = '.' + original.rpartition('.')[2].lower()
+        if suffix not in {'png': ('.png',), 'jpeg': ('.jpg', '.jpeg'), 'webp': ('.webp',)}[fmt]:
+            # The bytes decide the format, as for a whole-work save. Keep the
+            # original stem and give it the extension of the verified image.
+            original = original_name((original.rpartition('.')[0] or original) + '.' + ext)
         if owner.closed:
             raise ManagedDownloadError('managed download is closed')
         owner.assert_page_available(work_id, page_no,

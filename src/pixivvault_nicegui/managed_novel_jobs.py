@@ -185,7 +185,11 @@ class PinnedNovelSource:
             _require(type(work_id) is str and _ID.fullmatch(work_id) and
                      type(author_id) is str and _ID.fullmatch(author_id))
             _require(work_id not in self._authors or self._authors[work_id] == author_id)
-            _require(work_id in self._authors or len(self._authors) < 256)
+            # Keep the most recent UI selections, including reselected chapters.
+            # Accepted jobs already carry their own author in NovelJobIntent.
+            self._authors.pop(work_id, None)
+            if len(self._authors) == 256:
+                del self._authors[next(iter(self._authors))]
             self._authors[work_id] = author_id
 
     @property

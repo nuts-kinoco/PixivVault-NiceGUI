@@ -96,11 +96,12 @@ def mount_cards(page, paths):
                                          title:'作品 ' + (i + 1), author:'合成データ'})),
             grid_active:true, render_epoch:1, retry_epoch:0, progress_slot:'progress-slot',
         });
-        const app = Vue.createApp({render:() => Vue.h('div', {class:'pv-gallery-scroll',
-            style:'height:480px; position:relative'}, [
-                Vue.h('div', {id:'progress-slot', class:'pv-image-progress-anchor'}),
+        const app = Vue.createApp({render:() => Vue.h('div', [
+            Vue.h('div', {id:'progress-slot', class:'pv-image-progress-anchor pv-image-progress-row'}),
+            Vue.h('div', {class:'pv-gallery-scroll', style:'height:480px; position:relative'}, [
                 Vue.h(CardGrid, {...props, class:'pv-grid', style:'grid-template-columns:repeat(4,1fr)'})
-            ])});
+            ])
+        ])});
         app.use(Quasar);
         app.mount('#app');
     }""", paths)
@@ -417,7 +418,10 @@ def test_list_progress_counts_started_requests_and_preserves_scroll(image_page):
     scroll.evaluate('node => { node.scrollTop = node.scrollHeight; }')
     expect(progress).to_have_attribute('aria-valuemax', '1')
     assert 'far' in pending
-    assert page.locator('#progress-slot').bounding_box()['y'] == pytest.approx(scroll.bounding_box()['y'], abs=1)
+    # O1: progress remains visible above the viewport, even at the last row.
+    box = page.locator('.pv-image-progress').bounding_box()
+    assert box['y'] >= 0
+    assert box['y'] + box['height'] == pytest.approx(scroll.bounding_box()['y'] - 8, abs=1)
     page.evaluate('props.cards = props.cards.slice(0, -1)')
     take_request(page, pending, 'far').abort()
     expect(progress).to_be_hidden()

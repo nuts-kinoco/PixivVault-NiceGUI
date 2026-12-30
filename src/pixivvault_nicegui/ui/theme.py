@@ -212,7 +212,7 @@ body.body--light .pv-grid .pv-card-heart { color:var(--pv-fill); }
 .pv-image-waiting { display:none; }
 .pv-image-awaiting:not(:has(.q-img__image--loaded)) .pv-image-waiting { display:grid; }
 .pv-image-progress-anchor { position:sticky; inset-block-start:0; height:0; z-index:5; pointer-events:none; }
-.pv-image-progress-anchor:has(.pv-image-progress-failed):not(:has(.pv-image-progress-track)) {
+.pv-image-progress-anchor:not(.pv-image-progress-row):has(.pv-image-progress-failed):not(:has(.pv-image-progress-track)) {
   position:static; height:auto; width:100%; flex-shrink:0; margin-block-end:8px; pointer-events:auto;
 }
 .pv-image-progress-anchor:has(.pv-image-progress-failed):not(:has(.pv-image-progress-track)) .pv-image-progress {
@@ -226,6 +226,33 @@ body.body--light .pv-grid .pv-card-heart { color:var(--pv-fill); }
   border-radius:2px; background:var(--pv-border); }
 .pv-image-progress-track > div { height:100%; background:var(--pv-primary); transform-origin:left; }
 .pv-image-progress-failed { margin-block-start:2px; }
+/* Reserve the same space for idle, loading, failure and both. The scroll
+   viewport and its scrollTop stay put, even at the first and last row. */
+.pv-image-progress-row {
+  position:static; display:grid; container:pv-feedback / inline-size; flex:none; width:100%; height:auto;
+  margin:0; padding-bottom:8px; z-index:auto; pointer-events:auto;
+}
+.pv-image-progress-row:not(:has(+ * > .pv-grid > .pv-card)) {
+  display:none;
+}
+.pv-image-progress-row::before {
+  content:""; grid-area:1/1; height:38px;
+}
+.pv-image-progress-row .pv-image-progress {
+  grid-area:1/1; align-self:end; border-radius:8px;
+}
+@container pv-feedback (min-width:720px) {
+  .pv-image-progress:has(.pv-image-progress-track):has(.pv-image-progress-failed) {
+    display:grid; column-gap:12px;
+  }
+  .pv-image-progress-failed { grid-column:2; grid-row:1/3; align-self:center; margin:0; }
+}
+@container pv-feedback (width < 720px) {
+  .pv-image-progress-row::before { height:56px; }
+}
+@container pv-feedback (width < 460px) {
+  .pv-image-progress-row::before { height:74px; }
+}
 @keyframes pv-image-glide { from { transform:translateX(-100%); } to { transform:translateX(100%); } }
 @keyframes pv-image-turn { to { transform:rotate(1turn); } }
 .pv-image-loading-status { display:grid; place-content:center; justify-items:center; gap:8px;
