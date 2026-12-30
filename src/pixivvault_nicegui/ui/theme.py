@@ -212,6 +212,12 @@ body.body--light .pv-grid .pv-card-heart { color:var(--pv-fill); }
 .pv-image-waiting { display:none; }
 .pv-image-awaiting:not(:has(.q-img__image--loaded)) .pv-image-waiting { display:grid; }
 .pv-image-progress-anchor { position:sticky; inset-block-start:0; height:0; z-index:5; pointer-events:none; }
+.pv-image-progress-anchor:has(.pv-image-progress-failed):not(:has(.pv-image-progress-track)) {
+  position:static; height:auto; width:100%; flex-shrink:0; margin-block-end:8px; pointer-events:auto;
+}
+.pv-image-progress-anchor:has(.pv-image-progress-failed):not(:has(.pv-image-progress-track)) .pv-image-progress {
+  border-radius:8px;
+}
 .pv-image-progress { width:max-content; max-width:100%; margin-inline:auto; padding:5px 10px 6px;
   border:1px solid var(--pv-border); border-radius:0 0 8px 8px; background:var(--pv-overlay);
   color:var(--pv-text); font-size:12px; line-height:1.45; text-align:center; }

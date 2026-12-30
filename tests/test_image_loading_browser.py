@@ -285,12 +285,16 @@ def test_card_loading_delay_success_failure_and_missing(image_page):
     resolve(page, pending, 'slow')
     expect(slow.get_by_test_id('thumbnail-loading')).to_be_hidden()
     expect(slow.locator('img')).to_have_js_property('naturalWidth', 160)
-    assert slow.bounding_box() == before
+    after = slow.bounding_box()
+    assert {k: after[k] for k in ('x', 'width', 'height')} == {k: before[k] for k in ('x', 'width', 'height')}
+    banner_box = page.locator('.pv-image-progress').bounding_box()
+    assert banner_box['y'] + banner_box['height'] <= page.locator('[data-work-id="0"]').bounding_box()['y'] + 0.5
     page.evaluate("props.retry_epoch++")
     expect(error.get_by_test_id('thumbnail-loading')).to_be_visible()
     resolve(page, pending, 'fail')
     expect(error.get_by_test_id('thumbnail-loading')).to_be_hidden()
     expect(error.locator('img')).to_have_js_property('naturalWidth', 160)
+    assert slow.bounding_box() == before
     capture(page, 'cards-ready')
 
 
