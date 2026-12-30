@@ -1252,12 +1252,16 @@ class LearningView:
             if self.discovery is not None:
                 self._artworks = tuple(self.discovery.artworks)
                 self._discovery_frames = dict(self.discovery.frames)
+                local = getattr(self.discovery, 'local_tag_view', None)
+                initial_local_revision = local.revision() if local is not None else None
                 self._summary_descriptions, records, trend = await self.discovery.restore_display_snapshot()
                 self._discovery_image_ids = frozenset(r.work_id for r in records)
                 self._replace_discovery_media(records)
                 if not self.state.closed:
                     self._render_trend(trend)
-                    self.watch_local_seeds()
+                    if initial_local_revision is not None:
+                        self._local_trend_revision = initial_local_revision
+                    self.watch_local_seeds(refresh_if_idle=False)
         except Exception:
             if snapshot is not None:
                 self.storage.release_session(snapshot.session_id)
@@ -2490,7 +2494,7 @@ class LearningView:
                 self.refresh()
             return
 
-    def watch_local_seeds(self):
+    def watch_local_seeds(self, *, refresh_if_idle: bool = True):
         if self.state.closed or getattr(self.discovery, '_seed_executor', None) is None:
             return
         if self._local_revision_task is None or self._local_revision_task.done():
@@ -2499,7 +2503,8 @@ class LearningView:
         if self._seed_watch_task is not None and not self._seed_watch_task.done():
             self._seed_watch_task.cancel()
         if future is None:
-            self._seed_watch_task = background_tasks.create(self._refresh_local_trend(), name='learning local seed refresh')
+            if refresh_if_idle:
+                self._seed_watch_task = background_tasks.create(self._refresh_local_trend(), name='learning local seed refresh')
         else:
             self._seed_watch_task = background_tasks.create(self._watch_local_seeds(future), name='learning local seeds')
 
@@ -2527,6 +2532,7 @@ class LearningView:
 
     async def _watch_local_seeds(self, future):
         wrapped = asyncio.wrap_future(future)
+        local = getattr(getattr(self, 'discovery', None), 'local_tag_view', None)
         while not self.state.closed and not self.services.closing:
             try:
                 await asyncio.wait_for(asyncio.shield(wrapped), timeout=3.0)
@@ -2536,11 +2542,17 @@ class LearningView:
                 return
             if self.state.closed or self.services.closing:
                 return
+            done = future.done()
+            if not done:
+                if not self.active:
+                    continue
+                if local is not None and local.revision() == self._local_trend_revision:
+                    continue
             try:
                 self._render_trend(await self.discovery.trend_snapshot())
             except Exception:
                 return
-            if future.done():
+            if done:
                 self.refresh_tagger_order()
                 return
 
@@ -2551,11 +2563,16 @@ class LearningView:
             trend = dict(trend, rows=(), local_seed_rows=(), local_revision=None)
             background_tasks.create(self._refresh_local_trend(), name='learning stale trend recheck')
         self._trend_snapshot = trend
-        self.trend_content.clear()
-        self.trend_label.set_text(f"これまでの判定: {trend['judged']}枚")
+        has_children = bool(getattr(getattr(self.trend_content, 'default_slot', None), 'children', ()))
         if not trend['ready']:
             seed_limit = max(1, min(6, getattr(self, '_trend_rail_rows', 6))) if getattr(self, '_trend_mode', 'rail') == 'rail' else 6
             seed_rows = trend.get('local_seed_rows', ())[:seed_limit]
+            render_key = (False, trend['judged'], tuple((row['display'], row['count']) for row in seed_rows))
+            if has_children and getattr(self, '_trend_render_key', None) == render_key:
+                self._trend_visible_rows = len(seed_rows)
+                return
+            self.trend_content.clear()
+            self.trend_label.set_text(f"これまでの判定: {trend['judged']}枚")
             with self.trend_content:
                 ui.label('いまはあなたの保存から出しています').classes('pv-subtitle')
                 for row in seed_rows:
@@ -2566,8 +2583,22 @@ class LearningView:
                             ui.tooltip(row['display']).props(f'target=#{seed_label.html_id}')
                         ui.label(f'保存 {row["count"]} 件').classes('pv-subtitle shrink-0')
             self._trend_visible_rows = len(seed_rows)
+            self._trend_render_key = render_key
             return
-        shown = displayed_rows(trend['rows'], self._trend_mode, getattr(self, '_trend_rail_rows', 1))
+        shown = displayed_rows(trend['rows'], getattr(self, '_trend_mode', 'rail'), getattr(self, '_trend_rail_rows', 1))
+        render_key = (
+            True,
+            trend['judged'],
+            tuple(
+                (row['display'], bool(row.get('at_cap')), ratio, row['like_count'], row['shown_count'])
+                for row, ratio in shown
+            ),
+        )
+        if has_children and getattr(self, '_trend_render_key', None) == render_key:
+            self._trend_visible_rows = len(shown)
+            return
+        self.trend_content.clear()
+        self.trend_label.set_text(f"これまでの判定: {trend['judged']}枚")
         self._trend_visible_rows = len(shown)
         with self.trend_content:
             if not shown:
@@ -2583,6 +2614,7 @@ class LearningView:
                         ui.label('MAX' if row.get('at_cap') else '').classes('pv-trend-cap')
                         ui.linear_progress(value=ratio,show_value=False).classes('pv-trend-bar flex-1')
                         ui.label(f"いいね{row['like_count']}・表示{row['shown_count']}").classes('pv-subtitle pv-trend-count')
+        self._trend_render_key = render_key
 
     def _verified_discovery_scope(self):
         reader = getattr(self.services, 'live_client', None)
