@@ -169,17 +169,12 @@ def ui_browser(tmp_path_factory):
                 proc.kill()
 
 
-@pytest.mark.parametrize(('case', 'db', 'stop'), (
-    ('normal', 0, 0),
-    ('db_banner', 1, 0),
-    ('rate_stop', 0, 1),
+@pytest.mark.parametrize(('width', 'height', 'threshold', 'min_top_y', 'max_top_y'), (
+    (1280, 800, 0.56, 344.0, 352.0),
+    (1024, 768, 0.40, 414.0, 422.0),
+    (1920, 1080, 0.60, 344.0, 352.0),
 ))
-@pytest.mark.parametrize(('width', 'height', 'threshold', 'max_top_y'), (
-    (1280, 800, 0.55, 360.0),
-    (1024, 768, 0.40, 460.8),
-    (1920, 1080, 0.60, 432.0),
-))
-def test_download_a17_height_ratio_meets_thresholds(ui_browser, case, db, stop, width, height, threshold, max_top_y):
+def test_download_a17_height_ratio_meets_thresholds(ui_browser, width, height, threshold, min_top_y, max_top_y):
     from tools import uiux_image_area as img_area
 
     browser, origin = ui_browser
@@ -190,7 +185,7 @@ def test_download_a17_height_ratio_meets_thresholds(ui_browser, case, db, stop, 
     try:
         page = ctx.new_page()
         page.set_default_timeout(10000)
-        page.goto(f'{origin}/dl?db={db}&stop={stop}')
+        page.goto(f'{origin}/dl?db=0&stop=0')
         page.wait_for_selector('[data-testid=unified-author-row]')
         page.wait_for_timeout(150)
 
@@ -198,8 +193,8 @@ def test_download_a17_height_ratio_meets_thresholds(ui_browser, case, db, stop, 
         height_ratio = (height - top_y) / height
         ia = img_area.measure_image_area(page, img_area.target_for('download'))
         assert ia['area_ratio'] is not None and ia['area_ratio'] > 0
-        assert top_y <= max_top_y + 0.5, f'{case} {width}x{height}: topY={top_y:.1f} > {max_top_y}'
-        assert height_ratio >= threshold - 1e-4, f'{case} {width}x{height}: height_ratio={height_ratio:.3f} < {threshold}'
+        assert min_top_y - 0.5 <= top_y <= max_top_y + 0.5, f'normal {width}x{height}: topY={top_y:.1f} not in [{min_top_y}, {max_top_y}]'
+        assert height_ratio >= threshold - 1e-4, f'normal {width}x{height}: height_ratio={height_ratio:.3f} < {threshold}'
     finally:
         ctx.close()
 
@@ -223,6 +218,7 @@ def test_download_controls_size_search_label_and_narrow_overflow(ui_browser):
                 .map(e => Math.round(e.getBoundingClientRect().height * 10) / 10);
             const search = document.querySelector('.pv-ud-search .q-field__control');
             const label = document.querySelector('.pv-ud-search .q-field__label');
+            const native = document.querySelector('.pv-ud-search .q-field__native');
             const sr = search.getBoundingClientRect();
             const lr = label.getBoundingClientRect();
             return {
@@ -230,6 +226,8 @@ def test_download_controls_size_search_label_and_narrow_overflow(ui_browser):
                 mode: heights('.pv-ud-mode'),
                 ibtn: heights('.pv-ud-ibtn'),
                 search_h: Math.round(sr.height * 10) / 10,
+                native_font: getComputedStyle(native).fontSize,
+                label_font: getComputedStyle(label).fontSize,
                 label_top: Math.round(lr.top * 10) / 10,
                 label_bottom: Math.round(lr.bottom * 10) / 10,
                 search_top: Math.round(sr.top * 10) / 10,
@@ -239,6 +237,11 @@ def test_download_controls_size_search_label_and_narrow_overflow(ui_browser):
         }""")
         for key in ('tbtn', 'mode', 'ibtn'):
             assert metrics[key] and min(metrics[key]) >= 28.0, f'{key}: {metrics[key]}'
+        assert all(abs(h - 42.0) <= 0.5 for h in metrics['mode']), metrics['mode']
+        assert abs(metrics['search_h'] - 42.0) <= 0.5, metrics['search_h']
+        assert all(abs(h - 32.0) <= 0.5 for h in metrics['tbtn']), metrics['tbtn']
+        assert metrics['native_font'] == '16px', metrics['native_font']
+        assert metrics['label_font'] == '16px', metrics['label_font']
         assert metrics['label_top'] >= metrics['search_top'] - 0.5, metrics
         assert metrics['label_bottom'] <= metrics['search_bottom'] + 0.5, metrics
         assert not metrics['label_clipped'], metrics

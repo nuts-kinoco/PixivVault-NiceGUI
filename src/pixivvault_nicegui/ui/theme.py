@@ -1149,7 +1149,7 @@ CSS += """
     .pv-metadata-work-id.q-field--disabled .q-field__label { color:var(--pv-muted) !important; opacity:1 !important; }
 }
 .pv-scheduler-authors { flex:1 1 280px; min-width:min(100%, 280px); }
-.pv-ud-search .q-field__label { line-height:22px; min-height:22px; top:7px; }
+.pv-ud-search .q-field__label { line-height:22px; min-height:22px; top:10px; }
 .pv-ud-hintrow.pv-hit28 { --pv-hit28-width:100%; }
 .pv-ud-list { scroll-padding-block:4px; }
 .pv-management-follow-search { flex:1 1 244px; min-width:min(100%, 244px); }
