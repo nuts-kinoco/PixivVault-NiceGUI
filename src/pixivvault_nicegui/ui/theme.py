@@ -657,6 +657,7 @@ CSS += """
 .pv-tone-learning [data-testid=learning-reset-status]:empty { position:absolute; }
 .pv-learning-art-frame { max-width:560px; margin-inline:auto; }
 .pv-tone-learning .pv-learning-art-frame .pv-view-art { max-height:min(28dvh,420px); background:var(--pv-surface); border:1px solid var(--pv-border); border-radius:12px; }
+.pv-tone-learning .pv-trend-layout[data-mode=fold] .pv-learning-art-frame .pv-view-art { height:max(160px,min(28dvh,420px)); }
 .pv-learning-candidate-stage { min-height:160px; }
 .pv-learning-empty { width:min(520px,100%); align-self:center; padding:12px 16px; color:var(--pv-text); background:var(--pv-raised); border:1px solid var(--pv-border); border-radius:12px; box-shadow:none; }
 /* /tone-c */

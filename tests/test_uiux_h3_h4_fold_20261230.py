@@ -342,3 +342,87 @@ async def test_h4_metadata_tab_syncs_transition_from_idle_to_background_run_and_
             automation.close()
         client.delete()
 
+
+def test_learning_fold_portrait_image_fits_frame_without_changing_rail(ui_page):
+    page, _, expect = ui_page
+    page.set_viewport_size({'width': 640, 'height': 400})
+    page.evaluate("""() => {
+        window.path_prefix = '';
+        window.learningState = Vue.reactive({mode: 'fold', stageHeight: ''});
+        const app = Vue.createApp({
+            render: () => Vue.h('div', {
+                class: 'pv-learning pv-tone-learning',
+                style: 'width:100%; height:271px; overflow-y:auto;',
+            }, [
+                Vue.h('div', {
+                    class: 'pv-trend-layout',
+                    'data-mode': learningState.mode,
+                    'data-stage': 'art',
+                    style: learningState.stageHeight
+                        ? `--pv-learning-stage-height:${learningState.stageHeight}`
+                        : undefined,
+                }, [
+                    Vue.h('div', {class: 'pv-trend-main'}, [
+                        Vue.h('div', {class: 'pv-learning-intro'}, [Vue.h('div', '学習')]),
+                        Vue.h('div', {class: 'pv-learning-candidate-heading'}, [Vue.h('div', '作品名')]),
+                        Vue.h('div', {class: 'pv-learning-art-stage w-full relative'}, [
+                            Vue.h('div', {class: 'pv-learning-art-frame w-full relative'}, [
+                                Vue.h(VerifiedImage, {
+                                    src: '/media/portrait',
+                                    request_id: 1,
+                                    alt: '縦長の合成画像',
+                                    class: 'pv-view-art',
+                                }),
+                            ]),
+                        ]),
+                        Vue.h('div', {class: 'pv-learning-actions'}, [Vue.h('div', 'actions')]),
+                        Vue.h('div', {class: 'pv-learning-judgment-controls'}, [Vue.h('div', 'judgments')]),
+                    ]),
+                    Vue.h('div', {class: 'pv-trend-side'}, [Vue.h('div', 'side')]),
+                ]),
+            ]),
+        });
+        app.use(Quasar);
+        app.mount('#app');
+    }""")
+
+    img = page.locator('.pv-view-art img[data-pv-displayed="true"]')
+    expect(img).to_be_visible()
+
+    fold_metrics = page.evaluate("""() => {
+        const frame = document.querySelector('.pv-view-art').getBoundingClientRect();
+        const img = document.querySelector('.pv-view-art img[data-pv-displayed="true"]').getBoundingClientRect();
+        return {
+            frameTop: frame.top, frameBottom: frame.bottom,
+            frameLeft: frame.left, frameRight: frame.right,
+            frameHeight: frame.height,
+            imgTop: img.top, imgBottom: img.bottom,
+            imgLeft: img.left, imgRight: img.right,
+            imgWidth: img.width, imgHeight: img.height,
+        };
+    }""")
+    assert fold_metrics['frameHeight'] == pytest.approx(160.0, abs=1.0), fold_metrics
+    assert fold_metrics['imgTop'] >= fold_metrics['frameTop'] - 0.5, fold_metrics
+    assert fold_metrics['imgBottom'] <= fold_metrics['frameBottom'] + 0.5, fold_metrics
+    assert fold_metrics['imgLeft'] >= fold_metrics['frameLeft'] - 0.5, fold_metrics
+    assert fold_metrics['imgRight'] <= fold_metrics['frameRight'] + 0.5, fold_metrics
+    assert fold_metrics['imgWidth'] / fold_metrics['imgHeight'] == pytest.approx(849 / 1200, abs=0.02), fold_metrics
+
+    # Normal rail dimensions must remain unaffected by the fold-only rule.
+    page.set_viewport_size({'width': 1280, 'height': 800})
+    page.evaluate("() => { learningState.mode = 'rail'; learningState.stageHeight = '500px'; }")
+    page.wait_for_timeout(100)
+    rail_metrics = page.evaluate("""() => {
+        const frame = document.querySelector('.pv-view-art').getBoundingClientRect();
+        const img = document.querySelector('.pv-view-art img[data-pv-displayed="true"]').getBoundingClientRect();
+        return {
+            frameHeight: frame.height,
+            imgTop: img.top, imgBottom: img.bottom,
+            frameTop: frame.top, frameBottom: frame.bottom,
+        };
+    }""")
+    assert rail_metrics['frameHeight'] == pytest.approx(500.0, abs=2.0), rail_metrics
+    assert rail_metrics['imgTop'] >= rail_metrics['frameTop'] - 0.5, rail_metrics
+    assert rail_metrics['imgBottom'] <= rail_metrics['frameBottom'] + 0.5, rail_metrics
+
+
