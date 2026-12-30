@@ -43,26 +43,27 @@ NEED_TARGET = "左の一覧で作者を選ぶと押せます"
 _AUTHOR_ID = re.compile(r"[1-9][0-9]{0,19}\Z")
 
 CSS = """
-.pv-ud { width:1246px; max-width:100%; margin:0 auto; flex:1 1 0; min-height:0; display:flex; flex-direction:column; gap:8px; box-sizing:border-box; padding:0; overflow:auto; }
+.pv-ud { width:1246px; max-width:100%; margin:0 auto; flex:1 1 0; min-height:0; display:flex; flex-direction:column; gap:4px; box-sizing:border-box; padding:0; overflow:auto; }
 .pv-ud * { box-sizing:border-box; }
-.pv-ud-header { flex:0 0 46px; height:46px; padding:0 4px; display:flex; flex-direction:row; align-items:center; gap:12px; flex-wrap:nowrap; }
-.pv-ud-title { font-size:19px; color:var(--pv-text); line-height:27px; }
+.pv-ud-header { flex:0 0 34px; height:34px; padding:0 4px; display:flex; flex-direction:row; align-items:center; gap:12px; flex-wrap:nowrap; }
+.pv-ud-title { font-size:19px; color:var(--pv-text); line-height:24px; }
 .pv-ud-sub { font-size:11px; color:var(--pv-muted); }
 .pv-ud-body { flex:1 1 0; min-height:288px; display:flex; flex-direction:row; gap:10px; width:100%; }
-.pv-ud-left { flex:0 1 776px; min-width:0; min-height:0; display:flex; flex-direction:column; gap:10px; padding:16px; background:var(--pv-surface); border:1px solid var(--pv-border); border-radius:12px; }
+.pv-ud-left { flex:0 1 776px; min-width:0; min-height:0; display:flex; flex-direction:column; gap:4px; padding:8px 12px; background:var(--pv-surface); border:1px solid var(--pv-border); border-radius:12px; }
 .pv-ud-right { flex:0 1 460px; min-width:0; min-height:0; display:flex; flex-direction:column; gap:12px; }
-.pv-ud-pane { flex:1 1 0; min-height:0; display:flex; flex-direction:column; gap:8px; }
-.pv-ud-moderow { display:flex; flex-direction:row; gap:4px; flex:0 0 42px; height:42px; }
-.pv-ud-mode { flex:1 1 0; height:42px; border:0; border-radius:8px; background:var(--pv-raised); color:var(--pv-text); font:inherit; font-size:14px; font-weight:500; cursor:pointer; }
+.pv-ud-pane { flex:1 1 0; min-height:0; display:flex; flex-direction:column; gap:4px; }
+.pv-ud-moderow { display:flex; flex-direction:row; gap:4px; flex:0 0 32px; height:32px; }
+.pv-ud-mode { flex:1 1 0; height:32px; border:0; border-radius:8px; background:var(--pv-raised); color:var(--pv-text); font:inherit; font-size:14px; font-weight:500; cursor:pointer; }
 .pv-ud-mode[data-selected=true] { background:#0096FA; color:#0b0b10; }
 .pv-ud-mode[disabled] { cursor:default; }
-.pv-ud-search { width:300px; flex:0 0 42px; }
-.pv-ud-search .q-field__control { height:42px; background:var(--pv-surface); }
-.pv-ud-search .q-field__native, .pv-ud-search .q-field__label { font-size:16px; }
+.pv-ud-search { width:300px; flex:0 0 36px; }
+.pv-ud-search .q-field__control { height:36px; min-height:36px; background:var(--pv-surface); }
+.pv-ud-search .q-field__marginal { height:36px; }
+.pv-ud-search .q-field__native, .pv-ud-search .q-field__label { font-size:14px; }
 .pv-ud-idrow { display:flex; flex-direction:row; align-items:center; gap:8px; padding:8px; border-radius:8px; background:rgba(0,150,250,.10); flex:0 0 auto; }
 .pv-ud-idrow span { font-size:12px; color:var(--pv-text); flex:1 1 auto; }
-.pv-ud-tools { display:flex; flex-direction:row; align-items:center; gap:4px; flex:0 0 32px; height:32px; }
-.pv-ud-tbtn { display:inline-flex; align-items:center; gap:8px; height:32px; padding:0 14px; border:0; border-radius:16px; background:transparent; color:var(--pv-primary); font:inherit; font-size:14px; cursor:pointer; white-space:nowrap; }
+.pv-ud-tools { display:flex; flex-direction:row; align-items:center; gap:4px; flex:0 0 28px; height:28px; }
+.pv-ud-tbtn { display:inline-flex; align-items:center; gap:8px; height:28px; padding:0 14px; border:0; border-radius:16px; background:transparent; color:var(--pv-primary); font:inherit; font-size:14px; cursor:pointer; white-space:nowrap; }
 .pv-ud-tbtn .q-icon { font-size:18px; color:var(--pv-muted); }
 .pv-ud-tbtn[data-on=true] .q-icon { color:var(--pv-download-accent-text); }
 .pv-ud-tbtn:disabled { opacity:.45; cursor:default; }
@@ -75,7 +76,8 @@ CSS = """
 .pv-ud-ibtn[data-on=true] { color:var(--pv-download-accent-text); }
 .pv-ud-ibtn:disabled { opacity:.4; cursor:default; }
 .pv-ud-note { display:flex; flex-direction:row; align-items:center; gap:2px; flex:0 0 auto; font-size:11px; line-height:17px; color:var(--pv-muted); min-height:17px; }
-.pv-ud-thead { display:flex; flex-direction:row; align-items:center; gap:8px; padding:4px 8px; border-bottom:1px solid var(--pv-border); flex:0 0 auto; font-size:11px; color:var(--pv-muted); }
+.pv-ud-thead { display:flex; flex-direction:row; align-items:center; gap:8px; padding:2px 8px; border-bottom:1px solid var(--pv-border); flex:0 0 auto; font-size:11px; color:var(--pv-muted); }
+.pv-ud-thead .pv-ud-star { height:16px; }
 .pv-ud-list { flex:1 1 0; min-height:0; overflow-y:auto; display:flex; flex-direction:column; gap:4px; }
 .pv-ud-row { display:flex; flex-direction:row; align-items:center; gap:8px; height:34px; flex:0 0 34px; padding:0 8px; border-bottom:1px solid var(--pv-border); cursor:pointer; }
 .pv-ud-list .pv-ud-row.pv-focus-ring:focus-visible { outline:var(--pv-focus-ring-outline); outline-offset:-2px; box-shadow:none; }
