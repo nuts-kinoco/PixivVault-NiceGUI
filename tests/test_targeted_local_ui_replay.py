@@ -326,10 +326,10 @@ async def test_min_unread_tour_last_item_retains_origin_until_blur():
     view._unread_tour = ("11", "12")
     view._unread_tour_owner = "a"
     view._new_unread_enabled = False
-    view.new_unread_filter = NS(set_text=lambda v: None, enable=lambda: None)
-    view.new_unread_tooltip = NS(set_visibility=lambda b: None)
+    view.new_unread_filter = NS(text="新着未読", enabled=False, set_text=lambda v: None, enable=lambda: None)
+    view.new_unread_tooltip = NS(visible=True, set_visibility=lambda b: None)
     states = []
-    view.new_unread_button = NS(set_enabled=states.append, disable=lambda: states.append(False))
+    view.new_unread_button = NS(enabled=False, set_enabled=states.append, disable=lambda: states.append(False))
     await view._refresh_new_unread()
     assert states[-1] is True  # must be focusable when Esc returns to the tour launcher
     view._unread_tour = None
@@ -474,8 +474,8 @@ async def test_min_unread_navigation_close_and_late_empty_count_restore_focus(mo
     view._viewer_focus_page = None
     view._remote_retired = view._reload_after_viewer = False
     view.services = NS(_unread_account=lambda: "owner", new_unread_snapshot=lambda: ())
-    view.new_unread_filter = NS(set_text=lambda x: None, enable=lambda: None)
-    view.new_unread_tooltip = NS(set_visibility=lambda x: None)
+    view.new_unread_filter = NS(text="新着未読", enabled=False, set_text=lambda x: None, enable=lambda: None)
+    view.new_unread_tooltip = NS(visible=True, set_visibility=lambda x: None)
 
     class Button:
         html_id = "library-new-unread-tour"
