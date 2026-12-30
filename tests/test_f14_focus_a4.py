@@ -387,6 +387,7 @@ def test_history_scrolled_opener_remains_visible_after_close(browser_app, mode):
         scroll = page.locator('.pv-tone-b-history-list')
         top = scroll.evaluate('(node) => node.scrollTop')
         assert top > 0
+        row_y = opener.evaluate("(node) => node.getBoundingClientRect().top - node.closest('.pv-tone-b-history-list').getBoundingClientRect().top")
         opener.click()
         release_media()
         viewer = page.get_by_test_id('view-history-viewer')
@@ -397,7 +398,9 @@ def test_history_scrolled_opener_remains_visible_after_close(browser_app, mode):
         after = scroll.evaluate('(node) => node.scrollTop')
         page.evaluate('(reading) => { window.f14Measurement = reading; }',
                       {'row': 62, 'work_id': wid, 'scroll_before': top, 'scroll_after': after})
-        assert after == pytest.approx(top, abs=2)
+        # A failed-thumbnail banner adds in-flow height above the viewport; scroll
+        # anchoring then changes scrollTop. What the reader sees must not move.
+        assert opener.evaluate("(node) => node.getBoundingClientRect().top - node.closest('.pv-tone-b-history-list').getBoundingClientRect().top") == pytest.approx(row_y, abs=2)
 
 
 if __name__ == '__main__':
