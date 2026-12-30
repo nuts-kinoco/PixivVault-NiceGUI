@@ -243,7 +243,7 @@ class AutomationDialog:
                 self.labels[key].set_text(item.line(key))
                 self.ack_buttons[key].set_visibility(bool(item.failure) and key not in self.acknowledged)
                 self.confirmed[key].set_visibility(bool(item.failure) and key in self.acknowledged)
-                if key == 'scheduler' and key in self.views:
+                if key in self.views:
                     self.views[key].update_automation_controls(item.state, item.running, next_display=item.next)
             label = self.preference_labels.get(key)
             if label is not None and not label.is_deleted:
@@ -377,7 +377,7 @@ class AutomationDialog:
             with self.panels[key]:
                 factory = SchedulerView if key == 'scheduler' else MetadataView
                 self.views[key] = factory(self.services, hosted=True)
-                if key == 'scheduler':
+                if key in self.current:
                     summary = self.current[key]
                     self.views[key].update_automation_controls(summary.state, summary.running, next_display=summary.next)
         for name, panel in self.panels.items():

@@ -54,6 +54,12 @@ class MetadataView:
         self._detail_epoch = 0
         self._busy = False
         self._status_busy = False
+        self._hosted = hosted
+        self._automation_running = False
+        self._automation_state = None
+        self._local_run_active = False
+        self._has_local_result = False
+        self._background_refresh_tasks: set[asyncio.Task] = set()
         self.revision = None
         with ui.column().classes('pv-metadata-view w-full gap-2').props('data-testid=metadata-view') as self.root:
             if not hosted:
@@ -137,8 +143,42 @@ class MetadataView:
     def _set_controls(self, enabled: bool):
         for widget in (self.work_id, self.inspect_button,
                        self.ack_button, self.resume_interrupted_button,
-                       self.resume_blocked_button, self.run_button):
+                       self.resume_blocked_button):
             widget.set_enabled(enabled)
+        self.run_button.set_enabled(enabled and not self._automation_running)
+
+    def _schedule_status_refresh(self):
+        if self.closed:
+            return
+        task = asyncio.create_task(self.refresh_status())
+        self._background_refresh_tasks.add(task)
+        task.add_done_callback(self._background_refresh_tasks.discard)
+
+    def update_automation_controls(self, state, running, *, next_display=None):
+        if self.closed:
+            return
+        running = bool(running)
+        was_running = self._automation_running
+        self._automation_running = running
+        self._automation_state = state
+        if running and not self._local_run_active:
+            self._has_local_result = False
+        self.run_all_button.set_enabled(not running and not self._local_run_active)
+        self.stop_button.set_enabled(bool(running and state == '実行中'))
+        if running:
+            self.retry_button.set_visibility(False)
+            self.manual_run_hint.set_visibility(False)
+        if self.revision is not None and not self._busy:
+            self.run_button.set_enabled(not running)
+        if not self._local_run_active and (running or not self._has_local_result):
+            _feedback(self.run_status, f'取得処理: {state}', error=(state == '要確認'))
+        if was_running and not running and self._detail_active and not self.closed:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                self._schedule_status_refresh()
 
     async def refresh_status(self, extra: str = ''):
         """「N / M 件（残り…）」。局所の台帳と保存済み一覧だけを読む（通信しない）。"""
@@ -151,7 +191,7 @@ class MetadataView:
             if self.closed or epoch != self._detail_epoch:
                 return
             _feedback(self.meta_status, status.text + (f'  {extra}' if extra else ''))
-            self.retry_button.set_visibility(bool(status.gave_up) and not self._busy)
+            self.retry_button.set_visibility(bool(status.gave_up) and not self._busy and not self._automation_running)
             self.manual_run_hint.set_visibility(status.remaining == 0 and self.run_all_button.enabled)
         except Exception:
             if not self.closed and epoch == self._detail_epoch:
@@ -172,10 +212,11 @@ class MetadataView:
     async def run_all(self):
         if self.closed:
             return
-        if self._busy:
+        if self._busy or self._automation_running:
             self._busy_feedback(target='run')
             return
         self._busy = True
+        self._local_run_active = True
         self.action_notice.set_text('')
         self.run_all_button.set_enabled(False)
         self.retry_button.set_visibility(False)
@@ -192,25 +233,31 @@ class MetadataView:
             error = True
         finally:
             self._busy = False
+            self._local_run_active = False
+            self._has_local_result = True
+            lock = getattr(self.services, '_metadata_run_lock', None)
+            still_running = bool(lock is not None and lock.locked())
             if not self.closed:
-                self.run_all_button.set_enabled(True)
-                self.stop_button.set_enabled(False)
+                self.run_all_button.set_enabled(not still_running)
+                self.stop_button.set_enabled(still_running and self._automation_state == '実行中')
                 _feedback(self.run_status, '取得結果: ' + tail, error=error)
         await self.refresh_status()
 
     async def retry_gave_up(self):
         if self.closed:
             return
-        if self._busy:
+        if self._busy or self._automation_running:
             self._busy_feedback(target='run')
             return
         self._busy = True
         try:
             count = await asyncio.to_thread(self.services.reset_managed_metadata_gave_up)
             if not self.closed:
+                self._has_local_result = True
                 _feedback(self.run_status, f'{count} 件を対象へ戻しました。')
         except Exception:
             if not self.closed:
+                self._has_local_result = True
                 _feedback(self.run_status, '対象へ戻せませんでした。', error=True)
         finally:
             self._busy = False
@@ -352,10 +399,11 @@ class MetadataView:
     async def run_one(self):
         if self.closed or self.revision is None:
             return
-        if self._busy:
+        if self._busy or self._automation_running:
             self._busy_feedback(target='run')
             return
         self._busy = True
+        self._local_run_active = True
         self.action_notice.set_text('')
         self._set_controls(False)
         try:
@@ -381,9 +429,13 @@ class MetadataView:
                 _feedback(self.run_status, '取得不可。設定、保存済み作品とキューの状態を確認してください', error=True)
         finally:
             self._busy = False
+            self._local_run_active = False
+            self._has_local_result = True
+            lock = getattr(self.services, '_metadata_run_lock', None)
+            still_running = bool(lock is not None and lock.locked())
             if not self.closed:
-                self.stop_button.set_enabled(False)
-                self.run_all_button.set_enabled(True)
+                self.stop_button.set_enabled(still_running and self._automation_state == '実行中')
+                self.run_all_button.set_enabled(not still_running)
                 self._set_controls(True)
 
     def stop_run(self):
@@ -391,9 +443,16 @@ class MetadataView:
             return
         # Does not close an in-flight socket or tamper with the durable receipt;
         # bounded GET is allowed to drain before service shutdown.
-        self.services.stop_managed_metadata()
-        _feedback(self.run_status, '停止を要求しました。通信中のGETは完了待ちです')
+        stopped = self.services.stop_managed_metadata()
+        if self._hosted and stopped:
+            self.update_automation_controls('停止要求中（通信完了待ち）', True)
+        if self._local_run_active or not self._hosted:
+            self.stop_button.set_enabled(False)
+            _feedback(self.run_status, '停止を要求しました。通信中のGETは完了待ちです')
 
     def close(self):
         self.closed = True
         self._timer.cancel()
+        for task in tuple(self._background_refresh_tasks):
+            task.cancel()
+        self._background_refresh_tasks.clear()

@@ -203,3 +203,142 @@ def test_h3_thumbnail_failure_banner_normal_flow_without_overlapping_cards(ui_pa
         return {scrollTop: sr.top, bannerTop: br.top};
     }""")
     assert after_scroll['bannerTop'] < after_scroll['scrollTop'], after_scroll
+
+
+def _build_metadata_automation_fixture(monkeypatch):
+    monkeypatch.setattr('pixivvault_nicegui.request_policy.metadata_auto_rate_stopped', lambda: False)
+    reader = SimpleNamespace(_verified_identity='55', _auth_epoch=1, _closed=False)
+    owner = (reader, '55')
+    services = SimpleNamespace(
+        closing=False,
+        live_client=reader,
+        native_profile=None,
+        _request_retry=None,
+        managed_scheduler=None,
+        managed_schedule_runner=None,
+        managed_downloads=object(),
+        following_sync=None,
+        preferences=None,
+        shared_log=QueueLog(),
+        _metadata_auto_seen=True,
+        _metadata_run_lock=Lock(),
+        _metadata_stop_lock=RLock(),
+        _metadata_cancel_event=Event(),
+        _metadata_auto=SimpleNamespace(next_run_display='2026-12-30 18:40'),
+        _automation_metadata_result=None,
+        managed_metadata_status=lambda: MetadataStatus(10, 20, 10, 0, 0),
+        run_managed_metadata_all=lambda: MetadataRunSummary(target=3, filled=3),
+    )
+    services.stop_managed_metadata = ApplicationServices.stop_managed_metadata.__get__(services)
+    return services, owner
+
+
+def _build_dialog(client, services):
+    shell = SimpleNamespace(
+        services=services,
+        client=client,
+        closed=False,
+        _tab_available=lambda key: key == 'metadata',
+        get_recovery_view=None,
+        request_status_view=None,
+    )
+    entrance = ui.button('自動処理').props('data-testid=automation-open')
+    settings = ui.button('設定').props('data-testid=preferences-open')
+    dialog = AutomationDialog(shell, entrance, settings)
+    dialog.build_status()
+    return dialog
+
+
+def test_h4_metadata_tab_syncs_running_stopping_and_stopped_with_summary(monkeypatch):
+    services, owner = _build_metadata_automation_fixture(monkeypatch)
+    assert services._metadata_run_lock.acquire(blocking=False)
+    client = Client(ui.page('/_h4_metadata_running'))
+    automation = None
+    try:
+        with client:
+            automation = _build_dialog(client, services)
+            automation.open('metadata')
+            view = automation.views['metadata']
+
+            assert summaries(services)['metadata'].state == '実行中'
+            assert 'メタデータ補完：実行中' in automation.labels['metadata'].text
+            assert view.run_status.text == '取得処理: 実行中'
+            assert view.run_all_button.enabled is False
+            assert view.stop_button.enabled is True
+
+            # Pressing stop delegates to the existing stop_managed_metadata and updates controls immediately.
+            view.stop_run()
+            assert services._metadata_cancel_event.is_set() is True
+            assert view.stop_button.enabled is False
+            assert view.run_status.text == '取得処理: 停止要求中（通信完了待ち）'
+            automation.refresh_summary()
+            assert summaries(services)['metadata'].state == '停止要求中（通信完了待ち）'
+            assert 'メタデータ補完：停止要求中（通信完了待ち）' in automation.labels['metadata'].text
+
+            # After the background run finishes as cancelled, controls return to stopped/idle.
+            services._metadata_cancel_event.clear()
+            services._automation_metadata_result = (owner, 'cancelled', None, '2026-12-30 18:30')
+            services._metadata_run_lock.release()
+            automation.refresh_summary()
+            assert summaries(services)['metadata'].state == '停止しました'
+            assert view.run_status.text == '取得処理: 停止しました'
+            assert view.run_all_button.enabled is True
+            assert view.stop_button.enabled is False
+    finally:
+        if services._metadata_run_lock.locked():
+            services._metadata_run_lock.release()
+        if automation is not None:
+            automation.close()
+        client.delete()
+
+
+@pytest.mark.asyncio
+async def test_h4_metadata_tab_syncs_transition_from_idle_to_background_run_and_preserves_manual_result(monkeypatch):
+    services, owner = _build_metadata_automation_fixture(monkeypatch)
+    client = Client(ui.page('/_h4_metadata_transition'))
+    automation = None
+    try:
+        with client:
+            automation = _build_dialog(client, services)
+            automation.open('metadata')
+            view = automation.views['metadata']
+
+            assert view.run_status.text == '取得処理: 予定待ち'
+            assert view.run_all_button.enabled is True
+            assert view.stop_button.enabled is False
+
+            # Transition from idle to background run updates text and button enablement.
+            assert services._metadata_run_lock.acquire(blocking=False)
+            automation.refresh_summary()
+            assert view.run_status.text == '取得処理: 実行中'
+            assert view.run_all_button.enabled is False
+            assert view.stop_button.enabled is True
+
+            # Returning to idle unlocks run button and clears stop button.
+            services._automation_metadata_result = (owner, None, None, '2026-12-30 18:31')
+            services._metadata_run_lock.release()
+            automation.refresh_summary()
+            assert view.run_status.text == '取得処理: 予定待ち'
+            assert view.run_all_button.enabled is True
+            assert view.stop_button.enabled is False
+
+            # A manual run result is preserved across idle summary syncs.
+            await view.run_all()
+            assert view.run_status.text.startswith('取得結果: ')
+            manual_text = view.run_status.text
+            view.update_automation_controls('予定待ち', False)
+            assert view.run_status.text == manual_text
+
+            # The next background run switches back to running state.
+            assert services._metadata_run_lock.acquire(blocking=False)
+            automation.refresh_summary()
+            assert view.run_status.text == '取得処理: 実行中'
+            assert view.run_all_button.enabled is False
+            assert view.stop_button.enabled is True
+    finally:
+        if services._metadata_run_lock.locked():
+            services._metadata_run_lock.release()
+        if automation is not None:
+            automation.close()
+        client.delete()
+
