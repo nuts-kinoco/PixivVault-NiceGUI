@@ -1111,7 +1111,7 @@ class ManagedGenerations:
     def _mark_file(self, jid):
         return self.root / (_MARK_FILE % jid)
 
-    def assert_consistent(self, loaded, *, folders=None, _retry_moved_mark=True):
+    def assert_consistent(self, loaded, *, folders=None, _retry_moved_pointer=True):
         """Validate committed generations and their continuous journal chain.
 
         Partial rollback of an index, head, journal or mark, including loss of
@@ -1301,21 +1301,27 @@ class ManagedGenerations:
         elif records is not None and (records != seq or mark['records'] != seq):
             # A concurrent writer may have advanced the mark since it was read.
             latest = json.loads(_read_shared(mpath, 4096), object_pairs_hook=_json_unique)
-            if latest != mark and _retry_moved_mark and not folding and pending is None:
-                # The reader saw a moving publication, not a stable matching
-                # snapshot. Try the existing writer fence without waiting and
-                # repeat the complete validation once while writers are excluded.
-                # A changed index, invalid receipt, chain, floor, head, or mark
-                # still fails the original checks. Never accept the new mark alone.
-                try:
-                    with writer_fence(self.root, blocking=False):
-                        self.assert_consistent(loaded, _retry_moved_mark=False)
-                except ManagedDownloadError as error:
-                    if str(error) == 'managed root writer fence busy':
-                        raise ValueError() from None
-                    raise
+            if latest != mark and _retry_moved_pointer and not folding and pending is None:
+                self._revalidate_moved_pointer(loaded)
                 return
             raise ValueError()
+        if pending is None and not folding:
+            # The previously read pointers and mark can match a shortened
+            # but valid old journal prefix if a publication completed during
+            # this read. Recheck the independent durable floor before accepting.
+            # A later generation may be a normal concurrent fold: retain the
+            # existing snapshot semantics rather than treating it as a rollback.
+            latest_floor = self._read_floor()
+            if latest_floor is not None and latest_floor['generation'] == loaded.generation:
+                if (latest_floor['id'] != loaded.jid or latest_floor['digest'] != loaded.base_digest):
+                    raise ValueError()
+                if latest_floor['records'] > seq:
+                    if not _retry_moved_pointer:
+                        raise ValueError()
+                    self._revalidate_moved_pointer(loaded)
+                    return
+                if all_chains[latest_floor['records']] != latest_floor['chain']:
+                    raise ValueError()
         for entry in entries:
             if cached:
                 self._apply_entry(loaded, entry)
@@ -1329,6 +1335,18 @@ class ManagedGenerations:
         loaded.journal_hasher = hashlib.sha256(raw[:loaded.journal_offset])
         loaded.journal_chains = all_chains
         loaded.mark_records = mark['records']
+
+    def _revalidate_moved_pointer(self, loaded):
+        # A moving publication is not a matching snapshot. Try the existing
+        # writer fence without waiting, then validate all original checks once
+        # with fresh pointers and folders. Never accept a newer mark/floor alone.
+        try:
+            with writer_fence(self.root, blocking=False):
+                self.assert_consistent(loaded, _retry_moved_pointer=False)
+        except ManagedDownloadError as error:
+            if str(error) == 'managed root writer fence busy':
+                raise ValueError() from None
+            raise
 
     def _apply_entry(self, loaded, entry):
         wid = entry['work_id']

@@ -45,7 +45,7 @@ def test_reader_revalidates_a_moved_mark_without_ignoring_damage(tmp_path, monke
                     if damage == 'short_journal':
                         path = journal_of(root)
                         data = path.read_bytes()
-                        path.write_bytes(b'\\n'.join(data.split(b'\\n')[:-2]) + b'\\n')
+                        path.write_bytes(b'\n'.join(data.split(b'\n')[:-2]) + b'\n')
                     else:
                         path = mark_of(root)
                         mark = json.loads(path.read_bytes())
