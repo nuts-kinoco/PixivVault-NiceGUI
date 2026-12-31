@@ -402,8 +402,9 @@ def test_download_controls_size_search_label_and_narrow_overflow(ui_browser):
         }""")
         for key in ('tbtn', 'mode', 'ibtn'):
             assert metrics[key] and min(metrics[key]) >= 28.0, f'{key}: {metrics[key]}'
-        assert all(abs(h - 42.0) <= 0.5 for h in metrics['mode']), metrics['mode']
-        assert abs(metrics['search_h'] - 42.0) <= 0.5, metrics['search_h']
+        # Neon採択（2027-01-01）34px契約。A3既定28pxとA17一覧面積を維持する。
+        assert all(abs(h - 34.0) <= 0.5 for h in metrics['mode']), metrics['mode']
+        assert abs(metrics['search_h'] - 34.0) <= 0.5, metrics['search_h']
         assert all(abs(h - 32.0) <= 0.5 for h in metrics['tbtn']), metrics['tbtn']
         assert metrics['row'] and all(abs(h - 34.0) <= 0.5 for h in metrics['row']), metrics['row']
         assert metrics['native_font'] == '16px', metrics['native_font']
