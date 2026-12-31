@@ -2746,11 +2746,9 @@ class ApplicationServices:
             if self.closing or self.closed:
                 raise lightweight_backup.LightweightBackupError(
                     'io_error', 'アプリ終了処理中のためバックアップを作成できません。')
-            targets, protected = lightweight_backup.collect_service_backup_targets(self)
             try:
-                result = lightweight_backup.create_lightweight_backup(
-                    targets, destination, protected_roots=protected,
-                    _before_publish=_before_publish)
+                result = lightweight_backup.create_service_backup(
+                    self, destination, _before_publish=_before_publish)
             except lightweight_backup.LightweightBackupError as exc:
                 emit_shared(self, f'データバックアップに失敗しました: {exc}', level='error')
                 raise

@@ -753,6 +753,31 @@ def _load(path):
     return json.loads(_read_bounded(path, 128 << 20), object_pairs_hook=_json_unique)
 
 
+def read_author_index(path, aid):
+    """Parse a committed author ledger without opening its external media."""
+    rows = _load(path)
+    if not isinstance(rows, dict):
+        raise ValueError('invalid author index')
+    for proof, value in rows.items():
+        if (not re.fullmatch(r'[a-f0-9]{64}(?:\.master)?', proof)
+                or not isinstance(value, list) or len(value) != 2):
+            raise ValueError('invalid author proof')
+        container, members = value
+        if not isinstance(container, str):
+            raise ValueError('invalid author destination')
+        _component(container)
+        if (not container.lower().endswith((f'({aid}).zip', f'({aid})'))
+                and not re.fullmatch(r'☆ブックマーク\([1-9][0-9]{0,19}\)', container)):
+            raise ValueError('invalid author destination')
+        if not isinstance(members, list) or not members:
+            raise ValueError('invalid member list')
+        for name in members:
+            if not isinstance(name, str):
+                raise ValueError('invalid author member')
+            _member(name)
+    return rows
+
+
 def _inventory(path):
     """Read through EOF (including CRC), retain order, duplicates and directories."""
     rows = []
@@ -1129,26 +1154,7 @@ class AuthorStorage:
             return {}
         cached = self._cache.get(aid)
         if cached is None or cached[0] != key:
-            rows = _load(path)
-            if not isinstance(rows, dict):
-                raise ValueError('invalid author index')
-            for proof, value in rows.items():
-                if (not re.fullmatch(r'[a-f0-9]{64}(?:\.master)?', proof)
-                        or not isinstance(value, list) or len(value) != 2):
-                    raise ValueError('invalid author proof')
-                container, members = value
-                if not isinstance(container, str):
-                    raise ValueError('invalid author destination')
-                _component(container)
-                if (not container.lower().endswith((f'({aid}).zip', f'({aid})'))
-                        and not re.fullmatch(r'☆ブックマーク\([1-9][0-9]{0,19}\)', container)):
-                    raise ValueError('invalid author destination')
-                if not isinstance(members, list) or not members:
-                    raise ValueError('invalid member list')
-                for name in members:
-                    if not isinstance(name, str):
-                        raise ValueError('invalid author member')
-                    _member(name)
+            rows = read_author_index(path, aid)
             cached = key, rows
             self._cache[aid] = cached
         return cached[1]

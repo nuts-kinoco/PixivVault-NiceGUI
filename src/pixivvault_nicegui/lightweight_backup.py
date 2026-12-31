@@ -6,6 +6,7 @@ cookies, vaults, and export archives are strictly excluded.
 """
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
 import errno
@@ -27,8 +28,17 @@ TEMP_PREFIX = '.pv-backup-tmp-'
 FORMAL_PREFIX = 'PixivVault_Backup_'
 _FORMAL_NAME_RE = re.compile(r'PixivVault_Backup_[0-9]{8}_[0-9]{6}_[0-9a-f]{8}\Z')
 _JOURNAL_FILE_RE = re.compile(r'active-generations-[a-f0-9]{32}\.(journal|mark)\Z')
+_AUTHOR_LEDGER_RE = re.compile(r'[1-9][0-9]{0,19}\.json\Z')
 _OPERATION_DIR_RE = re.compile(r'[a-f0-9]{32}\Z')
 _SHA256_RE = re.compile(r'[0-9a-f]{64}\Z')
+_MANAGED_RECORDS = (
+    ('.pixivvault-managed-pixiv-downloads.json', 'json'),
+    ('active-generations.json', 'json'),
+    ('active-generations.head', 'meta'),
+    ('active-generations.floor', 'meta'),
+    ('active-generations.v5-committed', 'meta'),
+    ('active-generations.sequence-required', 'meta'),
+)
 _MAX_MANIFEST_BYTES = 32 * 1024 * 1024
 _MAX_SINGLE_FILE_BYTES = 512 * 1024 * 1024
 _DISK_MARGIN_BYTES = 64 * 1024
@@ -91,6 +101,9 @@ RESTORE_GUIDE_SECTIONS = (
         '差し替え先に古い .sqlite3-wal / .sqlite3-shm が残る場合は、退避したうえで取り除きます。',
         '・戻し先: data/storage/managed は管理保存領域、data/storage/following はフォロー同期、'
         'data/learning は学習・おすすめ、data/preferences は設定、data/jobs は各ジョブの保存先です。',
+        '・管理保存領域は空のフォルダと quarantine/operations 以下の記録も含めてコピーします。'
+        'data/storage/author-storage は管理保存領域と同じ親の author-storage に一組で戻します。'
+        '作者 ZIP と隔離中の画像は別に保全したものを使います。',
         '・名前が違うもの: data/jobs の managed- / sandbox- / novel- / ugoira- / extension-jobs.sqlite3 は元では jobs.sqlite3、'
         'extension-bindings.sqlite3 は bindings.sqlite3 です。',
         '5) アプリを起動して内容を確認します。問題があれば退避したデータを元に戻します。',
@@ -585,6 +598,12 @@ def _add_if_file(
     targets.append(BackupTarget(category=category, source=logical_path(source), relpath=relpath, kind=kind))
 
 
+def _managed_root(services) -> Path | None:
+    managed = getattr(services, 'managed_downloads', None)
+    root = managed.root if managed is not None else getattr(services, 'pixiv_download_root', None)
+    return Path(root) if root else None
+
+
 def collect_service_backup_targets(services) -> tuple[tuple[BackupTarget, ...], tuple[Path, ...]]:
     """Collect allowlisted lightweight data files from ApplicationServices (no images/secrets)."""
     targets: list[BackupTarget] = []
@@ -615,20 +634,13 @@ def collect_service_backup_targets(services) -> tuple[tuple[BackupTarget, ...], 
         protect(native_profile.store.root)
 
     # 1. 保存の台帳・索引・世代 (storage)
-    managed = getattr(services, 'managed_downloads', None)
-    managed_root = (Path(managed.root) if managed is not None
-                    else (Path(services.pixiv_download_root) if getattr(services, 'pixiv_download_root', None) else None))
+    managed_root = _managed_root(services)
     if managed_root is not None:
         protect(managed_root)
         io_managed = native_io_path(managed_root)
         if io_managed.is_dir():
             for filename, kind in (
-                ('.pixivvault-managed-pixiv-downloads.json', 'json'),
-                ('active-generations.json', 'json'),
-                ('active-generations.head', 'meta'),
-                ('active-generations.floor', 'meta'),
-                ('active-generations.v5-committed', 'meta'),
-                ('active-generations.sequence-required', 'meta'),
+                *_MANAGED_RECORDS,
                 ('.pixivvault-managed-metadata.sqlite3', 'sqlite'),
                 ('author-media.sqlite3', 'sqlite'),
                 ('.pixivvault-managed-scheduler.sqlite3', 'sqlite'),
@@ -682,15 +694,30 @@ def collect_service_backup_targets(services) -> tuple[tuple[BackupTarget, ...], 
                     relpath='data/storage/managed/quarantine/.pixivvault-managed-quarantine.json',
                     kind='json',
                 )
-                for op_dir in sorted(quarantine_dir.iterdir(), key=lambda p: p.name):
-                    if op_dir.is_dir() and _OPERATION_DIR_RE.fullmatch(op_dir.name):
-                        _add_if_file(
-                            targets, seen,
-                            category='storage',
-                            source=managed_root / 'quarantine' / op_dir.name / 'manifest.json',
-                            relpath=f'data/storage/managed/quarantine/{op_dir.name}/manifest.json',
-                            kind='json',
-                        )
+                operations = quarantine_dir / 'operations'
+                if operations.is_dir():
+                    _reject_links(operations)
+                    for op_dir in sorted(operations.iterdir()):
+                        if _OPERATION_DIR_RE.fullmatch(op_dir.name) and op_dir.is_dir():
+                            _reject_links(op_dir)
+                            _add_if_file(
+                                targets, seen, category='storage', source=op_dir / 'manifest.json',
+                                relpath=f'data/storage/managed/quarantine/operations/{op_dir.name}/manifest.json',
+                                kind='json',
+                            )
+
+            # The native author ledgers are siblings of artwork-originals, not its children.
+            from .author_storage import LEDGER
+            from .native_profile import STORAGE_FOLDER, STORAGE_IDENTITY, STORAGE_MARKER, _owned_marker
+            ledger = io_managed.parent / LEDGER
+            if io_managed.parent.name == STORAGE_FOLDER and ledger.is_dir():
+                protect(ledger)
+                _reject_links(ledger)
+                _owned_marker(io_managed.parent, STORAGE_MARKER, STORAGE_IDENTITY)
+                for path in sorted(ledger.iterdir()):
+                    if _AUTHOR_LEDGER_RE.fullmatch(path.name):
+                        _add_if_file(targets, seen, category='storage', source=path,
+                                     relpath=f'data/storage/{LEDGER}/{path.name}', kind='json')
 
     following = getattr(services, 'following_sync', None)
     following_root = (Path(following.root) if following is not None and getattr(following, 'root', None)
@@ -880,12 +907,83 @@ def collect_service_backup_targets(services) -> tuple[tuple[BackupTarget, ...], 
     return tuple(targets), tuple(protected)
 
 
+def _verify_managed_copy(root: Path, entries: list[dict]) -> None:
+    """Bind staged digests to a fresh, validated read while the writer fence is held."""
+    from .author_storage import LEDGER, read_author_index
+    from .managed_generations import ManagedGenerations
+    from .native_profile import STORAGE_FOLDER
+
+    storage = {e['path']: e['sha256'] for e in entries if e['category'] == 'storage'}
+    io_root = native_io_path(root)
+    ledger = io_root.parent / LEDGER
+    if io_root.parent.name == STORAGE_FOLDER and ledger.is_dir():
+        for path in ledger.iterdir():
+            if _AUTHOR_LEDGER_RE.fullmatch(path.name):
+                _reject_links(path, require_regular=True)
+                read_author_index(path, path.stem)
+                if storage.get(f'data/storage/{LEDGER}/{path.name}') != _sha256_file(path)[1]:
+                    raise ValueError('author ledger mismatch')
+
+    prefix = 'data/storage/managed/'
+    copied = {key[len(prefix):]: digest for key, digest in storage.items() if key.startswith(prefix)}
+    if not (io_root / 'active-generations.json').is_file():
+        if any(name.startswith(('active-generations', 'generations/', 'quarantine/operations/'))
+               for name in copied):
+            raise ValueError('generation index missing')
+        return  # Pre-index outputs and standalone databases are still supported.
+
+    # A pending append or fold may be readable in place but cannot be restored
+    # from the committed files alone. Do not include transaction scratch files.
+    reader = ManagedGenerations.open_read_only(root)
+    state = reader.state_snapshot(verify_quarantine_payloads=False, recover=False)
+    if reader._pending_fold or any(native_io_path(reader.stage_dir).glob('append-*.prepared')):
+        raise ValueError('unsettled generation')
+    required = {row['relative_receipt']: row['sha256'] for row in state['entries'].values()}
+    required.update({op['manifest']: op['manifest_sha256'] for op in state['operations'].values()})
+    # Verify the exact witness bytes, including every retained journal/mark pair.
+    fixed = {name for name, _ in _MANAGED_RECORDS}
+    for path in io_root.iterdir():
+        if path.name in fixed or _JOURNAL_FILE_RE.fullmatch(path.name):
+            _reject_links(path, require_regular=True)
+            required[path.name] = _sha256_file(path)[1]
+    if any(copied.get(name) != digest for name, digest in required.items()):
+        raise ValueError('managed snapshot mismatch')
+
+
+def create_service_backup(services, destination, *, _before_publish=None) -> LightweightBackupResult:
+    """Collect and copy one committed managed revision; release writers before disk verification."""
+    from .managed_root_writer import writer_fence
+
+    root = _managed_root(services)
+    locked = root is not None and native_io_path(root).is_dir()
+    try:
+        with ExitStack() as locks:
+            if locked:
+                locks.enter_context(writer_fence(root))
+            targets, protected = collect_service_backup_targets(services)
+
+            def copied(entries):
+                if locked:
+                    _verify_managed_copy(root, entries)
+                locks.close()
+
+            return create_lightweight_backup(targets, destination, protected_roots=protected,
+                                             _after_copy=copied, _before_publish=_before_publish)
+    except LightweightBackupError:
+        raise
+    except (OSError, ValueError, RecursionError):
+        raise LightweightBackupError(
+            'verification_failed', '保存の台帳と索引の整合性を確認できません。保存処理が落ち着いてから再実行してください。',
+        ) from None
+
+
 def create_lightweight_backup(
     targets: tuple[BackupTarget, ...] | list[BackupTarget],
     destination: Path | str,
     *,
     protected_roots: tuple[Path, ...] = (),
     _before_publish=None,
+    _after_copy=None,
 ) -> LightweightBackupResult:
     """Create a staged, manifest-verified lightweight backup and atomically publish it."""
     dest = _validate_destination(destination, protected_roots=protected_roots)
@@ -947,6 +1045,16 @@ def create_lightweight_backup(
             category_counts[target.category] = category_counts.get(target.category, 0) + 1
             category_bytes[target.category] = category_bytes.get(target.category, 0) + size
 
+        if _after_copy is not None:
+            _after_copy(entries)
+
+        # Startup refuses an indexed root missing any of these directories.
+        # Recreate the layout only, never copy incomplete transactions or media.
+        staged_root = io_stage / 'data/storage/managed'
+        if (staged_root / 'active-generations.json').is_file():
+            for folder in ('outputs', 'generations', 'incomplete', 'generation-incomplete'):
+                (staged_root / folder).mkdir(exist_ok=True)
+
         categories_payload = [
             {
                 'id': cat,
@@ -981,9 +1089,9 @@ def create_lightweight_backup(
 
         # Verify staging directory completely BEFORE publishing to formal name.
         verify_backup_contents(stage_dir)
-
         if _before_publish is not None:
             _before_publish(stage_dir)
+            verify_backup_contents(stage_dir)
 
         stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
         final_dir = dest / f'{FORMAL_PREFIX}{stamp}_{uuid4().hex[:8]}'
