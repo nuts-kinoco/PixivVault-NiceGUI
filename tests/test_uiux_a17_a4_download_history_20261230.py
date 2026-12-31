@@ -434,6 +434,13 @@ def test_download_640x400_no_overlap_and_all_controls_reachable(ui_browser):
         page.wait_for_selector('[data-testid=unified-author-row]')
         page.wait_for_timeout(150)
 
+        # Check the initial list and the disclosure before testing controls in the panel.
+        toggle = page.get_by_test_id('unified-panel-toggle')
+        assert toggle.get_attribute('aria-expanded') == 'false'
+        assert not page.get_by_test_id('unified-right').is_visible()
+        toggle.click()
+        page.get_by_test_id('unified-target-card').wait_for(state='visible')
+        assert toggle.get_attribute('aria-expanded') == 'true'
         layout = page.evaluate("""() => {
             const rect = el => el.getBoundingClientRect();
             const overlapH = (a, b) => {
@@ -619,6 +626,74 @@ def test_view_history_a4_list_separated_and_last_row_clickable(ui_browser, mode,
         assert 'Pixiv' in res['ext_text'], res
     finally:
         ctx.close()
+
+
+@pytest.mark.parametrize('width,height,minimum', [
+    (1280, 800, .55), (1920, 1080, .60), (1024, 768, .40),
+    (1024, 640, None), (640, 400, None),
+])
+def test_download_panel_and_list_area(ui_browser, width, height, minimum):
+    from playwright.sync_api import expect
+    from tools import uiux_image_area as area
+
+    browser, origin = ui_browser
+    with browser.new_context(viewport={'width': width, 'height': height},
+                             reduced_motion='reduce', service_workers='block') as ctx:
+        ctx.route('**/*', lambda r: r.continue_() if r.request.url.startswith(origin + '/') else r.abort())
+        ctx.route_web_socket('**/*', lambda r: r.connect_to_server() if r.url.startswith('ws' + origin[4:] + '/') else r.close())
+        page = ctx.new_page()
+        page.set_default_timeout(6000)
+        get = page.get_by_test_id
+        toggle = get('unified-panel-toggle')
+        panel = get('unified-right')
+        close = get('unified-panel-close')
+        for banner in (0, 1):
+            page.goto(f'{origin}/dl?db={banner}&wrap_header={banner}')
+            expect(get('unified-author-row')).to_have_count(50)
+            page.evaluate('async () => await document.fonts.ready')
+            expect(toggle).to_have_attribute('aria-expanded', 'false')
+            expect(panel).to_be_hidden()
+            expect(toggle).to_have_attribute('aria-controls', panel.get_attribute('id'))
+            metrics = area.measure_image_area(page, area.target_for('download'))
+            assert metrics['items'] == 50 and metrics['visible_rect'][3] >= 34
+            if minimum is not None:
+                assert metrics['area_ratio'] >= minimum, metrics
+            if width >= 1024:
+                search = get('unified-search').bounding_box()
+                tools = get('unified-tools').bounding_box()
+                assert abs(search['y'] - tools['y']) <= 2
+                assert search['x'] + search['width'] <= tools['x']
+
+        row = get('unified-author-row').first
+        row.press('Space')
+        expect(toggle).to_contain_text('1 人')
+        expect(toggle).to_have_accessible_name('対象 1 人・実行')
+        toggle.press('Enter')
+        expect(close).to_be_focused()
+        expect(toggle).to_have_attribute('aria-expanded', 'true')
+        expect(get('unified-target-count')).to_have_text('1 人')
+        page.keyboard.press('Tab')
+        expect(get('unified-chip-remove')).to_be_focused()
+        page.keyboard.press('Escape')
+        expect(toggle).to_be_focused()
+        expect(panel).to_be_hidden()
+        expect(row).to_have_attribute('aria-checked', 'true')
+        toggle.press('Space')
+        expect(close).to_be_focused()
+        get('unified-chip-remove').press('Enter')
+        expect(toggle).to_contain_text('0 人')
+        expect(toggle).to_have_accessible_name('対象 0 人・実行')
+        expect(row).to_have_attribute('aria-checked', 'false')
+        expect(close).to_be_focused()
+        page.keyboard.press('Enter')
+        expect(toggle).to_be_focused()
+        expect(toggle).to_have_attribute('aria-expanded', 'false')
+        get('unified-mode-bookmark').press('Enter')
+        expect(toggle).to_contain_text('全体')
+        expect(get('unified-mode-bookmark')).to_have_attribute('aria-pressed', 'true')
+        get('unified-mode-followed').press('Space')
+        expect(toggle).to_contain_text('0 人')
+        expect(get('unified-mode-followed')).to_have_attribute('aria-pressed', 'true')
 
 
 if __name__ == '__main__':

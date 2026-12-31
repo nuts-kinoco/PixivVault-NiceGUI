@@ -1,7 +1,7 @@
 """「ダウンロード」タブ: 元の統合ダウンロード画面（Flet 版 unified_download_tab.py）の復元。
 
-構成（元と同じ）: 見出し＋補助文 / 左カラム（モード切替・絞り込み・道具行・作者表・50 人ページ送り）/
-右カラム（この回の対象・☆の自動監視・実行行）/ 下の進捗帯。
+構成: 見出し＋補助文 / 一覧（モード切替・絞り込み・道具行・作者表・50 人ページ送り）/
+開閉式の右パネル（この回の対象・☆の自動監視・実行行）/ 下の進捗帯。
 実行は `services.start_batch_run`（BatchRunEngine）へ渡す。一時停止・停止・再開もエンジンへ。
 判断は `unified_download_state` の純関数に任せ、この画面は描くだけにする。
 
@@ -43,16 +43,22 @@ NEED_TARGET = "左の一覧で作者を選ぶと押せます"
 _AUTHOR_ID = re.compile(r"[1-9][0-9]{0,19}\Z")
 
 CSS = """
-.pv-ud { width:1246px; max-width:100%; margin:0 auto; flex:1 1 0; min-height:0; display:flex; flex-direction:column; gap:2px; box-sizing:border-box; padding:0; overflow:auto; }
+.pv-ud { width:100%; min-width:0; flex:1 1 0; min-height:0; display:flex; flex-direction:column; gap:2px; box-sizing:border-box; padding:0; overflow:auto; }
 .pv-ud * { box-sizing:border-box; }
-.pv-ud-header { flex:0 0 auto; min-height:34px; padding:0 4px; display:flex; flex-direction:row; align-items:center; justify-content:space-between; gap:6px 12px; flex-wrap:nowrap; }
+.pv-ud-header { width:100%; flex:0 0 auto; min-height:34px; padding:0 4px; display:flex; flex-direction:row; align-items:center; justify-content:space-between; gap:6px 12px; flex-wrap:nowrap; }
 .pv-ud-header-left { display:flex; flex-direction:row; align-items:center; gap:10px; flex:0 1 auto; min-width:0; flex-wrap:wrap; }
-.pv-ud-header-right { display:flex; flex-direction:row; align-items:center; gap:8px; flex:0 0 auto; }
+.pv-ud-header-right { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.pv-ud-header-right .pv-ud-tbtn { padding-inline:6px; min-width:32px; justify-content:center; }
+.pv-ud-panel-toggle { display:inline-flex; align-items:center; gap:4px; height:32px; padding:0 10px; border:1px solid var(--pv-primary); border-radius:8px; background:var(--pv-surface); color:var(--pv-primary); font:inherit; font-size:13px; white-space:nowrap; cursor:pointer; }
+.pv-ud-panel-toggle[aria-expanded=true] { background:var(--pv-accent-tint); }
+.pv-ud-panel-toggle .q-icon { font-size:18px; }
 .pv-ud-title { font-size:19px; color:var(--pv-text); line-height:27px; white-space:nowrap; }
 .pv-ud-sub { font-size:11px; color:var(--pv-muted); }
 .pv-ud-body { flex:1 1 0; min-height:288px; display:flex; flex-direction:row; gap:10px; width:100%; }
-.pv-ud-left { flex:0 1 776px; min-width:0; min-height:0; display:flex; flex-direction:column; gap:2px; padding:2px 16px; background:var(--pv-surface); border:1px solid var(--pv-border); border-radius:12px; }
-.pv-ud-right { flex:0 1 460px; min-width:0; min-height:0; display:flex; flex-direction:column; gap:12px; }
+.pv-ud-left { flex:1 1 776px; min-width:0; min-height:0; display:flex; flex-direction:column; gap:2px; padding:2px 6px; background:var(--pv-surface); border:1px solid var(--pv-border); border-radius:12px; }
+.pv-ud-right { flex:0 1 460px; min-width:0; min-height:0; display:flex; flex-direction:column; gap:6px; overflow-y:auto; }
+.pv-ud-right > .pv-ud-card { flex:0 0 auto; padding:8px 12px; gap:4px; }
+.pv-ud-right > .pv-ud-target-card { flex:1 0 98px; }
 .pv-ud-pane { flex:1 1 0; min-height:0; display:flex; flex-direction:column; gap:2px; }
 .pv-ud-moderow { display:flex; flex-direction:row; gap:4px; flex:0 0 34px; height:34px; }
 .pv-ud-header .pv-ud-moderow { flex:0 0 auto; height:34px; display:grid; grid-template-columns:1fr 1fr; gap:4px; }
@@ -60,7 +66,7 @@ CSS = """
 .pv-ud-header .pv-ud-mode { flex:none; padding:0 14px; white-space:nowrap; height:34px; }
 .pv-ud-mode[data-selected=true] { background:#0096FA; color:#0b0b10; }
 .pv-ud-mode[disabled] { cursor:default; }
-.pv-ud-searchrow { display:flex; flex-direction:row; align-items:center; justify-content:space-between; gap:4px 8px; flex:0 0 auto; flex-wrap:wrap; }
+.pv-ud-searchrow { display:flex; align-items:center; gap:2px 8px; flex:0 0 auto; flex-wrap:wrap; }
 .pv-ud-search { width:300px; max-width:100%; flex:0 1 300px; min-width:0; }
 .pv-ud-search :is(.q-field__control, .q-field__marginal) { height:34px; min-height:34px; }
 .pv-ud-search .q-field__control { background:var(--pv-surface); }
@@ -71,11 +77,29 @@ CSS = """
 .pv-ud-searchrow .pv-ud-note { margin-left:auto; }
 @media (max-width:960px) {
   .pv-ud-header { flex-wrap:wrap; }
-  .pv-ud-header .pv-ud-moderow { order:3; flex:1 1 100%; }
+  .pv-ud-header-left { flex:1 1 100%; }
+  .pv-ud-header .pv-ud-moderow { flex:1 1 auto; }
 }
 .pv-ud-idrow { display:flex; flex-direction:row; align-items:center; gap:8px; padding:8px; border-radius:8px; background:rgba(0,150,250,.10); flex:0 0 auto; }
 .pv-ud-idrow span { font-size:12px; color:var(--pv-text); flex:1 1 auto; }
-.pv-ud-tools { display:flex; flex-direction:row; align-items:center; gap:4px; flex:0 0 32px; height:32px; }
+.pv-ud-tools { display:flex; align-items:center; gap:4px; flex:1 1 100%; flex-wrap:wrap; min-height:32px; }
+.pv-ud .pv-ud-tools .pv-ud-tbtn { padding-inline:8px; }
+@media (max-width:720px) {
+  .pv-ud .pv-ud-searchrow .pv-ud-tools { flex:1 1 100%; }
+  .pv-ud-right > .pv-ud-target-card { flex:0 0 auto; }
+}
+@media (min-width:1024px) {
+  .pv-ud[data-panel=false] .pv-ud-search { flex:1 1 224px; max-width:360px; }
+  .pv-ud[data-panel=false] .pv-ud-tools { flex:1 1 auto; }
+}
+@media (min-width:1024px) and (max-width:1151px) {
+  .pv-ud[data-panel=false] .pv-ud-tools .pv-ud-tbtn { gap:4px; padding-inline:4px; }
+  .pv-ud[data-panel=false] .pv-ud-tools .pv-ud-sortbtn { padding-inline:4px; }
+}
+@media (min-width:721px) and (max-width:1023px) {
+  .pv-ud[data-panel=true] .pv-ud-body { flex-direction:column; flex:0 0 auto; }
+  .pv-ud[data-panel=true] :is(.pv-ud-left,.pv-ud-right) { flex:0 0 360px; }
+}
 .pv-ud-tbtn { display:inline-flex; align-items:center; gap:8px; height:32px; padding:0 14px; border:0; border-radius:16px; background:transparent; color:var(--pv-primary); font:inherit; font-size:14px; cursor:pointer; white-space:nowrap; }
 .pv-ud-tbtn .q-icon { font-size:18px; color:var(--pv-muted); }
 .pv-ud-tbtn[data-on=true] .q-icon { color:var(--pv-download-accent-text); }
@@ -166,7 +190,7 @@ CSS = """
 .pv-ud-band-hint { display:flex; flex-direction:row; align-items:center; gap:4px; font-size:11px; color:var(--pv-muted); }
 .pv-ud-band-hint .sum { flex:1 1 auto; font-size:11px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .pv-ud-band-hint .q-icon { font-size:13px; }
-.pv-ud-textbtn { border:0; background:transparent; color:var(--pv-primary); font:inherit; font-size:12px; cursor:pointer; padding:2px 8px; border-radius:12px; }
+.pv-ud-textbtn { min-height:28px; border:0; background:transparent; color:var(--pv-primary); font:inherit; font-size:12px; cursor:pointer; padding:2px 8px; border-radius:12px; }
 """
 
 
@@ -334,7 +358,7 @@ class UnifiedDownloadView:
     # ------------------------------------------------------------------ building
     def _build(self):
         with ui.column().classes("pv-ud w-full gap-0").props(
-                "data-testid=unified-download-view data-active=true data-mode=followed") as self.root:
+                "data-testid=unified-download-view data-active=true data-mode=followed data-panel=false") as self.root:
             with ui.element("div").classes("pv-ud-header").props("data-testid=unified-header"):
                 with ui.element("div").classes("pv-ud-header-left"):
                     ui.label("ダウンロード").classes("pv-ud-title")
@@ -360,9 +384,24 @@ class UnifiedDownloadView:
                     with self.details_button:
                         ui.icon("tune")
                     self.details_button.on("click", lambda _e: self.open_details())
+                    self.panel_toggle = ui.element("button").classes("pv-ud-panel-toggle pv-focus-ring").props(
+                        "type=button data-testid=unified-panel-toggle aria-expanded=false title=対象と実行パネルの開閉")
+                    with self.panel_toggle:
+                        self.panel_label = ui.label("対象 0 人・実行").props("role=status aria-atomic=true")
+                        self.panel_icon = ui.icon("chevron_right").props("aria-hidden=true")
+                    self.panel_toggle.props["aria-labelledby"] = self.panel_label.html_id
+                    self.panel_toggle.on("click", lambda: self._show_panel(not self.right.visible))
             with ui.element("div").classes("pv-ud-body").props("data-testid=unified-body"):
                 self._build_left()
                 self._build_right()
+            self.panel_toggle.props["aria-controls"] = self.right.html_id
+            self.right.set_visibility(False)
+            self.root.on("keydown.escape", lambda: self._show_panel(False), js_handler="""e => {
+                if (!e.defaultPrevented && e.currentTarget.dataset.panel === 'true'
+                    && !document.querySelector('.q-menu, .q-dialog')) {
+                    e.preventDefault(); e.stopPropagation(); emit();
+                }
+            }""")
             self._build_band()
             # The body can scroll below the viewport. Measure the available
             # space so opening and closing the progress summary keeps its threshold.
@@ -377,6 +416,17 @@ class UnifiedDownloadView:
                     emit(Math.max(1, root.clientHeight - header.offsetHeight - band.offsetHeight - gaps));
                 }}""")
         self._build_details_dialog()
+
+    def _show_panel(self, opened):
+        if self.closed or not self.active or opened == self.right.visible:
+            return
+        value = "true" if opened else "false"
+        self.root.props["data-panel"] = value
+        self.panel_toggle.props["aria-expanded"] = value
+        self.panel_icon.props["name"] = "expand_less" if opened else "chevron_right"
+        self.right.set_visibility(opened)
+        target = self.panel_close if opened else self.panel_toggle
+        self.client.run_javascript(f"requestAnimationFrame(() => document.getElementById('{target.html_id}')?.focus())")
 
     def _build_left(self):
         with ui.element("div").classes("pv-ud-left").props("data-testid=unified-left") as self.left:
@@ -397,6 +447,7 @@ class UnifiedDownloadView:
                         with self.next_button:
                             ui.icon("arrow_forward_ios")
                         self.next_button.on("click", lambda _e: self.go_page(1))
+                    self._build_tools()
                 with ui.element("div").classes("pv-ud-idrow").props("data-testid=unified-id-row") as self.id_row:
                     self.id_row_text = ui.element("span")
                     self.id_row_button = ui.element("button").classes("pv-ud-textbtn pv-focus-ring").props(
@@ -405,7 +456,6 @@ class UnifiedDownloadView:
                         ui.label("対象に積む")
                     self.id_row_button.on("click", lambda _e: self.pick_from_id())
                 self.id_row.set_visibility(False)
-                self._build_tools()
                 with ui.element("div").classes("pv-ud-table"):
                     with ui.element("div").classes("pv-ud-thead").props("data-testid=unified-thead") as self.thead:
                         self.header_check = ui.element("div").classes("pv-ud-check pv-hit28").props(
@@ -516,11 +566,15 @@ class UnifiedDownloadView:
         return button
 
     def _build_right(self):
-        with ui.element("div").classes("pv-ud-right").props("data-testid=unified-right"):
-            with ui.element("div").classes("pv-ud-card").props("data-testid=unified-target-card"):
+        with ui.element("div").classes("pv-ud-right").props(
+                "data-testid=unified-right role=region aria-label=対象と実行") as self.right:
+            with ui.element("div").classes("pv-ud-card pv-ud-target-card").props("data-testid=unified-target-card"):
                 with ui.element("div").classes("pv-ud-cardhead"):
                     ui.label("この回の対象").classes("a")
                     self.target_count = ui.label("0 人").classes("b").props("data-testid=unified-target-count")
+                    ui.element("div").classes("pv-ud-grow")
+                    self.panel_close = self._icon_button("close", "unified-panel-close", "対象と実行を閉じる",
+                                                         lambda: self._show_panel(False))
                 self.chips = ui.element("div").classes("pv-ud-chips").props("data-testid=unified-targets")
                 with self.chips:
                     self.targets_empty = ui.label("左の一覧でチェックすると、ここに積まれます").classes("pv-ud-empty").props(
@@ -1745,7 +1799,12 @@ class UnifiedDownloadView:
             drop = ui.html('<i class="q-icon notranslate material-icons" aria-hidden="true">close</i>',
                            tag="button", sanitize=False).classes("x pv-focus-ring").props(
                 "type=button data-testid=unified-chip-remove title=取り消す aria-label=取り消す")
-            drop.on("click", lambda _e, u=uid: self.drop_target(u))
+            # Move focus before the server removes the focused button from the DOM.
+            drop.on("click", lambda _e, u=uid: self.drop_target(u), js_handler=f"""e => {{
+                if (e.currentTarget === document.activeElement && !e.currentTarget.closest('.pv-ud-running'))
+                    document.getElementById('{self.panel_close.html_id}')?.focus();
+                emit();
+            }}""")
         self._chips[uid] = dict(row=row, status=status)
 
     def _sync_target_header(self):
@@ -1753,10 +1812,9 @@ class UnifiedDownloadView:
         self.chip_list.set_visibility(followed)
         self.bookmark_chip.set_visibility(not followed)
         self.targets_empty.set_visibility(followed and not self.targets)
-        if followed:
-            self.target_count.set_text(f"{len(self.targets)} 人")
-        else:
-            self.target_count.set_text("全体")
+        count = f"{len(self.targets)} 人" if followed else "全体"
+        self.target_count.set_text(count)
+        self.panel_label.set_text(f"対象 {count}・実行")
 
     def refresh_chip_status(self, user_ids=None):
         """チップの状態（待機/取得中/完了/失敗）だけを書き換える。チップは作り直さない。"""
