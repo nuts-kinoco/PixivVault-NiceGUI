@@ -85,6 +85,11 @@ CSS = """
 .pv-ud-tools { display:flex; align-items:center; gap:4px; flex:1 1 100%; flex-wrap:wrap; min-height:32px; }
 .pv-ud .pv-ud-tools .pv-ud-tbtn { padding-inline:8px; }
 @media (max-width:720px) {
+  .pv-ud .pv-ud-header { gap:3px 8px; }
+  .pv-ud-header-left { flex:1 1 auto; }
+  .pv-ud-header .pv-ud-moderow { flex:0 0 auto; }
+  .pv-ud-header .pv-ud-mode { padding-inline:8px; }
+  .pv-ud-header-right { margin-left:auto; }
   .pv-ud .pv-ud-searchrow .pv-ud-tools { flex:1 1 100%; }
   .pv-ud-right > .pv-ud-target-card { flex:0 0 auto; }
 }

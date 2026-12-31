@@ -1298,6 +1298,10 @@ CSS += """
 .pv-db-compact { display:flex; justify-content:space-between; align-items:center; gap:4px; padding-inline:6px; }
 .pv-db-compact > [role=status] { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .pv-db-compact .q-btn { color:inherit; height:28px; min-height:28px; padding-block:0; flex:none; }
+@media (max-width:720px) {
+  .pv-db-compact > .min-w-0 { flex-wrap:nowrap; }
+  .pv-db-compact [role=status] { min-width:0; white-space:normal; overflow:visible; overflow-wrap:anywhere; line-height:19px; }
+}
 .pv-nav-region { flex:none; width:100%; min-width:0; position:relative; }
 .pv-nav-toggle { display:none; }
 .pv-nav .pv-tab .q-btn__content { gap:4px; }
