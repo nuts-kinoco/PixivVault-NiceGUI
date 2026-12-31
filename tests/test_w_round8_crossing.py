@@ -134,9 +134,12 @@ def test_crossing_with_native_windows_sharing(tmp_path, mode, target_name):
     assert json.loads(out) == {key: list(value) for key, value in before.items()}
 
 
-def test_every_assert_consistent_callsite(tmp_path):
+def test_every_assert_consistent_callsite(tmp_path, monkeypatch):
     import ast
     import inspect
+    from test_d3_coherent_read_20270101 import (
+        test_reader_revalidates_a_moved_mark_without_ignoring_damage as exercise_moved_mark,
+    )
 
     path = Path(inspect.getfile(mg))
     tree = ast.parse(path.read_text(encoding='utf-8'))
@@ -157,6 +160,12 @@ def test_every_assert_consistent_callsite(tmp_path):
     sys.setprofile(profile)
     try:
         exercise(tmp_path)
+        # Cover both a moving mark and an advanced durable floor with a shortened journal.
+        for damage in (None, 'short_journal'):
+            case = tmp_path / (damage or 'moving_mark')
+            case.mkdir()
+            with monkeypatch.context() as patch:
+                exercise_moved_mark(case, patch, compact=2048, damage=damage)
     finally:
         sys.setprofile(original)
     print(f'assert_consistent callsites: {sorted(calls.items())}')
