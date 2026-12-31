@@ -235,7 +235,7 @@ class AutomationDialog:
         self.badge.set_visibility(bool(failures or stopped))
         self.badge.props['color'] = 'negative' if failures else 'warning'
         name = '。'.join(filter(None, (title or '自動処理', detail, *(
-            f'{PROCESSES[key]}：{item.state}' for key, item in self.current.items()))))
+            f'{PROCESSES[key]}：{item.state}' for key, item in self.current.items())))) + '…'
         self.button.props['aria-label'] = name
         self.tooltip.set_text(name)
         for key, item in self.current.items():
