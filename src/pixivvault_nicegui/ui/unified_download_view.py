@@ -342,8 +342,9 @@ class UnifiedDownloadView:
                 with ui.element("div").classes("pv-ud-moderow"):
                     self.mode_buttons = {}
                     for key, label in (("followed", "フォロー中の作者"), ("bookmark", "マイブックマーク")):
+                        selected = "true" if key == self.mode else "false"
                         button = ui.element("button").classes("pv-ud-mode pv-focus-ring").props(
-                            f"type=button data-testid=unified-mode-{key} data-selected={'true' if key == 'followed' else 'false'}")
+                            f"type=button data-testid=unified-mode-{key} data-selected={selected} aria-pressed={selected}")
                         with button:
                             ui.label(label)
                         button.on("click", lambda _e, key=key: self.set_mode(key))
@@ -1484,7 +1485,9 @@ class UnifiedDownloadView:
             return
         followed = self.mode == "followed"
         for key, button in self.mode_buttons.items():
-            button.props["data-selected"] = "true" if key == self.mode else "false"
+            selected = "true" if key == self.mode else "false"
+            button.props["data-selected"] = selected
+            button.props["aria-pressed"] = selected
             if self.running:
                 button.props["disabled"] = True
             else:
