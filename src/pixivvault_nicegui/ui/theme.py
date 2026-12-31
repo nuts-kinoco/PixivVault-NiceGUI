@@ -1516,6 +1516,18 @@ CSS += """
   }
   .pv-library[data-testid=bookmark-host] .pv-bookmarks .pv-gallery-scroll { min-height:144px; }
 }
+@media (min-width:1024px) {
+  /* A stopped request can share a line with its controls until details are opened. */
+  .pv-shell:has(.pv-ud[data-active=true]):has(.pv-header-request-status [data-rate-stop=true]) {
+    padding-block:1px; gap:2px;
+  }
+  .pv-shell:has(.pv-ud[data-active=true]) .pv-header-request-status:not(:has(details[open]))
+    [data-testid=request-retry-status][data-rate-stop=true] { flex-basis:200px; }
+}
+@media (max-width:720px) and (max-height:500px) {
+  /* Keep the 34px first row below a two-line DB warning and the request stop controls. */
+  .pv-shell:has(.pv-ud[data-active=true]) { padding-block:1px; }
+}
 @media (max-height:500px) {
   .pv-shell { padding:4px 8px; gap:2px; }
   .pv-header .pv-header-request-status {

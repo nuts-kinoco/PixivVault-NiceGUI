@@ -29,11 +29,11 @@ def serve(port: int) -> None:
     from pixivvault_nicegui.ui.view_history_view import HeaderHistoryHost, ViewHistoryView
 
     @ui.page('/dl')
-    def dl_page(db: int = 0, stop: int = 0, wrap_header: int = 0, band_mode: str = 'idle'):
+    def dl_page(dark: int = 1, db: int = 0, stop: int = 0, wrap_header: int = 0, band_mode: str = 'idle'):
         from pixivvault_nicegui import unified_download_state as U
 
         ui.add_css(CSS)
-        ui.dark_mode(True)
+        ui.dark_mode(bool(dark))
         authors = [
             dict(user_id=str(10000 + i), name=f'テスト作者_{i:02d}', follow_order=i,
                  is_favorite=(i % 5 == 0), last_downloaded=None)
@@ -55,8 +55,9 @@ def serve(port: int) -> None:
                     with ui.element('div').classes('pv-db-compact'):
                         with ui.element('div').classes('min-w-0 flex items-center gap-1'):
                             ui.icon('science').classes('shrink-0').props('aria-hidden=true')
-                            ui.label('隔離試験の保存先：C:\\synthetic\\isolated\\save').classes('truncate').props(
-                                'role=status')
+                            warning = '本番DBを使用中：S:\\…\\' + '作品と履歴の保存' * 8
+                            text = warning if db == 2 else '隔離試験の保存先：C:\\synthetic\\isolated\\save'
+                            ui.label(text).classes('truncate').props('role=status')
                         ui.button('詳細', color=None).classes('pv-hit28 pv-focus-ring').props(
                             'flat dense no-caps aria-haspopup=dialog data-testid=db-warning-details')
             with ui.element('div').classes('pv-shell-chrome'):
@@ -76,6 +77,10 @@ def serve(port: int) -> None:
                             rsv = RequestStatusView(policy, compact=True, shared_recovery_available=True)
                             rsv.root.classes('pv-header-request-status')
                     with ui.element('div').classes('pv-header-actions'):
+                        if db == 2:
+                            with ui.element('div').classes('pv-automation-status'):
+                                ui.label('自動処理：未解消 2').props('data-testid=automation-unresolved')
+                                ui.label('未確認 2／確認済み 0').props('data-testid=automation-breakdown')
                         for ic in ('history', 'visibility', 'folder', 'light_mode', 'public', 'settings', 'autorenew'):
                             ui.button(icon=ic, color=None).classes('pv-hbtn').props('flat round')
                 with ui.element('div').classes('pv-nav-region'):
@@ -264,6 +269,8 @@ def test_download_a17_1024x640_normal_and_warnings(ui_browser, wrap_header):
         page.wait_for_selector('[data-testid=unified-author-row]')
         page.wait_for_timeout(150)
         ia = img_area.measure_image_area(page, img_area.target_for('download'))
+        # Normal 125% only. Old Flet 742×0, old NiceGUI 593×45.
+        assert ia['area_ratio'] >= max(742 * 0, 593 * 45) / (1024 * 640)
         assert ia['visible_rect'][3] >= 111.0, f'1024x640 wrap={wrap_header}: visible_h={ia["visible_rect"][3]:.1f} < 111'
 
         page.goto(f'{origin}/dl?db=1&stop=1&wrap_header={wrap_header}')
@@ -677,6 +684,8 @@ def test_download_panel_and_list_area(ui_browser, width, height, minimum):
         page.keyboard.press('Escape')
         expect(toggle).to_be_focused()
         expect(panel).to_be_hidden()
+        restored = area.measure_image_area(page, area.target_for('download'))
+        assert restored['visible_rect'][2:] == metrics['visible_rect'][2:]
         expect(row).to_have_attribute('aria-checked', 'true')
         toggle.press('Space')
         expect(close).to_be_focused()
@@ -694,6 +703,58 @@ def test_download_panel_and_list_area(ui_browser, width, height, minimum):
         get('unified-mode-followed').press('Space')
         expect(toggle).to_contain_text('0 人')
         expect(get('unified-mode-followed')).to_have_attribute('aria-pressed', 'true')
+
+
+@pytest.mark.parametrize('dark', [0, 1])
+@pytest.mark.parametrize('width,height,minimum', [
+    (640, 400, None), (1024, 640, None), (1024, 768, .40), (1280, 800, .55), (1920, 1080, .60),
+])
+def test_download_a17_triple_warning_and_progress_guard(ui_browser, width, height, minimum, dark):
+    """No old stress comparator. Check the actual first row, not a ratio proxy."""
+    from playwright.sync_api import expect
+    from tools import uiux_image_area as area
+
+    browser, origin = ui_browser
+    with browser.new_context(viewport={'width': width, 'height': height},
+                             reduced_motion='reduce', service_workers='block') as ctx:
+        ctx.route('**/*', lambda r: r.continue_() if r.request.url.startswith(origin + '/') else r.abort())
+        ctx.route_web_socket('**/*', lambda r: r.connect_to_server() if r.url.startswith('ws' + origin[4:] + '/') else r.close())
+        page = ctx.new_page()
+        page.goto(f'{origin}/dl?dark={dark}&db=2&stop=1')
+        get = page.get_by_test_id
+        rows = get('unified-author-row')
+        expect(rows).to_have_count(50)
+        page.evaluate('document.fonts.ready')
+        expect(get('unified-panel-toggle')).to_have_attribute('aria-expanded', 'false')
+        for tid in ('db-status-banner', 'request-retry-status', 'automation-unresolved', 'automation-breakdown'):
+            expect(get(tid)).to_be_in_viewport(ratio=1)
+        assert page.evaluate('document.documentElement.scrollWidth === innerWidth')
+        metrics = area.measure_image_area(page, area.target_for('download'))
+        x, y, w, h = metrics['visible_rect']
+        if minimum is not None:
+            assert metrics['area_ratio'] >= minimum, metrics
+        row = rows.first.bounding_box()
+        assert metrics['scroll_top'] == 0 and row['height'] >= 34
+        assert row['y'] >= y - .5 and row['y'] + row['height'] <= y + h + .5, metrics
+        assert row['x'] >= x - .5 and row['x'] + row['width'] <= x + w + .5
+        rows.first.press('Space')
+        expect(rows.first).to_have_attribute('aria-checked', 'true')
+        if height == 400:
+            band = get('unified-band')
+            hint = get('unified-band-hint-row')
+            hint.press('Enter')
+            expect(band).to_contain_text('縦に広げて再度')
+            expect(hint).to_have_attribute('aria-expanded', 'false')
+            assert band.bounding_box()['height'] == 68
+            page.set_viewport_size({'width': width, 'height': 800})
+            page.wait_for_timeout(400)  # body size observer debounces by 200 ms
+            hint.press('Space')
+            expect(hint).to_have_attribute('aria-expanded', 'true')
+            assert band.bounding_box()['height'] == 124
+            page.set_viewport_size({'width': width, 'height': height})
+            expect(hint).to_have_attribute('aria-expanded', 'false')
+            assert band.bounding_box()['height'] == 68
+            expect(rows.first).to_have_attribute('aria-checked', 'true')
 
 
 if __name__ == '__main__':
