@@ -441,13 +441,15 @@ export default {
           }
           if (state === 'failed') this.failedThumbnails.add(thumbnail);
           else if (previous === 'failed') this.failedThumbnails.delete(thumbnail);
-          if (thumbnail.near || state === 'failed' || previous === 'failed') this.queueImageFeedback();
+          if (thumbnail.near || state === 'failed' || previous === 'failed'
+              || this.historyProgressPending?.has(thumbnail)) this.queueImageFeedback();
         },
         dispose: () => {
           this.thumbnailObserver.unobserve(element);
           this.thumbnails.delete(element);
           this.nearbyThumbnails.delete(thumbnail);
           this.failedThumbnails.delete(thumbnail);
+          this.historyProgressPending?.delete(thumbnail);
           this.queueImageFeedback();
         },
       };
@@ -480,8 +482,29 @@ export default {
       }
       const progress = this.$refs.progress;
       if (progress) {
+        // In history the in-flow footer can shrink the observed scrollport.
+        // Keep an already shown load episode alive until its pending cards
+        // settle, even if this shrink moves them out of the nearby set.
+        // The image observer, admission, and per-card indicators stay unchanged.
+        let historyPending;
+        if (this.layout === 'history') {
+          historyPending = this.historyProgressPending ??= new Set();
+          const scrollTop = this.$refs.grid.closest('.pv-tone-b-history-list')?.scrollTop;
+          if (!progress.loading || this.historyProgressScrollTop !== scrollTop) historyPending.clear();
+          this.historyProgressScrollTop = scrollTop;
+          for (const thumbnail of historyPending) {
+            if (thumbnail.state !== 'pending') historyPending.delete(thumbnail);
+            else if (!this.nearbyThumbnails.has(thumbnail)) pending += 1;
+          }
+        }
         const delay = oldest + 1000 - now;
         const loading = this.grid_active && pending > 0 && (progress.loading || delay <= 0);
+        if (historyPending) {
+          if (!loading) historyPending.clear();
+          else for (const thumbnail of this.nearbyThumbnails) {
+            if (thumbnail.state === 'pending') historyPending.add(thumbnail);
+          }
+        }
         if (this.grid_active && pending && !loading) next = Math.min(next, delay);
         if (loading !== progress.loading) this.$refs.grid.setAttribute('aria-busy', String(loading));
         const failed = this.grid_active ? this.failedThumbnails.size : 0;
