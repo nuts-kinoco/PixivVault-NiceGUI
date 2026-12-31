@@ -43,27 +43,31 @@ NEED_TARGET = "左の一覧で作者を選ぶと押せます"
 _AUTHOR_ID = re.compile(r"[1-9][0-9]{0,19}\Z")
 
 CSS = """
-.pv-ud { width:1246px; max-width:100%; margin:0 auto; flex:1 1 0; min-height:0; display:flex; flex-direction:column; gap:4px; box-sizing:border-box; padding:0; overflow:auto; }
+.pv-ud { width:1246px; max-width:100%; margin:0 auto; flex:1 1 0; min-height:0; display:flex; flex-direction:column; gap:2px; box-sizing:border-box; padding:0; overflow:auto; }
 .pv-ud * { box-sizing:border-box; }
-.pv-ud-header { flex:0 0 auto; min-height:42px; padding:0 4px; display:flex; flex-direction:row; align-items:center; justify-content:space-between; gap:6px 12px; flex-wrap:nowrap; }
+.pv-ud-header { flex:0 0 auto; min-height:34px; padding:0 4px; display:flex; flex-direction:row; align-items:center; justify-content:space-between; gap:6px 12px; flex-wrap:nowrap; }
 .pv-ud-header-left { display:flex; flex-direction:row; align-items:center; gap:10px; flex:0 1 auto; min-width:0; flex-wrap:wrap; }
 .pv-ud-header-right { display:flex; flex-direction:row; align-items:center; gap:8px; flex:0 0 auto; }
 .pv-ud-title { font-size:19px; color:var(--pv-text); line-height:27px; white-space:nowrap; }
 .pv-ud-sub { font-size:11px; color:var(--pv-muted); }
 .pv-ud-body { flex:1 1 0; min-height:288px; display:flex; flex-direction:row; gap:10px; width:100%; }
-.pv-ud-left { flex:0 1 776px; min-width:0; min-height:0; display:flex; flex-direction:column; gap:4px; padding:4px 16px; background:var(--pv-surface); border:1px solid var(--pv-border); border-radius:12px; }
+.pv-ud-left { flex:0 1 776px; min-width:0; min-height:0; display:flex; flex-direction:column; gap:2px; padding:2px 16px; background:var(--pv-surface); border:1px solid var(--pv-border); border-radius:12px; }
 .pv-ud-right { flex:0 1 460px; min-width:0; min-height:0; display:flex; flex-direction:column; gap:12px; }
-.pv-ud-pane { flex:1 1 0; min-height:0; display:flex; flex-direction:column; gap:4px; }
-.pv-ud-moderow { display:flex; flex-direction:row; gap:4px; flex:0 0 42px; height:42px; }
-.pv-ud-header .pv-ud-moderow { flex:0 0 auto; height:42px; display:grid; grid-template-columns:1fr 1fr; gap:4px; }
-.pv-ud-mode { flex:1 1 0; height:42px; border:0; border-radius:8px; background:var(--pv-raised); color:var(--pv-text); font:inherit; font-size:14px; font-weight:500; cursor:pointer; }
-.pv-ud-header .pv-ud-mode { flex:none; padding:0 14px; white-space:nowrap; height:42px; }
+.pv-ud-pane { flex:1 1 0; min-height:0; display:flex; flex-direction:column; gap:2px; }
+.pv-ud-moderow { display:flex; flex-direction:row; gap:4px; flex:0 0 34px; height:34px; }
+.pv-ud-header .pv-ud-moderow { flex:0 0 auto; height:34px; display:grid; grid-template-columns:1fr 1fr; gap:4px; }
+.pv-ud-mode { flex:1 1 0; height:34px; border:0; border-radius:8px; background:var(--pv-raised); color:var(--pv-text); font:inherit; font-size:14px; font-weight:500; cursor:pointer; }
+.pv-ud-header .pv-ud-mode { flex:none; padding:0 14px; white-space:nowrap; height:34px; }
 .pv-ud-mode[data-selected=true] { background:#0096FA; color:#0b0b10; }
 .pv-ud-mode[disabled] { cursor:default; }
 .pv-ud-searchrow { display:flex; flex-direction:row; align-items:center; justify-content:space-between; gap:4px 8px; flex:0 0 auto; flex-wrap:wrap; }
 .pv-ud-search { width:300px; max-width:100%; flex:0 1 300px; min-width:0; }
-.pv-ud-search .q-field__control { height:42px; background:var(--pv-surface); }
+.pv-ud-search :is(.q-field__control, .q-field__marginal) { height:34px; min-height:34px; }
+.pv-ud-search .q-field__control { background:var(--pv-surface); }
 .pv-ud-search .q-field__native, .pv-ud-search .q-field__label { font-size:16px; }
+.pv-ud-search.q-field--dense.q-field--labeled .q-field__native { line-height:17px; padding-block:16px 1px; }
+.pv-ud-search.q-field--float .q-field__label { top:7px; min-height:18px; line-height:18px; }
+.pv-ud-search .q-field__focusable-action { min-inline-size:28px; min-block-size:28px; }
 .pv-ud-searchrow .pv-ud-note { margin-left:auto; }
 @media (max-width:960px) {
   .pv-ud-header { flex-wrap:wrap; }
@@ -1509,14 +1513,18 @@ class UnifiedDownloadView:
         element.update()
 
     def _render_tools(self):
-        self.star_filter_button.props["data-on"] = "true" if self.favorite_only else "false"
+        pressed = "true" if self.favorite_only else "false"
+        self.star_filter_button.props["data-on"] = pressed
+        self.star_filter_button.props["aria-pressed"] = pressed
         self.star_filter_button.icon.props["name"] = "star" if self.favorite_only else "star_border"
         self.star_filter_button.icon.update()
         self.star_filter_button.update()
 
     def _render_sort_dir(self):
-        self.asc_button.props["data-on"] = "false" if self.sort_reverse else "true"
-        self.desc_button.props["data-on"] = "true" if self.sort_reverse else "false"
+        for button, active in ((self.asc_button, not self.sort_reverse), (self.desc_button, self.sort_reverse)):
+            pressed = "true" if active else "false"
+            button.props["data-on"] = pressed
+            button.props["aria-pressed"] = pressed
         self.asc_button.update()
         self.desc_button.update()
 
