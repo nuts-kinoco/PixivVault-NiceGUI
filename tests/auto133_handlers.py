@@ -60,11 +60,11 @@ def check(id):
             def set_visibility(self,v): self.visible=v
             def set_text(self,v): self.text=v
         for h in vals:
-            s=NS(band_open=True,body_h=300,band_height=140,band=E(),hint_row=E(),sumband=E(),hint_caret=E(),hint_text=E(),render_band_boxes=lambda:None,_render_band=lambda:None)
+            s=NS(band_open=True,body_h=300,band_height=124,band=E(),hint_row=E(),sumband=E(),hint_caret=E(),hint_text=E(),render_band_boxes=lambda:None,_render_band=lambda:None)
             s._set_band_open=MethodType(set_open,s);on_size(s,h)
             assert s.band_open==(h>=240)
             if h<240:
-                assert s.hint_row.props['aria-expanded']=='false' and s.band_height==84 and s.sumband.visible is False
+                assert s.hint_row.props['aria-expanded']=='false' and s.band_height==68 and s.sumband.visible is False
     elif id=="UC-0116":
         tree=parse("deferred_slot");env={}
         events=[]

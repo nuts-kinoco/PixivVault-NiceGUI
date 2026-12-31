@@ -294,17 +294,17 @@ async def test_unfollowed_button_opens_the_existing_dialog_from_the_pane(tmp_pat
 
 # ---------------------------------------------------------------- view: the progress band
 @pytest.mark.asyncio
-async def test_band_opens_and_closes_between_84_and_140_and_shows_the_record_boxes(tmp_path):
+async def test_band_opens_and_closes_between_68_and_124_and_shows_the_record_boxes(tmp_path):
     services, client, view = make_bm(tmp_path, author_rows_for(2))
     try:
         await view.reload()
         assert view.band_open is False and view.band.props['data-open'] == 'false'
-        assert view.band_height == 84
+        assert view.band_height == 68
         view.toggle_band()
-        assert view.band_open is True and view.band_height == 140 and view.band.props['data-open'] == 'true'
+        assert view.band_open is True and view.band_height == 124 and view.band.props['data-open'] == 'true'
         assert [l for l in ('この回の記録', '開始', '進捗', '完了見込', '経過', 'クリックで詳細を閉じる') if l not in texts(client)] == []
         view.toggle_band()
-        assert view.band_height == 84 and 'クリックで詳細を開く' in texts(client)
+        assert view.band_height == 68 and 'クリックで詳細を開く' in texts(client)
     finally:
         finish(services, client)
 
