@@ -83,18 +83,25 @@ const CardThumbnail = {
 };
 
 const ThumbnailProgress = {
+  emits: ['retry'],
   template: `
     <div v-if="loading || failed" class="pv-image-progress">
-      <div v-if="loading" class="pv-image-progress-caption">
-        <span role="status">画像を読み込んでいます</span>
-        <span aria-live="off" data-testid="thumbnail-progress-count">（{{ done }} / {{ total }}）</span>
+      <div v-if="loading" class="pv-image-progress-loading">
+        <div class="pv-image-progress-caption">
+          <span role="status">画像を読み込んでいます</span>
+          <span aria-live="off" data-testid="thumbnail-progress-count">（{{ done }} / {{ total }}）</span>
+        </div>
+        <div class="pv-image-progress-track" role="progressbar" aria-label="一覧の画像読み込み"
+             :aria-valuenow="done" :aria-valuemax="total">
+          <div :style="{transform: 'scaleX(' + done / total + ')'}"></div>
+        </div>
       </div>
-      <div v-if="loading" class="pv-image-progress-track" role="progressbar" aria-label="一覧の画像読み込み"
-           :aria-valuenow="done" :aria-valuemax="total">
-        <div :style="{transform: 'scaleX(' + done / total + ')'}"></div>
-      </div>
-      <div v-if="failed" class="pv-image-progress-failed" aria-live="off">
-        {{ failed }} 件失敗。画面に取得停止の表示がないか、通信状態を確認してください。
+      <div v-if="failed" class="pv-image-progress-failed-row">
+        <div class="pv-image-progress-failed" aria-live="off">
+          {{ failed }} 件失敗。画面に取得停止の表示がないか、通信状態を確認してください。
+        </div>
+        <q-btn flat dense no-caps class="pv-image-progress-retry pv-hit28 pv-focus-ring"
+               data-testid="thumbnail-retry" label="再試行" @click="$emit('retry')" />
       </div>
     </div>
   `,
@@ -120,7 +127,7 @@ export default {
     <div ref="grid" :data-render-epoch="render_epoch"
          @load.capture="thumbnailSettled($event, false)" @error.capture="thumbnailSettled($event, true)">
       <Teleport v-if="progress_slot" defer :to="'#' + progress_slot">
-        <thumbnail-progress ref="progress" />
+        <thumbnail-progress ref="progress" @retry="retryFailedImages" />
       </Teleport>
       <template v-if="layout === 'library-author'">
         <div v-for="(card, index) in cards" :key="card.work_id" class="pv-card pv-library-author-card"
@@ -134,7 +141,7 @@ export default {
               <pv-card-thumbnail :key="card.src" :src="imageSource(card.src)"
                                  :saved="card.saved_thumb" :first="index === 0 && card.saved_thumb"
                                  :active="grid_active && (index === 0 || !pendingCover)"
-                                 :eager="index < columns * 3" :placeholder="library_placeholder" :retry="retry_epoch" />
+                                 :eager="index < columns * 3" :placeholder="library_placeholder" :retry="effectiveRetryEpoch" />
             </div>
             <div class="pv-library-card-title" :title="card.title">{{ card.title }}</div>
             <div class="row pv-library-card-info" :title="card.work_count + '点 閲覧 ' + card.view_count + '回 ' + card.capacity">
@@ -163,7 +170,7 @@ export default {
              @contextmenu="contextMenu($event, card)">
           <pv-card-thumbnail :key="card.src" :src="imageSource(card.src)"
                              :saved="card.saved_thumb" :missing_label="card.missing_label"
-                             :active="grid_active" :eager="index < columns * 3" :placeholder="library_placeholder" :retry="retry_epoch" />
+                             :active="grid_active" :eager="index < columns * 3" :placeholder="library_placeholder" :retry="effectiveRetryEpoch" />
           <div class="pv-library-card-title" :title="card.title">{{ card.title }}</div>
           <div class="pv-library-card-info" :title="card.partial_saved ? card.info : card.info + ' ／ ' + (card.downloaded ? '保存済み' : '未保存')">{{ card.info }}<template v-if="!card.partial_saved"> ／ {{ card.downloaded ? '保存済み' : '未保存' }}</template></div>
           <div v-if="card.count !== null" class="pv-library-card-info" :title="card.count" data-testid="library-page-bookmark-count">
@@ -187,7 +194,7 @@ export default {
                  @mousedown.right="card.disabled && $event.preventDefault()"
                  @click="openCard(card)" @keydown="onKey($event, card)">
               <pv-card-thumbnail :key="card.src" :src="imageSource(card.src)" :missing="!card.src"
-                                 :eager="index < columns * 3" :retry="retry_epoch" />
+                                 :eager="index < columns * 3" :retry="effectiveRetryEpoch" />
               <q-tooltip v-if="card.disabled">表示未対応の形式、または利用できる画像接続がありません</q-tooltip>
             </div>
             <div class="pv-bookmark-badge" :class="{'pv-bookmark-unsaved': !card.downloaded}"
@@ -233,7 +240,7 @@ export default {
                                :overlay="card.visual_src?.startsWith('data:image/png;base64,') ? card.visual_src : null"
                                :hide_original="card.hide_original"
                                :missing_label="card.missing_label" missing_icon="image_not_supported"
-                               :retry="retry_epoch" />
+                               :retry="effectiveRetryEpoch" />
             <div class="pv-card-meta">
               <div class="pv-card-title" :title="card.title">{{ card.title }}</div>
               <div class="pv-card-author" :title="card.author">{{ card.author }}</div>
@@ -266,7 +273,7 @@ export default {
         <div v-else-if="card.rank" class="pv-card-rank">{{ card.rank }}</div>
         <pv-card-thumbnail :key="card.src" :missing="!card.src"
                            :src="deferredSiblingIds?.has(card.work_id) ? undefined : imageSource(card.src)"
-                           :eager="layout !== &quot;history&quot; && index < columns * 3" :first="layout !== &quot;history&quot; && index === 0" :retry="retry_epoch" />
+                           :eager="layout !== &quot;history&quot; && index < columns * 3" :first="layout !== &quot;history&quot; && index === 0" :retry="effectiveRetryEpoch" />
         <div class="pv-card-meta">
           <div class="pv-card-title" :title="card.title">{{ card.title }}</div>
           <div class="pv-card-author" :title="card.author">{{ card.author }}</div>
@@ -323,9 +330,13 @@ export default {
   emits: ['card-action'],
   data() {
     return {columns: 6, resizeObserver: null, menuSession: null, menuSequence: 0,
+            local_retry_epoch: 0,
             ready: window.path_prefix !== undefined, deferredSiblingIds: null, coverPriorityDone: false};
   },
   computed: {
+    effectiveRetryEpoch() {
+      return (this.retry_epoch || 0) + this.local_retry_epoch;
+    },
     pendingCover() {
       if (this.layout !== 'library-author' || this.coverPriorityDone || !this.grid_active || !this.ready) return null;
       const first = this.cards[0];
@@ -389,6 +400,9 @@ export default {
     clearTimeout(this.coverTimer);
   },
   methods: {
+    retryFailedImages() {
+      if (this.grid_active) this.local_retry_epoch += 1;
+    },
     thumbnailSettled(event, failed) {
       this.thumbnails?.get(event.target.parentElement)?.settle(failed);
       if (this.pendingCover && event.target === this.$refs.grid.querySelector('img')) {

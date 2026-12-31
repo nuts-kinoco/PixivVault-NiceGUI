@@ -96,11 +96,11 @@ def mount_cards(page, paths):
                                          title:'作品 ' + (i + 1), author:'合成データ'})),
             grid_active:true, render_epoch:1, retry_epoch:0, progress_slot:'progress-slot',
         });
-        const app = Vue.createApp({render:() => Vue.h('div', [
-            Vue.h('div', {id:'progress-slot', class:'pv-image-progress-anchor pv-image-progress-row'}),
-            Vue.h('div', {class:'pv-gallery-scroll', style:'height:480px; position:relative'}, [
+        const app = Vue.createApp({render:() => Vue.h('div', {style:'height:480px; display:flex; flex-direction:column'}, [
+            Vue.h('div', {class:'pv-gallery-scroll', style:'flex:1 1 0; min-height:0; position:relative'}, [
                 Vue.h(CardGrid, {...props, class:'pv-grid', style:'grid-template-columns:repeat(4,1fr)'})
-            ])
+            ]),
+            Vue.h('div', {id:'progress-slot', class:'pv-image-progress-anchor pv-image-progress-footer'})
         ])});
         app.use(Quasar);
         app.mount('#app');
@@ -289,7 +289,9 @@ def test_card_loading_delay_success_failure_and_missing(image_page):
     after = slow.bounding_box()
     assert {k: after[k] for k in ('x', 'width', 'height')} == {k: before[k] for k in ('x', 'width', 'height')}
     banner_box = page.locator('.pv-image-progress').bounding_box()
-    assert banner_box['y'] + banner_box['height'] <= page.locator('[data-work-id="0"]').bounding_box()['y'] + 0.5
+    scroll_box = page.locator('.pv-gallery-scroll').bounding_box()
+    assert banner_box['y'] >= scroll_box['y'] + scroll_box['height'] - 0.5
+    assert banner_box['y'] + banner_box['height'] <= 480.5
     page.evaluate("props.retry_epoch++")
     expect(error.get_by_test_id('thumbnail-loading')).to_be_visible()
     resolve(page, pending, 'fail')
@@ -418,10 +420,11 @@ def test_list_progress_counts_started_requests_and_preserves_scroll(image_page):
     scroll.evaluate('node => { node.scrollTop = node.scrollHeight; }')
     expect(progress).to_have_attribute('aria-valuemax', '1')
     assert 'far' in pending
-    # O1: progress remains visible above the viewport, even at the last row.
+    # O1: progress remains visible below the viewport, even at the last row, without overlapping cards.
     box = page.locator('.pv-image-progress').bounding_box()
-    assert box['y'] >= 0
-    assert box['y'] + box['height'] == pytest.approx(scroll.bounding_box()['y'] - 8, abs=1)
+    sbox = scroll.bounding_box()
+    assert box['y'] >= sbox['y'] + sbox['height'] - 0.5
+    assert box['y'] + box['height'] <= 480.5
     page.evaluate('props.cards = props.cards.slice(0, -1)')
     take_request(page, pending, 'far').abort()
     expect(progress).to_be_hidden()

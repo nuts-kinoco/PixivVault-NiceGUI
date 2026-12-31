@@ -33,7 +33,7 @@ from .download_estimate import DownloadEstimatePanel
 PAGE_SIZE = 50
 BODY_MIN_H = 240            # 元 BODY_MIN_H: 左右カラムがこれを下回ったら詳細を自動で閉じる
 SUMMARY_BAND_H = 56         # 140 - 84
-BAND_CLOSED_H, BAND_OPEN_H = 84, 140
+BAND_CLOSED_H, BAND_OPEN_H = 68, 124
 LEFT_W, RIGHT_W = 776, 460
 TYPE_CYCLE = ("illust", "novel", "both")
 TYPE_LABELS = {"illust": "イラスト・漫画", "novel": "小説", "both": "両方"}
@@ -43,22 +43,32 @@ NEED_TARGET = "左の一覧で作者を選ぶと押せます"
 _AUTHOR_ID = re.compile(r"[1-9][0-9]{0,19}\Z")
 
 CSS = """
-.pv-ud { width:1246px; max-width:100%; margin:0 auto; flex:1 1 0; min-height:0; display:flex; flex-direction:column; gap:6px; box-sizing:border-box; padding:0; overflow:auto; }
+.pv-ud { width:1246px; max-width:100%; margin:0 auto; flex:1 1 0; min-height:0; display:flex; flex-direction:column; gap:4px; box-sizing:border-box; padding:0; overflow:auto; }
 .pv-ud * { box-sizing:border-box; }
-.pv-ud-header { flex:0 0 36px; height:36px; padding:0 4px; display:flex; flex-direction:row; align-items:center; gap:12px; flex-wrap:nowrap; }
-.pv-ud-title { font-size:19px; color:var(--pv-text); line-height:27px; }
+.pv-ud-header { flex:0 0 auto; min-height:42px; padding:0 4px; display:flex; flex-direction:row; align-items:center; justify-content:space-between; gap:6px 12px; flex-wrap:nowrap; }
+.pv-ud-header-left { display:flex; flex-direction:row; align-items:center; gap:10px; flex:0 1 auto; min-width:0; flex-wrap:wrap; }
+.pv-ud-header-right { display:flex; flex-direction:row; align-items:center; gap:8px; flex:0 0 auto; }
+.pv-ud-title { font-size:19px; color:var(--pv-text); line-height:27px; white-space:nowrap; }
 .pv-ud-sub { font-size:11px; color:var(--pv-muted); }
 .pv-ud-body { flex:1 1 0; min-height:288px; display:flex; flex-direction:row; gap:10px; width:100%; }
-.pv-ud-left { flex:0 1 776px; min-width:0; min-height:0; display:flex; flex-direction:column; gap:6px; padding:12px 16px; background:var(--pv-surface); border:1px solid var(--pv-border); border-radius:12px; }
+.pv-ud-left { flex:0 1 776px; min-width:0; min-height:0; display:flex; flex-direction:column; gap:4px; padding:4px 16px; background:var(--pv-surface); border:1px solid var(--pv-border); border-radius:12px; }
 .pv-ud-right { flex:0 1 460px; min-width:0; min-height:0; display:flex; flex-direction:column; gap:12px; }
-.pv-ud-pane { flex:1 1 0; min-height:0; display:flex; flex-direction:column; gap:6px; }
+.pv-ud-pane { flex:1 1 0; min-height:0; display:flex; flex-direction:column; gap:4px; }
 .pv-ud-moderow { display:flex; flex-direction:row; gap:4px; flex:0 0 42px; height:42px; }
+.pv-ud-header .pv-ud-moderow { flex:0 0 auto; height:42px; display:grid; grid-template-columns:1fr 1fr; gap:4px; }
 .pv-ud-mode { flex:1 1 0; height:42px; border:0; border-radius:8px; background:var(--pv-raised); color:var(--pv-text); font:inherit; font-size:14px; font-weight:500; cursor:pointer; }
+.pv-ud-header .pv-ud-mode { flex:none; padding:0 14px; white-space:nowrap; height:42px; }
 .pv-ud-mode[data-selected=true] { background:#0096FA; color:#0b0b10; }
 .pv-ud-mode[disabled] { cursor:default; }
-.pv-ud-search { width:300px; flex:0 0 42px; }
+.pv-ud-searchrow { display:flex; flex-direction:row; align-items:center; justify-content:space-between; gap:4px 8px; flex:0 0 auto; flex-wrap:wrap; }
+.pv-ud-search { width:300px; max-width:100%; flex:0 1 300px; min-width:0; }
 .pv-ud-search .q-field__control { height:42px; background:var(--pv-surface); }
 .pv-ud-search .q-field__native, .pv-ud-search .q-field__label { font-size:16px; }
+.pv-ud-searchrow .pv-ud-note { margin-left:auto; }
+@media (max-width:960px) {
+  .pv-ud-header { flex-wrap:wrap; }
+  .pv-ud-header .pv-ud-moderow { order:3; flex:1 1 100%; }
+}
 .pv-ud-idrow { display:flex; flex-direction:row; align-items:center; gap:8px; padding:8px; border-radius:8px; background:rgba(0,150,250,.10); flex:0 0 auto; }
 .pv-ud-idrow span { font-size:12px; color:var(--pv-text); flex:1 1 auto; }
 .pv-ud-tools { display:flex; flex-direction:row; align-items:center; gap:4px; flex:0 0 32px; height:32px; }
@@ -75,7 +85,9 @@ CSS = """
 .pv-ud-ibtn[data-on=true] { color:var(--pv-download-accent-text); }
 .pv-ud-ibtn:disabled { opacity:.4; cursor:default; }
 .pv-ud-note { display:flex; flex-direction:row; align-items:center; gap:2px; flex:0 0 auto; font-size:11px; line-height:17px; color:var(--pv-muted); min-height:17px; }
+.pv-ud-table { flex:1 1 0; min-height:0; display:flex; flex-direction:column; gap:0; }
 .pv-ud-thead { display:flex; flex-direction:row; align-items:center; gap:8px; padding:4px 8px; border-bottom:1px solid var(--pv-border); flex:0 0 auto; font-size:11px; color:var(--pv-muted); }
+.pv-ud-thead .pv-ud-star { height:16px; }
 .pv-ud-list { flex:1 1 0; min-height:0; overflow-y:auto; display:flex; flex-direction:column; gap:4px; }
 .pv-ud-row { display:flex; flex-direction:row; align-items:center; gap:8px; height:34px; flex:0 0 34px; padding:0 8px; border-bottom:1px solid var(--pv-border); cursor:pointer; }
 .pv-ud-list .pv-ud-row.pv-focus-ring:focus-visible { outline:var(--pv-focus-ring-outline); outline-offset:-2px; box-shadow:none; }
@@ -125,9 +137,9 @@ CSS = """
 .pv-ud-run { width:100%; height:44px; border-radius:8px; border:1px solid var(--pv-border); background:#0096FA; color:#0b0b10; font:inherit; font-size:14px; display:inline-flex; align-items:center; justify-content:center; gap:8px; cursor:pointer; padding:0; }
 .pv-ud-run .q-icon { font-size:18px; }
 .pv-ud-run:disabled { background:var(--pv-surface); color:var(--pv-muted); opacity:1 !important; cursor:default; }
-.pv-ud-band { flex:0 0 84px; height:84px; width:100%; padding:0; display:flex; flex-direction:column; gap:0; overflow:hidden; background:var(--pv-surface); border:1px solid var(--pv-border); border-radius:12px; }
+.pv-ud-band { flex:0 0 68px; height:68px; width:100%; padding:0; display:flex; flex-direction:column; gap:0; overflow:hidden; background:var(--pv-surface); border:1px solid var(--pv-border); border-radius:12px; }
 .pv-ud-band[data-open=true] { border-color:#0096FA; }
-.pv-ud-band-main { flex:1 1 0; min-height:0; padding:10px; display:flex; flex-direction:column; gap:6px; }
+.pv-ud-band-main { flex:1 1 0; min-height:0; padding:6px 10px; display:flex; flex-direction:column; gap:3px; justify-content:center; }
 .pv-ud-sumband { flex:0 0 56px; height:56px; padding:0 16px; display:flex; flex-direction:row; align-items:center; gap:8px; background:var(--pv-raised); }
 .pv-ud-sumband .cap { font-size:11.5px; color:var(--pv-muted); white-space:nowrap; }
 .pv-ud-sumbox { flex:1 1 0; min-width:0; height:32px; display:flex; flex-direction:row; align-items:center; gap:6px; padding:0 8px; background:var(--pv-surface); border:1px solid var(--pv-border); border-radius:8px; }
@@ -208,7 +220,7 @@ class UnifiedDownloadView:
         self._events: queue.SimpleQueue = queue.SimpleQueue()
         self._reload_task = None
         self.band_open = False
-        self.band_height = 84
+        self.band_height = BAND_CLOSED_H
         self.body_h = 0
         self.run_ended = None
         self.starting = False
@@ -320,19 +332,29 @@ class UnifiedDownloadView:
         with ui.column().classes("pv-ud w-full gap-0").props(
                 "data-testid=unified-download-view data-active=true data-mode=followed") as self.root:
             with ui.element("div").classes("pv-ud-header").props("data-testid=unified-header"):
-                ui.label("ダウンロード").classes("pv-ud-title")
-                ui.label("作者を選ぶか、IDを入れて実行します").classes("pv-ud-sub")
-                ui.element("div").classes("pv-ud-grow")
-                self.settings_button = secondary_button(
-                    "設定を開く", self.on_open_preferences, outline=True, testid="unified-open-settings")
-                ui.label("作品単位で選ぶ →").classes("pv-ud-sub")
-                self.details_button = ui.element("button").classes("pv-ud-tbtn pv-focus-ring").props(
-                    "type=button data-testid=unified-details-open")
-                self.details_button.props["aria-label"] = "作品単位で選ぶ（詳細）"
-                self.details_button.props["title"] = "作品単位の確認・IDから作品を確認・作者個別設定・未フォロー作者を確認"
-                with self.details_button:
-                    ui.icon("tune")
-                self.details_button.on("click", lambda _e: self.open_details())
+                with ui.element("div").classes("pv-ud-header-left"):
+                    ui.label("ダウンロード").classes("pv-ud-title")
+                    ui.label("作者を選ぶか、IDを入れて実行します").classes("pv-ud-sub")
+                with ui.element("div").classes("pv-ud-moderow"):
+                    self.mode_buttons = {}
+                    for key, label in (("followed", "フォロー中の作者"), ("bookmark", "マイブックマーク")):
+                        button = ui.element("button").classes("pv-ud-mode pv-focus-ring").props(
+                            f"type=button data-testid=unified-mode-{key} data-selected={'true' if key == 'followed' else 'false'}")
+                        with button:
+                            ui.label(label)
+                        button.on("click", lambda _e, key=key: self.set_mode(key))
+                        self.mode_buttons[key] = button
+                with ui.element("div").classes("pv-ud-header-right"):
+                    self.settings_button = secondary_button(
+                        "設定を開く", self.on_open_preferences, outline=True, testid="unified-open-settings")
+                    ui.label("作品単位で選ぶ →").classes("pv-ud-sub")
+                    self.details_button = ui.element("button").classes("pv-ud-tbtn pv-focus-ring").props(
+                        "type=button data-testid=unified-details-open")
+                    self.details_button.props["aria-label"] = "作品単位で選ぶ（詳細）"
+                    self.details_button.props["title"] = "作品単位の確認・IDから作品を確認・作者個別設定・未フォロー作者を確認"
+                    with self.details_button:
+                        ui.icon("tune")
+                    self.details_button.on("click", lambda _e: self.open_details())
             with ui.element("div").classes("pv-ud-body").props("data-testid=unified-body"):
                 self._build_left()
                 self._build_right()
@@ -353,19 +375,23 @@ class UnifiedDownloadView:
 
     def _build_left(self):
         with ui.element("div").classes("pv-ud-left").props("data-testid=unified-left") as self.left:
-            with ui.element("div").classes("pv-ud-moderow"):
-                self.mode_buttons = {}
-                for key, label in (("followed", "フォロー中の作者"), ("bookmark", "マイブックマーク")):
-                    button = ui.element("button").classes("pv-ud-mode pv-focus-ring").props(
-                        f"type=button data-testid=unified-mode-{key} data-selected={'true' if key == 'followed' else 'false'}")
-                    with button:
-                        ui.label(label)
-                    button.on("click", lambda _e, key=key: self.set_mode(key))
-                    self.mode_buttons[key] = button
             with ui.element("div").classes("pv-ud-pane").props("data-testid=unified-followed-pane") as self.followed_pane:
-                self.search_input = ui.input(label="絞り込み（数字はID指定）").props(
-                    "outlined dense clearable debounce=200 data-testid=unified-search").classes("pv-ud-search")
-                self.search_input.on_value_change(lambda e: self.set_query(e.value))
+                with ui.element("div").classes("pv-ud-searchrow"):
+                    self.search_input = ui.input(label="絞り込み（数字はID指定）").props(
+                        "outlined dense clearable debounce=200 data-testid=unified-search").classes("pv-ud-search")
+                    self.search_input.on_value_change(lambda e: self.set_query(e.value))
+                    with ui.element("div").classes("pv-ud-note"):
+                        self.count_label = ui.label("0 / 0 人").props("data-testid=unified-count")
+                        self.prev_button = ui.element("button").classes("pv-ud-ibtn pv-focus-ring").props(
+                            "type=button data-testid=unified-page-prev title=前の50人 aria-label=前の50人")
+                        with self.prev_button:
+                            ui.icon("arrow_back_ios_new")
+                        self.prev_button.on("click", lambda _e: self.go_page(-1))
+                        self.next_button = ui.element("button").classes("pv-ud-ibtn pv-focus-ring").props(
+                            "type=button data-testid=unified-page-next title=次の50人 aria-label=次の50人")
+                        with self.next_button:
+                            ui.icon("arrow_forward_ios")
+                        self.next_button.on("click", lambda _e: self.go_page(1))
                 with ui.element("div").classes("pv-ud-idrow").props("data-testid=unified-id-row") as self.id_row:
                     self.id_row_text = ui.element("span")
                     self.id_row_button = ui.element("button").classes("pv-ud-textbtn pv-focus-ring").props(
@@ -375,33 +401,22 @@ class UnifiedDownloadView:
                     self.id_row_button.on("click", lambda _e: self.pick_from_id())
                 self.id_row.set_visibility(False)
                 self._build_tools()
-                with ui.element("div").classes("pv-ud-note"):
-                    self.count_label = ui.label("0 / 0 人").props("data-testid=unified-count")
-                    self.prev_button = ui.element("button").classes("pv-ud-ibtn pv-focus-ring").props(
-                        "type=button data-testid=unified-page-prev title=前の50人 aria-label=前の50人")
-                    with self.prev_button:
-                        ui.icon("arrow_back_ios_new")
-                    self.prev_button.on("click", lambda _e: self.go_page(-1))
-                    self.next_button = ui.element("button").classes("pv-ud-ibtn pv-focus-ring").props(
-                        "type=button data-testid=unified-page-next title=次の50人 aria-label=次の50人")
-                    with self.next_button:
-                        ui.icon("arrow_forward_ios")
-                    self.next_button.on("click", lambda _e: self.go_page(1))
-                with ui.element("div").classes("pv-ud-thead").props("data-testid=unified-thead") as self.thead:
-                    self.header_check = ui.element("div").classes("pv-ud-check pv-hit28").props(
-                        "data-testid=unified-header-check data-state=empty role=checkbox tabindex=0 aria-checked=false aria-label=表示中の作者をまとめて選ぶ")
-                    self.header_check.style("cursor:pointer")
-                    self.header_check.on("click", lambda _e: self.toggle_header_check())
-                    for key in ("space", "enter"):
-                        self.header_check.on(f"keydown.{key}.prevent.stop", lambda _e: self.toggle_header_check())
-                    with self.header_check:
-                        self.header_check_icon = ui.icon("check")
-                    ui.element("div").classes("pv-ud-star")
-                    ui.label("作者名").classes("pv-ud-c-name")
-                    ui.label("ID").classes("pv-ud-c-id")
-                    ui.label("保存済み").classes("pv-ud-c-count")
-                    ui.label("最後に取得した日").classes("pv-ud-c-last")
-                self.author_list = ui.element("div").classes("pv-ud-list").props("data-testid=unified-author-list")
+                with ui.element("div").classes("pv-ud-table"):
+                    with ui.element("div").classes("pv-ud-thead").props("data-testid=unified-thead") as self.thead:
+                        self.header_check = ui.element("div").classes("pv-ud-check pv-hit28").props(
+                            "data-testid=unified-header-check data-state=empty role=checkbox tabindex=0 aria-checked=false aria-label=表示中の作者をまとめて選ぶ")
+                        self.header_check.style("cursor:pointer")
+                        self.header_check.on("click", lambda _e: self.toggle_header_check())
+                        for key in ("space", "enter"):
+                            self.header_check.on(f"keydown.{key}.prevent.stop", lambda _e: self.toggle_header_check())
+                        with self.header_check:
+                            self.header_check_icon = ui.icon("check")
+                        ui.element("div").classes("pv-ud-star")
+                        ui.label("作者名").classes("pv-ud-c-name")
+                        ui.label("ID").classes("pv-ud-c-id")
+                        ui.label("保存済み").classes("pv-ud-c-count")
+                        ui.label("最後に取得した日").classes("pv-ud-c-last")
+                    self.author_list = ui.element("div").classes("pv-ud-list").props("data-testid=unified-author-list")
             with ui.element("div").classes("pv-ud-bm").props("data-testid=unified-bookmark-pane") as self.bookmark_pane:
                 self._build_bookmark_pane()
             self.bookmark_pane.set_visibility(False)

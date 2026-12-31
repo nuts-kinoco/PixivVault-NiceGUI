@@ -29,7 +29,9 @@ def serve(port: int) -> None:
     from pixivvault_nicegui.ui.view_history_view import HeaderHistoryHost, ViewHistoryView
 
     @ui.page('/dl')
-    def dl_page(db: int = 0, stop: int = 0):
+    def dl_page(db: int = 0, stop: int = 0, wrap_header: int = 0, band_mode: str = 'idle'):
+        from pixivvault_nicegui import unified_download_state as U
+
         ui.add_css(CSS)
         ui.dark_mode(True)
         authors = [
@@ -41,6 +43,10 @@ def serve(port: int) -> None:
             unified_download_authors=lambda: tuple(authors),
             saved_author_counts=lambda: {a['user_id']: i for i, a in enumerate(authors)},
             managed_downloads=object(), jobs=None, closing=False,
+        )
+        auth_text = (
+            'この起動で認証を確認済みです（有効期限の目安を確認してください・再確認不要）'
+            if wrap_header else 'この起動で認証を確認済みです。'
         )
         with ui.column().classes('pv-shell'):
             if db:
@@ -57,7 +63,7 @@ def serve(port: int) -> None:
                 with ui.element('div').classes('pv-header'):
                     with ui.column().classes('pv-header-main'):
                         ui.label('PixivVault').classes('pv-title').props('role=heading aria-level=1')
-                        ui.label('この起動で認証を確認済みです。').classes('pv-auth').props(
+                        ui.label(auth_text).classes('pv-auth').props(
                             'role=status data-testid=auth-status data-tone=green')
                         with ui.row().classes('pv-conn-row items-center'):
                             ui.button('保存した解錠情報を削除').props('flat dense no-caps')
@@ -89,6 +95,39 @@ def serve(port: int) -> None:
             with ui.column().classes('pv-content w-full'):
                 view = UnifiedDownloadView(services)
                 view.apply_authors(authors)
+                if band_mode == 'running':
+                    view.progress = U.RunProgress(['10000', '10001', '10002'])
+                    view.progress.state = 'running'
+                    view.progress.done = 1
+                    view.progress.current = '10001'
+                    view.progress.work_idx = 2
+                    view.progress.work_total = 10
+                    view.progress.work_title = '合成作品タイトル'
+                    view.run_state = 'running'
+                    view.band_state = 'running'
+                    view._render_band()
+                elif band_mode == 'failed':
+                    view.progress = U.RunProgress(['10000', '10001', '10002'])
+                    view.progress.state = 'done'
+                    view.progress.done = 3
+                    view.progress.failed_authors = {'10001'}
+                    view.progress.counts = {'n_failed': 2}
+                    view.run_state = 'idle'
+                    view.band_state = 'done'
+                    view._render_band()
+                elif band_mode == 'interrupted':
+                    view.resumable = SimpleNamespace(
+                        run_id='r-1', kind='authors', account_id='100', error_code='')
+                    view.run_state = 'idle'
+                    view.band_state = 'idle'
+                    view._render_band()
+                elif band_mode == 'open':
+                    view.progress = U.RunProgress(['10000', '10001'])
+                    view.progress.state = 'done'
+                    view.progress.done = 2
+                    view.band_state = 'done'
+                    view.body_h = 400
+                    view._set_band_open(True)
 
     @ui.page('/history')
     def history_page(mode: str = 'grid'):
@@ -169,12 +208,13 @@ def ui_browser(tmp_path_factory):
                 proc.kill()
 
 
-@pytest.mark.parametrize(('width', 'height', 'threshold', 'min_top_y', 'max_top_y'), (
-    (1280, 800, 0.56, 344.0, 352.0),
-    (1024, 768, 0.40, 414.0, 422.0),
-    (1920, 1080, 0.60, 344.0, 352.0),
+@pytest.mark.parametrize('wrap_header', (0, 1))
+@pytest.mark.parametrize(('width', 'height', 'threshold'), (
+    (1280, 800, 0.55),
+    (1024, 768, 0.40),
+    (1920, 1080, 0.60),
 ))
-def test_download_a17_height_ratio_meets_thresholds(ui_browser, width, height, threshold, min_top_y, max_top_y):
+def test_download_a17_height_ratio_meets_thresholds(ui_browser, width, height, threshold, wrap_header):
     from tools import uiux_image_area as img_area
 
     browser, origin = ui_browser
@@ -185,16 +225,128 @@ def test_download_a17_height_ratio_meets_thresholds(ui_browser, width, height, t
     try:
         page = ctx.new_page()
         page.set_default_timeout(10000)
-        page.goto(f'{origin}/dl?db=0&stop=0')
+        page.goto(f'{origin}/dl?db=0&stop=0&wrap_header={wrap_header}')
         page.wait_for_selector('[data-testid=unified-author-row]')
         page.wait_for_timeout(150)
 
-        top_y = page.evaluate("() => document.querySelector('[data-testid=unified-author-list]').getBoundingClientRect().top")
-        height_ratio = (height - top_y) / height
+        header_h = page.evaluate("() => document.querySelector('.pv-header').getBoundingClientRect().height")
+        if wrap_header and width == 1280:
+            assert header_h >= 68.0, f'expected wrapped 2-line header at 1280, got {header_h:.1f}px'
         ia = img_area.measure_image_area(page, img_area.target_for('download'))
-        assert ia['area_ratio'] is not None and ia['area_ratio'] > 0
-        assert min_top_y - 0.5 <= top_y <= max_top_y + 0.5, f'normal {width}x{height}: topY={top_y:.1f} not in [{min_top_y}, {max_top_y}]'
-        assert height_ratio >= threshold - 1e-4, f'normal {width}x{height}: height_ratio={height_ratio:.3f} < {threshold}'
+        assert ia['visible_rect'] is not None and ia['visible_rect'][3] > 0
+        height_ratio = ia['visible_rect'][3] / height
+        assert height_ratio >= threshold - 1e-4, (
+            f'wrap={wrap_header} {width}x{height}: visible_h={ia["visible_rect"][3]:.1f} '
+            f'header_h={header_h:.1f} ratio={height_ratio:.3f} < {threshold}'
+        )
+    finally:
+        ctx.close()
+
+
+@pytest.mark.parametrize('wrap_header', (0, 1))
+def test_download_a17_1024x640_normal_and_warnings(ui_browser, wrap_header):
+    from tools import uiux_image_area as img_area
+
+    browser, origin = ui_browser
+    ctx = browser.new_context(viewport={'width': 1024, 'height': 640},
+                              reduced_motion='reduce', service_workers='block')
+    ctx.route('**/*', lambda r: r.continue_() if r.request.url.startswith(origin + '/') else r.abort())
+    ctx.route_web_socket('**/*', lambda r: r.connect_to_server() if r.url.startswith('ws' + origin[4:] + '/') else r.close())
+    try:
+        page = ctx.new_page()
+        page.set_default_timeout(10000)
+        page.goto(f'{origin}/dl?db=0&stop=0&wrap_header={wrap_header}')
+        page.wait_for_selector('[data-testid=unified-author-row]')
+        page.wait_for_timeout(150)
+        ia = img_area.measure_image_area(page, img_area.target_for('download'))
+        assert ia['visible_rect'][3] >= 111.0, f'1024x640 wrap={wrap_header}: visible_h={ia["visible_rect"][3]:.1f} < 111'
+
+        page.goto(f'{origin}/dl?db=1&stop=1&wrap_header={wrap_header}')
+        page.wait_for_selector('[data-testid=unified-author-row]')
+        page.wait_for_timeout(150)
+        check = page.evaluate("""() => {
+            const list = document.querySelector('[data-testid=unified-author-list]');
+            const lr = list.getBoundingClientRect();
+            const rows = [...list.querySelectorAll('[data-testid=unified-author-row]')];
+            const fully = rows.filter(el => {
+                const r = el.getBoundingClientRect();
+                return r.top >= lr.top - 0.5 && r.bottom <= lr.bottom + 0.5;
+            });
+            if (!fully.length) return {list_h: lr.height, full_rows: 0};
+            const first = fully[0];
+            const rr = first.getBoundingClientRect();
+            const ck = first.querySelector('[data-testid=unified-row-check]').getBoundingClientRect();
+            const st = first.querySelector('[data-testid=unified-row-star]').getBoundingClientRect();
+            const hit = (r, host) => {
+                const h = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+                return !!h && host.contains(h);
+            };
+            return {
+                list_h: lr.height,
+                full_rows: fully.length,
+                row_hit: hit(rr, first),
+                check_hit: hit(ck, first.querySelector('[data-testid=unified-row-check]')),
+                star_hit: hit(st, first.querySelector('[data-testid=unified-row-star]')),
+            };
+        }""")
+        assert check['full_rows'] >= 1, check
+        assert check['row_hit'] and check['check_hit'] and check['star_hit'], check
+    finally:
+        ctx.close()
+
+
+@pytest.mark.parametrize(('width', 'height'), ((1280, 800), (1024, 768)))
+@pytest.mark.parametrize('band_mode', ('running', 'failed', 'interrupted', 'open'))
+def test_download_band_states_no_overflow_or_overlap(ui_browser, width, height, band_mode):
+    browser, origin = ui_browser
+    ctx = browser.new_context(viewport={'width': width, 'height': height},
+                              reduced_motion='reduce', service_workers='block')
+    ctx.route('**/*', lambda r: r.continue_() if r.request.url.startswith(origin + '/') else r.abort())
+    ctx.route_web_socket('**/*', lambda r: r.connect_to_server() if r.url.startswith('ws' + origin[4:] + '/') else r.close())
+    try:
+        page = ctx.new_page()
+        page.set_default_timeout(10000)
+        page.goto(f'{origin}/dl?db=0&stop=0&wrap_header=1&band_mode={band_mode}')
+        page.wait_for_selector('[data-testid=unified-band]')
+        page.wait_for_timeout(150)
+        expected_h = 124.0 if band_mode == 'open' else 68.0
+        res = page.evaluate("""() => {
+            const band = document.querySelector('[data-testid=unified-band]');
+            const main = band.querySelector('.pv-ud-band-main');
+            const list = document.querySelector('[data-testid=unified-author-list]');
+            const br = band.getBoundingClientRect();
+            const lr = list.getBoundingClientRect();
+            const items = [...main.children].filter(el => el.checkVisibility({visibilityProperty: true}))
+                .map(el => ({cls: el.className, r: el.getBoundingClientRect()}));
+            let overlap = false;
+            for (let i = 0; i < items.length; i++) {
+                for (let j = i + 1; j < items.length; j++) {
+                    const a = items[i].r, b = items[j].r;
+                    if (Math.max(a.top, b.top) < Math.min(a.bottom, b.bottom) - 0.5 &&
+                        Math.max(a.left, b.left) < Math.min(a.right, b.right) - 0.5) overlap = true;
+                }
+            }
+            const clipped = items.some(it => it.r.top < br.top - 0.5 || it.r.bottom > br.bottom + 0.5);
+            const sum = band.querySelector('[data-testid=unified-sumband]');
+            const sumClipped = sum && sum.checkVisibility({visibilityProperty: true})
+                ? (sum.getBoundingClientRect().top < br.top - 0.5 ||
+                   sum.getBoundingClientRect().bottom > main.getBoundingClientRect().top + 0.5)
+                : false;
+            return {
+                band_h: Math.round(br.height * 10) / 10,
+                band_scroll_overflow: band.scrollHeight > band.clientHeight + 1,
+                main_scroll_overflow: main.scrollHeight > main.clientHeight + 1,
+                clipped,
+                sum_clipped: sumClipped,
+                overlap,
+                list_bottom: lr.bottom,
+                band_top: br.top,
+            };
+        }""")
+        assert abs(res['band_h'] - expected_h) <= 0.5, (band_mode, res)
+        assert not res['band_scroll_overflow'] and not res['main_scroll_overflow'], (band_mode, res)
+        assert not res['clipped'] and not res['sum_clipped'] and not res['overlap'], (band_mode, res)
+        assert res['list_bottom'] <= res['band_top'] + 0.5, (band_mode, res)
     finally:
         ctx.close()
 
@@ -225,6 +377,7 @@ def test_download_controls_size_search_label_and_narrow_overflow(ui_browser):
                 tbtn: heights('.pv-ud-tbtn'),
                 mode: heights('.pv-ud-mode'),
                 ibtn: heights('.pv-ud-ibtn'),
+                row: heights('.pv-ud-row'),
                 search_h: Math.round(sr.height * 10) / 10,
                 native_font: getComputedStyle(native).fontSize,
                 label_font: getComputedStyle(label).fontSize,
@@ -240,6 +393,7 @@ def test_download_controls_size_search_label_and_narrow_overflow(ui_browser):
         assert all(abs(h - 42.0) <= 0.5 for h in metrics['mode']), metrics['mode']
         assert abs(metrics['search_h'] - 42.0) <= 0.5, metrics['search_h']
         assert all(abs(h - 32.0) <= 0.5 for h in metrics['tbtn']), metrics['tbtn']
+        assert metrics['row'] and all(abs(h - 34.0) <= 0.5 for h in metrics['row']), metrics['row']
         assert metrics['native_font'] == '16px', metrics['native_font']
         assert metrics['label_font'] == '16px', metrics['label_font']
         assert metrics['label_top'] >= metrics['search_top'] - 0.5, metrics

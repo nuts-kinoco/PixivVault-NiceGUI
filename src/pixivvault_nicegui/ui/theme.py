@@ -211,48 +211,22 @@ body.body--light .pv-grid .pv-card-heart { color:var(--pv-fill); }
 .pv-image-skeleton-label { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
 .pv-image-waiting { display:none; }
 .pv-image-awaiting:not(:has(.q-img__image--loaded)) .pv-image-waiting { display:grid; }
-.pv-image-progress-anchor { position:sticky; inset-block-start:0; height:0; z-index:5; pointer-events:none; }
-.pv-image-progress-anchor:not(.pv-image-progress-row):has(.pv-image-progress-failed):not(:has(.pv-image-progress-track)) {
-  position:static; height:auto; width:100%; flex-shrink:0; margin-block-end:8px; pointer-events:auto;
-}
-.pv-image-progress-anchor:has(.pv-image-progress-failed):not(:has(.pv-image-progress-track)) .pv-image-progress {
-  border-radius:8px;
-}
-.pv-image-progress { width:max-content; max-width:100%; margin-inline:auto; padding:5px 10px 6px;
-  border:1px solid var(--pv-border); border-radius:0 0 8px 8px; background:var(--pv-overlay);
-  color:var(--pv-text); font-size:12px; line-height:1.45; text-align:center; }
+.pv-image-progress-anchor { position:static; flex:0 0 auto; width:100%; height:auto; margin:0; padding:0; z-index:auto; pointer-events:auto; }
+.pv-image-progress-anchor:not(:has(.pv-image-progress)) { display:none; }
+.pv-image-progress-footer { padding-block-start:4px; }
+.pv-image-progress-footer:not(:has(.pv-image-progress)) { display:none; }
+.pv-image-progress { display:flex; flex-wrap:wrap; align-items:center; justify-content:center; gap:4px 12px;
+  width:100%; max-width:100%; box-sizing:border-box; padding:5px 10px 6px;
+  border:1px solid var(--pv-border); border-radius:8px; background:var(--pv-overlay);
+  color:var(--pv-text); font-size:12px; line-height:1.45; text-align:left; }
+.pv-image-progress-loading { flex:0 1 auto; min-width:0; }
 .pv-image-progress-caption { font-variant-numeric:tabular-nums; }
 .pv-image-progress-track { height:3px; margin-block-start:3px; overflow:hidden;
   border-radius:2px; background:var(--pv-border); }
 .pv-image-progress-track > div { height:100%; background:var(--pv-primary); transform-origin:left; }
-.pv-image-progress-failed { margin-block-start:2px; }
-/* Reserve the same space for idle, loading, failure and both. The scroll
-   viewport and its scrollTop stay put, even at the first and last row. */
-.pv-image-progress-row {
-  position:static; display:grid; container:pv-feedback / inline-size; flex:none; width:100%; height:auto;
-  margin:0; padding-bottom:8px; z-index:auto; pointer-events:auto;
-}
-.pv-image-progress-row:not(:has(+ * > .pv-grid > .pv-card)) {
-  display:none;
-}
-.pv-image-progress-row::before {
-  content:""; grid-area:1/1; height:38px;
-}
-.pv-image-progress-row .pv-image-progress {
-  grid-area:1/1; align-self:end; border-radius:8px;
-}
-@container pv-feedback (min-width:720px) {
-  .pv-image-progress:has(.pv-image-progress-track):has(.pv-image-progress-failed) {
-    display:grid; column-gap:12px;
-  }
-  .pv-image-progress-failed { grid-column:2; grid-row:1/3; align-self:center; margin:0; }
-}
-@container pv-feedback (width < 720px) {
-  .pv-image-progress-row::before { height:56px; }
-}
-@container pv-feedback (width < 460px) {
-  .pv-image-progress-row::before { height:74px; }
-}
+.pv-image-progress-failed-row { display:flex; flex-wrap:wrap; align-items:center; justify-content:center; gap:4px 8px; min-width:0; max-width:100%; }
+.pv-image-progress-failed { margin:0; min-width:0; overflow-wrap:anywhere; }
+.pv-image-progress-retry { flex:none; min-height:28px; color:var(--pv-primary); font-size:12px; }
 @keyframes pv-image-glide { from { transform:translateX(-100%); } to { transform:translateX(100%); } }
 @keyframes pv-image-turn { to { transform:rotate(1turn); } }
 .pv-image-loading-status { display:grid; place-content:center; justify-items:center; gap:8px;
@@ -1309,7 +1283,7 @@ CSS += """
 CSS += """
 
 /* Navigation and the content's fixed controls. */
-.pv-shell { padding:8px; gap:4px; }
+.pv-shell { padding:4px 8px; gap:4px; }
 .pv-shell-chrome { display:contents; }
 .pv-header { align-items:center; gap:8px; }
 .pv-header-main { flex-direction:row; align-items:center; flex-wrap:wrap; gap:4px 12px; }
@@ -1388,6 +1362,7 @@ CSS += """
 }
 .pv-recommend-shelf-header { flex-wrap:nowrap; }
 .pv-recommend-shelf-header > .q-btn { flex:none; }
+.q-dialog__inner:has(> .pv-tone-b-history-card) { align-items:flex-start; }
 .q-dialog__inner > .pv-tone-b-history-card {
   width:calc(100vw - 64px); max-width:calc(100vw - 64px);
   height:auto; max-height:calc(100dvh - 64px); overflow:auto;

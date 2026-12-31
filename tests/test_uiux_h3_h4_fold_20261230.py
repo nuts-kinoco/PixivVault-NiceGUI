@@ -127,12 +127,14 @@ def test_h3_thumbnail_failure_banner_normal_flow_without_overlapping_cards(ui_pa
             grid_active: true, render_epoch: 1, retry_epoch: 0, progress_slot: 'progress-slot',
         });
         const app = Vue.createApp({
-            render: () => Vue.h('div', {style: {width: width + 'px'}}, [
-                Vue.h('div', {id: 'progress-slot', class: 'pv-image-progress-anchor pv-image-progress-row'}),
-                Vue.h('div', {class:'pv-gallery-scroll', style:'height:480px'}, [
+            render: () => Vue.h('div', {
+                style: {width: width + 'px', height: '480px', display: 'flex', flexDirection: 'column'},
+            }, [
+                Vue.h('div', {class:'pv-gallery-scroll', style:'flex:1 1 0; min-height:0'}, [
                     Vue.h(CardGrid, {...props, class:'pv-grid',
                         style:'grid-template-columns:repeat(' + (width < 720 ? 2 : 4) + ',1fr)'}),
                 ]),
+                Vue.h('div', {id: 'progress-slot', class: 'pv-image-progress-anchor pv-image-progress-footer'}),
             ]),
         });
         app.use(Quasar);
@@ -142,18 +144,29 @@ def test_h3_thumbnail_failure_banner_normal_flow_without_overlapping_cards(ui_pa
     progress_bar = page.get_by_role('progressbar', name='一覧の画像読み込み')
     failure_text = '1 件失敗。画面に取得停止の表示がないか、通信状態を確認してください。'
     slot = page.locator('#progress-slot')
+    scroll_el = page.locator('.pv-gallery-scroll')
     first_card = page.locator('[data-work-id="0"]')
 
     row1_top_initial = first_card.bounding_box()['y']
 
-    # O1: the old zero-height sticky overlay covered the first row. The slot
-    # now sits above the scroll viewport in all three states.
+    # O1 redesigned: static footer below the scroll viewport, zero reserved gap
+    # when idle, zero card overlap in all states, full text + retry button.
     def check_banner():
         expect(slot).to_have_css('position', 'static')
         box = page.locator('.pv-image-progress').bounding_box()
-        assert box['y'] >= 0
-        assert box['y'] + box['height'] == pytest.approx(row1_top_initial - 8, abs=0.5)
+        sbox = scroll_el.bounding_box()
+        assert box is not None and sbox is not None
+        assert box['y'] >= sbox['y'] + sbox['height'] - 0.5
+        assert box['y'] + box['height'] <= 480.5
         assert first_card.bounding_box()['y'] == pytest.approx(row1_top_initial, abs=0.5)
+        overlap = page.evaluate("""() => {
+            const s = document.querySelector('.pv-gallery-scroll').getBoundingClientRect();
+            const b = document.querySelector('.pv-image-progress').getBoundingClientRect();
+            return [...document.querySelectorAll('.pv-card')].map(c => c.getBoundingClientRect())
+                .filter(c => Math.max(c.top, s.top, b.top) < Math.min(c.bottom, s.bottom, b.bottom)
+                    && Math.max(c.left, s.left, b.left) < Math.min(c.right, s.right, b.right)).length;
+        }""")
+        assert overlap == 0
 
     expect(progress_bar).to_be_visible()
     check_banner()
@@ -163,32 +176,35 @@ def test_h3_thumbnail_failure_banner_normal_flow_without_overlapping_cards(ui_pa
     expect(progress_bar).to_be_visible()
     check_banner()
 
-    # After loading finishes with a remaining failure, the failure notice uses normal flow.
+    # After loading finishes with a remaining failure, the failure notice stays in the footer with retry.
     _resolve(page, pending, 'slow', 200)
     expect(progress_bar).to_be_hidden()
     expect(page.get_by_text(failure_text)).to_be_visible()
-    assert page.locator('.pv-image-progress button').count() == 0
+    retry_btn = page.get_by_test_id('thumbnail-retry')
+    expect(retry_btn).to_be_visible()
     check_banner()
 
     done_metrics = page.evaluate("""() => {
         const scroll = document.querySelector('.pv-gallery-scroll');
+        const sr = scroll.getBoundingClientRect();
         const slot = document.querySelector('#progress-slot');
         const banner = document.querySelector('.pv-image-progress');
-        const row1Tops = ['0', '1', '2', '3'].map(
-            id => document.querySelector(`[data-work-id="${id}"]`).getBoundingClientRect().top
-        );
+        const fail = banner.querySelector('.pv-image-progress-failed');
+        const br = banner.getBoundingClientRect();
+        const fr = fail.getBoundingClientRect();
         const cs = getComputedStyle(slot);
         return {
             position: cs.position,
             slotHeight: slot.getBoundingClientRect().height,
-            bannerBottom: banner.getBoundingClientRect().bottom,
-            row1MinTop: Math.min(...row1Tops),
-            scrollTopBefore: scroll.scrollTop,
+            bannerTop: br.top,
+            scrollBottom: sr.bottom,
+            textClipped: fail.scrollWidth > fail.clientWidth + 1 || fr.right > br.right + 0.5 || fr.bottom > br.bottom + 0.5,
         };
     }""")
     assert done_metrics['position'] == 'static', done_metrics
     assert done_metrics['slotHeight'] > 0, done_metrics
-    assert done_metrics['bannerBottom'] <= done_metrics['row1MinTop'] + 0.5, done_metrics
+    assert done_metrics['bannerTop'] >= done_metrics['scrollBottom'] - 0.5, done_metrics
+    assert not done_metrics['textClipped'], done_metrics
 
     # Scrolling only moves the grid, never the notice.
     after_scroll = page.evaluate("""() => {
@@ -196,11 +212,19 @@ def test_h3_thumbnail_failure_banner_normal_flow_without_overlapping_cards(ui_pa
         scroll.scrollTop = 120;
         const sr = scroll.getBoundingClientRect();
         const br = document.querySelector('.pv-image-progress').getBoundingClientRect();
-        return {scrolled: scroll.scrollTop, scrollTop: sr.top, bannerTop: br.top, bannerBottom: br.bottom};
+        return {scrolled: scroll.scrollTop, scrollBottom: sr.bottom, bannerTop: br.top, bannerBottom: br.bottom};
     }""")
     assert after_scroll['scrolled'] == 120
-    assert 0 <= after_scroll['bannerTop'] < after_scroll['scrollTop'], after_scroll
-    assert after_scroll['bannerBottom'] == pytest.approx(after_scroll['scrollTop'] - 8, abs=0.5)
+    assert after_scroll['bannerTop'] >= after_scroll['scrollBottom'] - 0.5, after_scroll
+    assert after_scroll['bannerBottom'] <= 480.5, after_scroll
+
+    # Retry succeeds and clears the footer back to 0px height.
+    retry_btn.click()
+    expect(page.get_by_text(failure_text)).to_be_hidden()
+    _resolve(page, pending, 'fail', 200)
+    expect(page.locator('.pv-image-progress')).to_be_hidden()
+    expect(slot).to_be_hidden()
+    assert slot.evaluate('el => el.getBoundingClientRect().height') == 0
 
 
 def _build_metadata_automation_fixture(monkeypatch):
