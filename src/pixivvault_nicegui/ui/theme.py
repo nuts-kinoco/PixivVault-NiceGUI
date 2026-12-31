@@ -1333,6 +1333,7 @@ CSS += """
   border:1px solid var(--pv-border); border-radius:6px; min-height:28px; padding-inline:8px; color:var(--pv-text); }
 .pv-manual-toolbar > summary::-webkit-details-marker { display:none; }
 .pv-manual-toolbar[open] > summary > .pv-expand-label, .pv-manual-toolbar:not([open]) > summary > .pv-collapse-label { display:none; }
+.pv-manual-toolbar:not([open]) > .pv-manual-panel { display:none; }
 .pv-manual-panel { min-width:0; max-height:min(30dvh, 240px); overflow:auto; scrollbar-gutter:stable;
   padding:4px 6px; gap:4px 8px; align-items:center; }
 .pv-manual-panel [data-testid=bookmark-filter-toggle].q-btn {
@@ -1364,7 +1365,7 @@ CSS += """
 .q-dialog__inner:has(> .pv-tone-b-history-card) { align-items:flex-start; }
 .q-dialog__inner > .pv-tone-b-history-card {
   width:calc(100vw - 64px); max-width:calc(100vw - 64px);
-  height:auto; max-height:calc(100dvh - 64px); overflow:auto;
+  height:auto; max-height:calc(100dvh - 64px); overflow:auto; scroll-padding-block:6px;
 }
 .pv-tone-b-history-card > .pv-tone-b-history-list { height:auto; flex:0 1 auto; min-height:0; }
 .pv-bookmark-badge { font-size:11px; }

@@ -40,5 +40,14 @@
 | **L-6** | Low | 記録のみ | 「ダウンロード」の青枠書類アイコンボタンとチェックボックス風アクションボタンの役割が分かりにくく、640×400 でソート順 `↓` が次行へ孤立折り返しする。 | `contact_tabs_1280x800_dark.png` `[R1C1]`、`contact_tabs_1280x800_light.png` `[R1C1]`、`contact_zoom200_640x400.png` `[R1C1]` | `REPORT.md` からの記録のみ。 |
 | **L-7** | Low | 記録のみ | 「設定」「マイブックマーク」の 1 文字孤立改行、および「失敗リスト」操作ボタン列（枠なしグレー文字）の有効／無効判別性。 | `contact_dialogs_1280x800_dark.png` `[R2C1]`/`[R2C2]`、`contact_tabs_1280x800_dark.png` `[R1C3]`/`[R2C4]` | `REPORT.md` からの記録のみ。 |
 
+## 640×400 全タブ調査（`S:\Work\PV\neon-a17-20261231\REPORT-MEASURE-3.md`）の未修正・記録項目
+
+以下は `S:\Work\PV\neon-a17-20261231\REPORT-MEASURE-3.md`（対象版: `e022e55bbc80c75870f56dc882fae9ef78fdc074`、2026-12-31 実施）の固定 `640×400` 全タブ調査で検出された項目のうち、直さず記録する 2 件である。
+
+| ID | 重要度 | 扱い | 内容 | 該当箇所・画像名 | 理由・備考 |
+|---|---|---|---|---|---|
+| **M3-1** | Low | 直さず記録 | 640×400 の「カスタムランキング」で操作行が内部コンテナで横に 22px 流れる（`.pv-tone-toolbar`: `scrollWidth=646 / clientWidth=624`、タグ入力行内 `.row.no-wrap`: `scrollWidth=67 / clientWidth=45`。`document` 全体の横スクロールは `640/640` でなし）。 | カスタムランキング（`src/pixivvault_nicegui/ui/theme.py` `.pv-personal-ranking > .pv-tone-toolbar`・`.pv-personal-tag-entry > .row`） | 全操作に到達可能（重なり 0・届かない操作 0）。起点（`source-0c2b`）から同じ CSS（`flex-wrap:nowrap; overflow-x:auto;`）であり今回の直し由来ではないため直さず記録。 |
+| **M3-2** | Low | 直さず記録 | 640×400 の「ライブラリ（作品）」で見出し `[data-testid="library-detail-heading"]`（`.pv-library-detail-title`）が 2 行で切れる（`scrollWidth=216 / clientWidth=216`、`scrollHeight=49 / clientHeight=33`）。 | ライブラリ（作品）（`src/pixivvault_nicegui/ui/theme.py` `.pv-library-detail-title`、`src/pixivvault_nicegui/ui/library_view.py` `self.detail_title`） | 全文は `title` 属性（`self.detail_title.props['title']`）で読める。起点（`source-0c2b`）から同じ CSS（`-webkit-line-clamp:2; overflow:hidden;`）であり今回の直し由来ではないため直さず記録。 |
+
 ## 補足
 - 本台帳の A1・A3・A8・A13 はいずれも 2026-12-30 実機一巡（`REPORT.md`）で「致命的破綻（不可読 `<3.0:1`・横スクロール・文字切れ・キーボード不可）0 件」と確認された範囲内の項目である。

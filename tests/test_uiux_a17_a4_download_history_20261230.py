@@ -135,10 +135,10 @@ def serve(port: int) -> None:
                     view._set_band_open(True)
 
     @ui.page('/history')
-    def history_page(mode: str = 'grid'):
+    def history_page(mode: str = 'grid', count: int = 34, media: str = 'none', extra_error: int = 0):
         ui.add_css(CSS)
         ui.dark_mode(True)
-        artworks = tuple(Artwork(str(900000001 + n), f'試験作品 {n + 1}', '試験作者') for n in range(34))
+        artworks = tuple(Artwork(str(900000001 + n), f'試験作品 {n + 1}', '試験作者') for n in range(count))
         rows = [
             dict(work_id=a.work_id, title=a.title, author_name=a.author,
                  open_count=1, last_opened_at='2026-12-30T10:00:00+00:00', thumbnail_url=None)
@@ -152,7 +152,9 @@ def serve(port: int) -> None:
                 return list(rows)
 
         class NoMedia:
-            def url(self, *args):
+            def url(self, wid, *_args):
+                if media == 'route':
+                    return f'/media/history-{wid}'
                 raise KeyError('media intentionally unavailable')
 
         storage = Storage()
@@ -161,8 +163,15 @@ def serve(port: int) -> None:
             shell = SimpleNamespace(services=services, content=root, closed=False)
             view = ViewHistoryView(HeaderHistoryHost(shell, storage), storage)
             ui.button('閲覧履歴', on_click=view.open).props('data-testid=view-history-open')
+            if media == 'route':
+                ui.button('retry', on_click=view.grid.retry_failed_images).props('data-testid=test-retry-thumbs')
         view.mode = mode
         view._sync_layout_button()
+        if extra_error:
+            view.error = '作品を開けませんでした。画面に取得停止の表示がないか、通信状態を確認してください。'
+            with view._open_actions:
+                ui.button('再試行').props('outline data-testid=history-open-retry')
+            view._open_actions.set_visibility(True)
 
     ui.run(host='127.0.0.1', port=port, show=False, reload=False, favicon='data:,')
 
@@ -617,6 +626,207 @@ def test_view_history_a4_list_separated_and_last_row_clickable(ui_browser, mode,
         assert res['last_top'] >= res['body_top'] - 0.5 and res['last_bottom'] <= res['body_bottom'] + 0.5, res
         assert res['ext_inside'] and res['last_clickable'] and res['ext_clickable'], res
         assert 'Pixiv' in res['ext_text'], res
+    finally:
+        ctx.close()
+
+
+@pytest.mark.parametrize(('width', 'height'), ((640, 400), (1024, 640), (1280, 800)))
+@pytest.mark.parametrize(('count', 'extra_error'), ((34, 0), (60, 1)))
+def test_view_history_delete_controls_reachable_and_not_leaking_when_closed(ui_browser, width, height, count, extra_error):
+    """閲覧履歴の削除確認入力欄と全件削除ボタン:
+    - 折りたたみ閉時はカード外にゴースト矩形を残さない
+    - 展開後は 640x400 / 1024x640 / 1280x800 でスクロール到達・elementFromPoint 一致・Tab 到達
+    - 入力欄とボタンの寸法を縮めていないこと
+    """
+    browser, origin = ui_browser
+    ctx = browser.new_context(viewport={'width': width, 'height': height},
+                              reduced_motion='reduce', service_workers='block')
+    ctx.route('**/*', lambda r: r.continue_() if r.request.url.startswith(origin + '/') else r.abort())
+    ctx.route_web_socket('**/*', lambda r: r.connect_to_server() if r.url.startswith('ws' + origin[4:] + '/') else r.close())
+    try:
+        page = ctx.new_page()
+        page.set_default_timeout(10000)
+        page.goto(f'{origin}/history?mode=grid&count={count}&extra_error={extra_error}')
+        page.get_by_test_id('view-history-open').click()
+        page.wait_for_selector('[data-testid=toolbar-toggle-view-history]')
+        page.wait_for_timeout(250)
+
+        closed = page.evaluate("""() => {
+            const d = document.querySelector('[data-testid=toolbar-view-history]');
+            const p = document.querySelector('[data-testid=toolbar-controls-view-history]');
+            const c = document.querySelector('[data-testid=view-history-confirm]');
+            const clr = document.querySelector('[data-testid=view-history-clear]');
+            const box = el => {
+                const r = el.getBoundingClientRect();
+                return {
+                    w: Math.round(r.width * 10) / 10,
+                    h: Math.round(r.height * 10) / 10,
+                    t: Math.round(r.top * 10) / 10,
+                    b: Math.round(r.bottom * 10) / 10,
+                    offsetParent: el.offsetParent !== null,
+                    vis: el.checkVisibility({visibilityProperty: true, contentVisibilityAuto: true}),
+                };
+            };
+            return {
+                open: d.open,
+                panel: box(p),
+                confirm: box(c),
+                clear: box(clr),
+            };
+        }""")
+        assert closed['open'] is False, closed
+        for key in ('panel', 'confirm', 'clear'):
+            assert closed[key]['w'] == 0 and closed[key]['h'] == 0, (key, closed)
+            assert closed[key]['offsetParent'] is False, (key, closed)
+            assert closed[key]['vis'] is False, (key, closed)
+
+        toggle = page.locator('[data-testid=toolbar-toggle-view-history]')
+        toggle.scroll_into_view_if_needed()
+        toggle.click()
+        page.wait_for_timeout(200)
+
+        # Scroll reachability and elementFromPoint for both confirm input and clear button.
+        scroll_res = page.evaluate("""() => {
+            const card = document.querySelector('.pv-tone-b-history-card');
+            const c = document.querySelector('[data-testid=view-history-confirm]');
+            const clr = document.querySelector('[data-testid=view-history-clear]');
+            const check = el => {
+                card.scrollTop = 0;
+                el.scrollIntoView({block: 'center', inline: 'nearest'});
+                const cr = card.getBoundingClientRect();
+                const r = el.getBoundingClientRect();
+                const hit = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+                return {
+                    w: Math.round(r.width * 10) / 10,
+                    h: Math.round(r.height * 10) / 10,
+                    top: Math.round(r.top * 10) / 10,
+                    bottom: Math.round(r.bottom * 10) / 10,
+                    inViewport: r.top >= -0.5 && r.bottom <= window.innerHeight + 0.5
+                        && r.left >= -0.5 && r.right <= window.innerWidth + 0.5,
+                    inCard: r.top >= cr.top - 0.5 && r.bottom <= cr.bottom + 0.5,
+                    hitSelf: !!hit && (el === hit || el.contains(hit)),
+                    hitDesc: hit ? (hit.getAttribute('data-testid') || hit.className || hit.tagName) : null,
+                };
+            };
+            return {
+                confirm: check(c),
+                clear: check(clr),
+            };
+        }""")
+        assert scroll_res['confirm']['inViewport'] and scroll_res['confirm']['inCard'], scroll_res
+        assert scroll_res['confirm']['hitSelf'], scroll_res
+        assert scroll_res['confirm']['h'] >= 36.0, scroll_res
+        assert scroll_res['clear']['inViewport'] and scroll_res['clear']['inCard'], scroll_res
+        assert scroll_res['clear']['hitSelf'], scroll_res
+        assert scroll_res['clear']['h'] >= 28.0, scroll_res
+
+        # Tab reachability: summary -> confirm -> (after typing count) -> clear.
+        toggle.focus()
+        page.keyboard.press('Tab')
+        page.wait_for_timeout(100)
+        tab_confirm = page.evaluate("""() => {
+            const c = document.querySelector('[data-testid=view-history-confirm]');
+            const r = c.getBoundingClientRect();
+            const hit = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+            return {
+                focused: document.activeElement === c,
+                inViewport: r.top >= -0.5 && r.bottom <= window.innerHeight + 0.5,
+                hitSelf: !!hit && (c === hit || c.contains(hit)),
+            };
+        }""")
+        assert tab_confirm['focused'] and tab_confirm['inViewport'] and tab_confirm['hitSelf'], tab_confirm
+
+        page.keyboard.type(str(count))
+        page.wait_for_function(
+            "() => !document.querySelector('[data-testid=view-history-clear]').disabled"
+        )
+        page.keyboard.press('Tab')
+        page.wait_for_timeout(100)
+        tab_clear = page.evaluate("""() => {
+            const clr = document.querySelector('[data-testid=view-history-clear]');
+            const r = clr.getBoundingClientRect();
+            const hit = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+            return {
+                focused: document.activeElement === clr,
+                disabled: clr.disabled,
+                inViewport: r.top >= -0.5 && r.bottom <= window.innerHeight + 0.5,
+                hitSelf: !!hit && (clr === hit || clr.contains(hit)),
+            };
+        }""")
+        assert tab_clear['focused'] and not tab_clear['disabled'], tab_clear
+        assert tab_clear['inViewport'] and tab_clear['hitSelf'], tab_clear
+    finally:
+        ctx.close()
+
+
+@pytest.mark.parametrize(('width', 'height'), ((640, 400), (1024, 640), (1280, 800)))
+def test_view_history_failure_banner_keeps_card_y_within_2px(ui_browser, width, height):
+    """実 ViewHistoryView ダイアログで失敗表示の出入り時に履歴カードの Y 差が 2px 以内に保たれること。"""
+    browser, origin = ui_browser
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160">'
+        '<rect width="160" height="160" fill="#30658b"/></svg>'
+    )
+    fail_once = {'active': True}
+
+    ctx = browser.new_context(viewport={'width': width, 'height': height},
+                              reduced_motion='reduce', service_workers='block')
+
+    def handle_route(r):
+        url = r.request.url
+        if not url.startswith(origin + '/'):
+            r.abort()
+            return
+        if '/media/history-' in url:
+            if fail_once['active'] and url.endswith('/media/history-900000001'):
+                r.fulfill(status=503, content_type='text/plain', body='')
+            else:
+                r.fulfill(status=200, content_type='image/svg+xml',
+                          headers={'Cache-Control': 'no-store'}, body=svg)
+            return
+        r.continue_()
+
+    ctx.route('**/*', handle_route)
+    ctx.route_web_socket('**/*', lambda r: r.connect_to_server() if r.url.startswith('ws' + origin[4:] + '/') else r.close())
+    try:
+        page = ctx.new_page()
+        page.set_default_timeout(10000)
+        page.goto(f'{origin}/history?mode=grid&count=34&media=route')
+        page.get_by_test_id('view-history-open').click()
+        page.wait_for_selector('[data-testid=view-history-row]')
+        page.wait_for_selector('.pv-image-progress-failed')
+        page.wait_for_function("""() => {
+            const card = document.querySelector('.pv-tone-b-history-card');
+            return card && getComputedStyle(card).transform === 'none'
+                && Math.abs(card.getBoundingClientRect().top - 24) < 0.5;
+        }""")
+        page.wait_for_timeout(100)
+
+        failed_state = page.evaluate("""() => {
+            const first = document.querySelector('[data-testid=view-history-row]');
+            const slot = document.querySelector('.pv-tone-b-history-card .pv-image-progress-footer');
+            return {
+                cardY: first.getBoundingClientRect().top,
+                slotH: slot ? slot.getBoundingClientRect().height : 0,
+            };
+        }""")
+        assert failed_state['slotH'] > 0, failed_state
+
+        fail_once['active'] = False
+        page.evaluate("() => document.querySelector('[data-testid=test-retry-thumbs]').click()")
+        page.wait_for_function("() => !document.querySelector('.pv-image-progress-failed')")
+        page.wait_for_timeout(150)
+
+        recovered_state = page.evaluate("""() => {
+            const first = document.querySelector('[data-testid=view-history-row]');
+            const slot = document.querySelector('.pv-tone-b-history-card .pv-image-progress-footer');
+            return {
+                cardY: first.getBoundingClientRect().top,
+                slotH: slot ? slot.getBoundingClientRect().height : 0,
+            };
+        }""")
+        assert recovered_state['slotH'] == 0, recovered_state
+        assert abs(recovered_state['cardY'] - failed_state['cardY']) <= 2.0, (failed_state, recovered_state)
     finally:
         ctx.close()
 
