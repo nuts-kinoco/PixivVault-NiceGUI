@@ -83,9 +83,10 @@ async def test_duplicate_size_controls_match_original_icons_and_order():
     try:
         with client:
             view = DuplicateView(StubSource())
-            assert list(view.size_buttons) == ['small', 'medium', 'large']
+            # F4 M-4 unifies duplicate controls with the adopted large/medium/small order.
+            assert list(view.size_buttons) == ['large', 'medium', 'small']
             assert [view.size_buttons[size]._props.get('icon') for size in view.size_buttons] == [
-                'grid_3x3', 'grid_view', 'crop_square']
+                'crop_square', 'grid_view', 'grid_3x3']
             view.close()
     finally:
         client.delete()

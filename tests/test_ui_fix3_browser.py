@@ -214,8 +214,21 @@ def test_download_controls_fit_at_effective_200_percent_width(browser_page):
     author.wait_for(state='visible')
     left = page.get_by_test_id('unified-left')
     assert left.evaluate('el => el.scrollWidth <= el.clientWidth'), 'author tools overflow their panel'
+    # The owner-approved execution panel is initially collapsed at every width.
+    toggle = page.get_by_test_id('unified-panel-toggle')
+    panel = page.get_by_test_id('unified-right')
+    expect(toggle).to_have_attribute('aria-expanded', 'false')
+    expect(panel).to_be_hidden()
+    toggle.press('Enter')
+    expect(toggle).to_have_attribute('aria-expanded', 'true')
+    expect(page.get_by_test_id('unified-panel-close')).to_be_focused()
+    expect(panel).to_be_visible()
+    assert panel.evaluate('el => el.scrollWidth <= el.clientWidth'), 'execution tools overflow their panel'
     page.get_by_test_id('unified-run').scroll_into_view_if_needed()
     expect(page.get_by_test_id('unified-run')).to_be_in_viewport()
+    page.keyboard.press('Escape')
+    expect(toggle).to_be_focused()
+    expect(panel).to_be_hidden()
 
 
 def test_queue_delete_hit_area_at_effective_200_percent_width(browser_page):
