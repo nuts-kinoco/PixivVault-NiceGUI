@@ -1111,7 +1111,7 @@ class ManagedGenerations:
     def _mark_file(self, jid):
         return self.root / (_MARK_FILE % jid)
 
-    def assert_consistent(self, loaded, *, folders=None):
+    def assert_consistent(self, loaded, *, folders=None, _retry_moved_mark=True):
         """Validate committed generations and their continuous journal chain.
 
         Partial rollback of an index, head, journal or mark, including loss of
@@ -1301,8 +1301,20 @@ class ManagedGenerations:
         elif records is not None and (records != seq or mark['records'] != seq):
             # A concurrent writer may have advanced the mark since it was read.
             latest = json.loads(_read_shared(mpath, 4096), object_pairs_hook=_json_unique)
-            if latest != mark:
-                raise ValueError()  # retry against a fresh coherent snapshot
+            if latest != mark and _retry_moved_mark and not folding and pending is None:
+                # The reader saw a moving publication, not a stable matching
+                # snapshot. Try the existing writer fence without waiting and
+                # repeat the complete validation once while writers are excluded.
+                # A changed index, invalid receipt, chain, floor, head, or mark
+                # still fails the original checks. Never accept the new mark alone.
+                try:
+                    with writer_fence(self.root, blocking=False):
+                        self.assert_consistent(loaded, _retry_moved_mark=False)
+                except ManagedDownloadError as error:
+                    if str(error) == 'managed root writer fence busy':
+                        raise ValueError() from None
+                    raise
+                return
             raise ValueError()
         for entry in entries:
             if cached:
