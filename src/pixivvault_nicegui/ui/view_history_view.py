@@ -442,6 +442,7 @@ class ViewHistoryView:
                 with secondary_button('', lambda _, w=wid: self.open_work(w),
                                       testid='view-history-row-open').props('align=left').classes('pv-tone-b-history-title') as opener:
                     opener.props['data-work-id'] = wid
+                    opener.props['aria-label'] = '作品詳細を開く：' + str(row['title'])
                     with ui.column().classes('gap-0 min-w-0'):
                         title = ui.label().classes('pv-tone-b-history-title-text')
                         author = ui.label().classes('pv-tone-b-history-title-text pv-subtitle')

@@ -145,7 +145,7 @@ class AutomationDialog:
         with button:
             self.badge = ui.badge('').props('floating color=negative aria-hidden=true')
             self.badge.set_visibility(False)
-        self.tooltip = control_tooltip(button, '自動処理')
+        self.tooltip = control_tooltip(button, '自動処理…')
         self.timer = ui.timer(1, self.tick, immediate=False)
 
     def build_status(self):

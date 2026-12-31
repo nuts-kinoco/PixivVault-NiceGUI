@@ -219,7 +219,7 @@ class DemoShell:
                         automation = ui.button(icon='autorenew', color=None,
                                                on_click=lambda: self.automation.open()).classes(
                             'pv-hbtn pv-hit28').props(
-                            'flat round data-testid=automation-open aria-haspopup=dialog aria-label=自動処理')
+                            'flat round data-testid=automation-open aria-haspopup=dialog aria-label=自動処理…')
                         self.automation = AutomationDialog(self, automation, settings)
                         self.automation.build_status()
                 if self.auth_label is not None:

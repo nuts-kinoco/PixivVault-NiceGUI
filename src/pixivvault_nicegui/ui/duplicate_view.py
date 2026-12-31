@@ -90,7 +90,7 @@ class DuplicateView:
                 self.scan_button=primary_button('スキャンして更新',on_click=self.scan,icon='refresh',testid='duplicate-scan')
                 self.scan_button.props('aria-label=スキャンして更新')
                 self.trash_button=ui.button('ごみ箱',on_click=self.open_trash).props('flat dense no-caps data-testid=duplicate-trash')
-                self.size_buttons=size_buttons(self.change_thumb_size, prefix='duplicate', small_first=True)
+                self.size_buttons=size_buttons(self.change_thumb_size, prefix='duplicate', small_first=False)
                 update_size_buttons(self.size_buttons,self.thumb_size)
                 self.low_button=ui.button('画質の低い方を一括で選ぶ',on_click=self.select_low).props('flat dense no-caps data-testid=duplicate-bulk-low')
             _, _, dedup_options = manual_toolbar(tools, 'dedup', (), title='注意事項')
