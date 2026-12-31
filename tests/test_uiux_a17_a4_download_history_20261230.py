@@ -79,6 +79,11 @@ def serve(port: int) -> None:
                         for ic in ('history', 'visibility', 'folder', 'light_mode', 'public', 'settings', 'autorenew'):
                             ui.button(icon=ic, color=None).classes('pv-hbtn').props('flat round')
                 with ui.element('div').classes('pv-nav-region'):
+                    with ui.element('button').classes('pv-nav-toggle pv-hit28 pv-focus-ring').props(
+                            'type=button aria-expanded=false data-testid=nav-toggle'):
+                        ui.label('ダウンロード')
+                        ui.label('画面一覧を開く').props('data-nav-action')
+                        ui.icon('expand_more')
                     with ui.element('nav').classes('pv-nav'):
                         tabs = (
                             ('download', 'ダウンロード'), ('queue', 'キュー'), ('failed', '失敗リスト'),
@@ -411,6 +416,110 @@ def test_download_controls_size_search_label_and_narrow_overflow(ui_browser):
         }""")
         assert not overflow['doc_overflow'], overflow
         assert not overflow['left_overflow'], overflow
+    finally:
+        ctx.close()
+
+
+def test_download_640x400_no_overlap_and_all_controls_reachable(ui_browser):
+    """640x400 ダウンロードタブ(作者一覧)で左ペインはみ出し・重なり 0、先頭行含む全操作へスクロール到達。"""
+    browser, origin = ui_browser
+    ctx = browser.new_context(viewport={'width': 640, 'height': 400},
+                              reduced_motion='reduce', service_workers='block')
+    ctx.route('**/*', lambda r: r.continue_() if r.request.url.startswith(origin + '/') else r.abort())
+    ctx.route_web_socket('**/*', lambda r: r.connect_to_server() if r.url.startswith('ws' + origin[4:] + '/') else r.close())
+    try:
+        page = ctx.new_page()
+        page.set_default_timeout(10000)
+        page.goto(f'{origin}/dl?db=0&stop=0')
+        page.wait_for_selector('[data-testid=unified-author-row]')
+        page.wait_for_timeout(150)
+
+        layout = page.evaluate("""() => {
+            const rect = el => el.getBoundingClientRect();
+            const overlapH = (a, b) => {
+                const w = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
+                const h = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+                return w > 0.5 ? h : 0;
+            };
+            const left = document.querySelector('[data-testid=unified-left]');
+            const right = document.querySelector('[data-testid=unified-right]');
+            const card = document.querySelector('[data-testid=unified-target-card]');
+            const table = document.querySelector('.pv-ud-table');
+            const thead = document.querySelector('[data-testid=unified-thead]');
+            const list = document.querySelector('[data-testid=unified-author-list]');
+            const firstRow = document.querySelector('[data-testid=unified-author-row]');
+            const ud = document.querySelector('[data-testid=unified-download-view]');
+            return {
+                doc_overflow_x: document.documentElement.scrollWidth > window.innerWidth + 1,
+                ud_overflow_x: ud.scrollWidth > ud.clientWidth + 1,
+                left_overflow_x: left.scrollWidth > left.clientWidth + 1,
+                right_overflow_x: right.scrollWidth > right.clientWidth + 1,
+                list_overflow_x: list.scrollWidth > list.clientWidth + 1,
+                left_client_h: left.clientHeight,
+                left_scroll_h: left.scrollHeight,
+                table_h: table ? Math.round(rect(table).height * 10) / 10 : null,
+                overlap_left_right: Math.round(overlapH(rect(left), rect(right)) * 10) / 10,
+                overlap_thead_card: Math.round(overlapH(rect(thead), rect(card)) * 10) / 10,
+                overlap_first_row_card: Math.round(overlapH(rect(firstRow), rect(card)) * 10) / 10,
+                overlap_list_card: Math.round(overlapH(rect(list), rect(card)) * 10) / 10,
+            };
+        }""")
+        assert not layout['doc_overflow_x'], layout
+        assert not layout['ud_overflow_x'] and not layout['left_overflow_x'], layout
+        assert not layout['right_overflow_x'] and not layout['list_overflow_x'], layout
+        assert layout['left_scroll_h'] <= layout['left_client_h'] + 1, layout
+        assert layout['table_h'] is not None and layout['table_h'] >= 130.0, layout
+        assert layout['overlap_left_right'] == 0, layout
+        assert layout['overlap_thead_card'] == 0, layout
+        assert layout['overlap_first_row_card'] == 0, layout
+        assert layout['overlap_list_card'] == 0, layout
+
+        hits = page.evaluate("""() => {
+            const targets = [
+                ['mode-followed', '[data-testid=unified-mode-followed]'],
+                ['mode-bookmark', '[data-testid=unified-mode-bookmark]'],
+                ['search', '[data-testid=unified-search]'],
+                ['count', '[data-testid=unified-count]'],
+                ['page-prev', '[data-testid=unified-page-prev]'],
+                ['page-next', '[data-testid=unified-page-next]'],
+                ['select-all', '[data-testid=unified-select-all]'],
+                ['deselect-all', '[data-testid=unified-deselect-all]'],
+                ['star-only', '[data-testid=unified-star-only]'],
+                ['sort', '[data-testid=unified-sort]'],
+                ['sort-asc', '[data-testid=unified-sort-asc]'],
+                ['sort-desc', '[data-testid=unified-sort-desc]'],
+                ['header-check', '[data-testid=unified-header-check]'],
+                ['first-row', '[data-testid=unified-author-row]'],
+                ['first-row-check', '[data-testid=unified-author-row] [data-testid=unified-row-check]'],
+                ['first-row-star', '[data-testid=unified-author-row] [data-testid=unified-row-star]'],
+                ['target-card', '[data-testid=unified-target-card]'],
+                ['run', '[data-testid=unified-run]'],
+                ['band', '[data-testid=unified-band]'],
+            ];
+            const out = {};
+            for (const [name, sel] of targets) {
+                const el = document.querySelector(sel);
+                if (!el) { out[name] = {missing: true}; continue; }
+                el.scrollIntoView({block: 'center', inline: 'nearest'});
+                const r = el.getBoundingClientRect();
+                const cx = (r.left + r.right) / 2;
+                const cy = (r.top + r.bottom) / 2;
+                const hit = document.elementFromPoint(cx, cy);
+                const inViewport = r.top >= -0.5 && r.bottom <= window.innerHeight + 0.5
+                    && r.left >= -0.5 && r.right <= window.innerWidth + 0.5;
+                const hitSelf = !!hit && (el === hit || el.contains(hit));
+                out[name] = {
+                    inViewport,
+                    hitSelf,
+                    hitDesc: hit ? (hit.getAttribute('data-testid') || hit.className || hit.tagName) : null,
+                };
+            }
+            return out;
+        }""")
+        for name, info in hits.items():
+            assert not info.get('missing'), (name, info)
+            assert info['inViewport'], (name, info)
+            assert info['hitSelf'], (name, info)
     finally:
         ctx.close()
 

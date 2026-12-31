@@ -873,6 +873,7 @@ CSS += """
 
 CSS += """
 /* tone-c-r3 */
+.pv-tone-dedup { scroll-padding-block:6px; }
 .pv-tone-dedup .pv-dedup-selection { padding-block:4px; }
 .pv-tone-dedup .pv-dedup-card { padding-block:6px; }
 .pv-dedup-caption { gap:4px; }
@@ -1167,7 +1168,7 @@ CSS += """
   .pv-queue-view .pv-job-id-seat { min-width:0; }
   .pv-ud :is(.pv-ud-header, .pv-ud-tools) { flex:0 0 auto; flex-wrap:wrap; height:auto; }
   .pv-ud .pv-ud-body { flex:0 0 auto; flex-direction:column; }
-  .pv-ud :is(.pv-ud-left, .pv-ud-right, .pv-ud-pane, .pv-ud-bm) { flex:0 0 auto; }
+  .pv-ud :is(.pv-ud-left, .pv-ud-right, .pv-ud-pane, .pv-ud-table, .pv-ud-bm) { flex:0 0 auto; }
   .pv-ud .pv-ud-list { flex:0 0 auto; min-height:112px; max-height:210px; }
   .pv-ud .pv-ud-chips { min-height:74px; max-height:220px; }
 }
