@@ -150,7 +150,7 @@ def test_h3_thumbnail_failure_banner_normal_flow_without_overlapping_cards(ui_pa
     row1_top_initial = first_card.bounding_box()['y']
 
     # O1 redesigned: static footer below the scroll viewport, zero reserved gap
-    # when idle, zero card overlap in all states, full text + retry button.
+    # when idle, zero card overlap in all states, full text readable.
     def check_banner():
         expect(slot).to_have_css('position', 'static')
         box = page.locator('.pv-image-progress').bounding_box()
@@ -176,12 +176,11 @@ def test_h3_thumbnail_failure_banner_normal_flow_without_overlapping_cards(ui_pa
     expect(progress_bar).to_be_visible()
     check_banner()
 
-    # After loading finishes with a remaining failure, the failure notice stays in the footer with retry.
+    # After loading finishes with a remaining failure, the failure notice stays in the footer.
     _resolve(page, pending, 'slow', 200)
     expect(progress_bar).to_be_hidden()
     expect(page.get_by_text(failure_text)).to_be_visible()
-    retry_btn = page.get_by_test_id('thumbnail-retry')
-    expect(retry_btn).to_be_visible()
+    expect(page.get_by_test_id('thumbnail-retry')).to_have_count(0)
     check_banner()
 
     done_metrics = page.evaluate("""() => {
@@ -218,8 +217,8 @@ def test_h3_thumbnail_failure_banner_normal_flow_without_overlapping_cards(ui_pa
     assert after_scroll['bannerTop'] >= after_scroll['scrollBottom'] - 0.5, after_scroll
     assert after_scroll['bannerBottom'] <= 480.5, after_scroll
 
-    # Retry succeeds and clears the footer back to 0px height.
-    retry_btn.click()
+    # Retry via retry_epoch clears the footer back to 0px height.
+    page.evaluate('props.retry_epoch += 1')
     expect(page.get_by_text(failure_text)).to_be_hidden()
     _resolve(page, pending, 'fail', 200)
     expect(page.locator('.pv-image-progress')).to_be_hidden()

@@ -128,10 +128,9 @@ def test_scrolled_thumbnail_feedback(ui_page, layout, width):
     banner = page.locator('.pv-image-progress')
     failure = page.locator('.pv-image-progress-failed')
     progress = page.get_by_role('progressbar')
-    retry_btn = page.get_by_test_id('thumbnail-retry')
     samples = {}
 
-    def measure(stage, check_text_and_retry=False):
+    def measure(stage, check_text=False):
         samples[stage] = page.evaluate("""([idx, checkText, isOutside]) => {
             const s = document.querySelector('#scroll').getBoundingClientRect();
             const slot = document.querySelector('#progress-slot');
@@ -144,23 +143,12 @@ def test_scrolled_thumbnail_feedback(ui_page, layout, width):
                 Math.min(c.bottom, s.bottom, b.bottom) && Math.max(c.left, s.left, b.left) <
                 Math.min(c.right, s.right, b.right)).length : 0;
             let textClipped = false;
-            let retryHit = null;
-            let retryInside = null;
             if (checkText && bEl) {
                 const fEl = bEl.querySelector('.pv-image-progress-failed');
                 const fr = fEl ? fEl.getBoundingClientRect() : null;
                 textClipped = !fEl || fEl.scrollWidth > fEl.clientWidth + 1 ||
                     fr.left < b.left - 0.5 || fr.right > b.right + 0.5 ||
                     fr.bottom > b.bottom + 0.5 || b.right > s.right + 1;
-                const rEl = bEl.querySelector('[data-testid=thumbnail-retry]');
-                if (rEl && isOutside) {
-                    const rr = rEl.getBoundingClientRect();
-                    retryInside = rr.left >= b.left - 0.5 && rr.right <= b.right + 0.5 &&
-                        rr.top >= b.top - 0.5 && rr.bottom <= b.bottom + 0.5 &&
-                        rr.bottom <= window.innerHeight + 0.5;
-                    const hit = document.elementFromPoint((rr.left + rr.right) / 2, (rr.top + rr.bottom) / 2);
-                    retryHit = !!hit && (hit === rEl || rEl.contains(hit));
-                }
             }
             return {
                 y: cards[idx].top,
@@ -170,10 +158,8 @@ def test_scrolled_thumbnail_feedback(ui_page, layout, width):
                 slotHeight: sr.height,
                 belowScroll: b && isOutside ? b.top >= s.bottom - 0.5 : true,
                 textClipped,
-                retryInside,
-                retryHit,
             };
-        }""", [target_idx, check_text_and_retry, outside])
+        }""", [target_idx, check_text, outside])
 
     # 1. Idle: zero permanent reserved gap.
     measure('initial')
@@ -185,32 +171,23 @@ def test_scrolled_thumbnail_feedback(ui_page, layout, width):
     _resolve(page, pending, 'fail', 503)
     expect(failure).to_contain_text('1 件失敗')
     expect(progress).to_be_hidden()
-    measure('failed', check_text_and_retry=True)
+    expect(page.get_by_test_id('thumbnail-retry')).to_have_count(0)
+    measure('failed', check_text=True)
 
     # 3. Mixed: loading + failed.
     page.evaluate("idx => { props.cards[idx].src = '/media/slow'; }", slow_idx)
     expect(progress).to_be_visible()
     expect(failure).to_be_visible()
-    measure('mixed', check_text_and_retry=True)
+    measure('mixed', check_text=True)
 
     # 4. Settled: loading finished, failure remains.
     _resolve(page, pending, 'slow')
     expect(progress).to_be_hidden()
     expect(failure).to_be_visible()
-    measure('settled', check_text_and_retry=True)
+    measure('settled', check_text=True)
 
-    # 5. Click retry button (for inline recommend slot, verify after scrolling to it too).
-    assert retry_btn.count() == 1, f'{layout}@{width}: missing [data-testid=thumbnail-retry]'
-    if not outside:
-        saved_scroll = scroll.evaluate('el => el.scrollTop')
-        retry_btn.scroll_into_view_if_needed()
-        expect(retry_btn).to_be_visible()
-        retry_box = retry_btn.bounding_box()
-        assert retry_box is not None
-        retry_btn.click()
-        scroll.evaluate('(el, top) => { el.scrollTop = top; }', saved_scroll)
-    else:
-        retry_btn.click()
+    # 5. Retry via retry_epoch (same path as baseline) clears the failure notice.
+    page.evaluate('props.retry_epoch += 1')
     expect(failure).to_be_hidden()
     measure('retrying')
     _resolve(page, pending, 'fail')
@@ -224,8 +201,6 @@ def test_scrolled_thumbnail_feedback(ui_page, layout, width):
     assert all(m['belowScroll'] for m in samples.values()), (layout, width, samples)
     for st in ('failed', 'mixed', 'settled'):
         assert not samples[st]['textClipped'], (layout, width, st, samples[st])
-        if outside:
-            assert samples[st]['retryInside'] and samples[st]['retryHit'], (layout, width, st, samples[st])
     assert samples['retried']['slotHeight'] == 0, (layout, width, samples['retried'])
     page.evaluate('props.cards = []')
     expect(slot_el).to_be_hidden()

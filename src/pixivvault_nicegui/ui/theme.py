@@ -224,9 +224,7 @@ body.body--light .pv-grid .pv-card-heart { color:var(--pv-fill); }
 .pv-image-progress-track { height:3px; margin-block-start:3px; overflow:hidden;
   border-radius:2px; background:var(--pv-border); }
 .pv-image-progress-track > div { height:100%; background:var(--pv-primary); transform-origin:left; }
-.pv-image-progress-failed-row { display:flex; flex-wrap:wrap; align-items:center; justify-content:center; gap:4px 8px; min-width:0; max-width:100%; }
-.pv-image-progress-failed { margin:0; min-width:0; overflow-wrap:anywhere; }
-.pv-image-progress-retry { flex:none; min-height:28px; color:var(--pv-primary); font-size:12px; }
+.pv-image-progress-failed { margin:0; min-width:0; max-width:100%; overflow-wrap:anywhere; }
 @keyframes pv-image-glide { from { transform:translateX(-100%); } to { transform:translateX(100%); } }
 @keyframes pv-image-turn { to { transform:rotate(1turn); } }
 .pv-image-loading-status { display:grid; place-content:center; justify-items:center; gap:8px;
