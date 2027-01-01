@@ -555,7 +555,8 @@ class PreferencesView:
                 _set_status_alert(self.backup_status, self.backup_failed, normal_role='status')
                 self.backup_notices = ui.column().classes('w-full gap-0 pv-hide-empty')
             ui.label(
-                '復元前にアプリを終了し、バックアップのコピーを確認。今のデータ一式を別の場所に退避してから差し替えます。'
+                '新規環境では先に保存先と Cookie を設定します。アプリを終了し、バックアップのコピーを確認。'
+                '今のデータ一式を別の場所に退避してから差し替えます。'
             ).classes('pv-field-hint').props('data-testid=preferences-backup-restore-summary')
             self.backup_restore_guide = ui.expansion('復元のしかた（手作業）', value=False).props(
                 'dense header-class=pv-focus-ring data-testid=preferences-backup-restore-guide'

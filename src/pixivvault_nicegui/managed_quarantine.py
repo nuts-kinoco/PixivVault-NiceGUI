@@ -1112,6 +1112,8 @@ class ManagedQuarantine:
                     self._verify_copies(manifest)
                     for item in manifest['items']:
                         checked_receipt(item)
+                    # Cold copies keep committed records, not our transient staging directory.
+                    self._prepare()
                 if moving and operation['state'] != 'restoring':
                     state = self.owner._generations.transition_quarantine(
                         operation_id, expected_revision=expected_revision, state='restoring')

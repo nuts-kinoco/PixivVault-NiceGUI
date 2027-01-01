@@ -91,7 +91,8 @@ RESTORE_GUIDE_SECTIONS = (
         '保存済みのバックアップを後から選んで検証する画面はありません。',
     )),
     ('steps', '4. 安全な復元手順（現行を上書きしない順序・手作業）', (
-        '1) アプリを終了します（動作中は台帳や DB が書き換えられるため）。',
+        '1) 新規環境では、コピーする前にアプリを起動し、空の保存先フォルダと Cookie ファイルを設定してから終了します。'
+        '設定済みの環境でも、復元中に台帳や DB が変わらないよう、まずアプリを終了します。',
         '2) 復元したいバックアップのフォルダを、別のフォルダへコピーします。元のバックアップには触らず、'
         'コピー側で上の manifest 照合をし、data/ 以下の中身を確認します。',
         '3) 現行データを上書きしないために、まず現行の対象フォルダ・ファイルを別の場所へコピーして退避します（差し替えはその後）。'
@@ -99,11 +100,14 @@ RESTORE_GUIDE_SECTIONS = (
         '4) 戻す範囲を決めて差し替えます。台帳・世代の索引・receipt.json は食い違いを避けるため一組で戻します。'
         '管理保存領域の復元先にある active-generations の台帳関連ファイル（.journal / .mark を含む）は先にまとめて退避し、復元先から取り除いてからバックアップ内の一式をコピーします。'
         '差し替え先に古い .sqlite3-wal / .sqlite3-shm が残る場合は、退避したうえで取り除きます。',
-        '・戻し先: data/storage/managed は管理保存領域、data/storage/following はフォロー同期、'
+        '・保存先フォルダの中の PixivVault-NiceGUI フォルダと、その直下の .pixivvault-* ファイルは残します。'
+        '古い環境のものを上書きせず、このフォルダの中で対象だけを差し替えてください。',
+        '・戻し先: data/storage/managed は PixivVault-NiceGUI/artwork-originals、data/storage/following はフォロー同期、'
         'data/learning は学習・おすすめ、data/preferences は設定、data/jobs は各ジョブの保存先です。',
         '・管理保存領域は空のフォルダと quarantine/operations 以下の記録も含めてコピーします。'
-        'data/storage/author-storage は管理保存領域と同じ親の author-storage に一組で戻します。'
-        '作者 ZIP と隔離中の画像は別に保全したものを使います。',
+        'data/storage/author-storage は PixivVault-NiceGUI/author-storage に一組で戻します。'
+        '別に保全した作者 ZIP は保存先フォルダ直下（PixivVault-NiceGUI の隣）に、元の名前で置きます。'
+        '別保全の作品画像や隔離中の画像は artwork-originals 内の元と同じ相対位置に戻します。',
         '・名前が違うもの: data/jobs の managed- / sandbox- / novel- / ugoira- / extension-jobs.sqlite3 は元では jobs.sqlite3、'
         'extension-bindings.sqlite3 は bindings.sqlite3 です。',
         '5) アプリを起動して内容を確認します。問題があれば退避したデータを元に戻します。',
@@ -909,7 +913,7 @@ def collect_service_backup_targets(services) -> tuple[tuple[BackupTarget, ...], 
 
 def _verify_managed_copy(root: Path, entries: list[dict]) -> None:
     """Bind staged digests to a fresh, validated read while the writer fence is held."""
-    from .author_storage import LEDGER, read_author_index
+    from .author_storage import LEDGER, _ID as author_id, read_author_index
     from .managed_generations import ManagedGenerations
     from .native_profile import STORAGE_FOLDER
 
@@ -918,6 +922,9 @@ def _verify_managed_copy(root: Path, entries: list[dict]) -> None:
     ledger = io_root.parent / LEDGER
     if io_root.parent.name == STORAGE_FOLDER and ledger.is_dir():
         for path in ledger.iterdir():
+            # Recovery belongs to the writer; never publish the old ledger in the gap.
+            if path.suffix.lower() == '.pending' and author_id.fullmatch(path.stem):
+                raise ValueError('unsettled author ledger')
             if _AUTHOR_LEDGER_RE.fullmatch(path.name):
                 _reject_links(path, require_regular=True)
                 read_author_index(path, path.stem)
