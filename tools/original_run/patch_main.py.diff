@@ -1,7 +1,7 @@
-﻿diff --git a/S:/Projects/PixivVault/main.py b/S:/Projects/PV-DEV-20261117/original_copy/main.py
+diff --git a/main.py b/original_copy/main.py
 index 0abdf98..13ddeec 100644
---- a/S:/Projects/PixivVault/main.py
-+++ b/S:/Projects/PV-DEV-20261117/original_copy/main.py
+--- a/main.py
++++ b/original_copy/main.py
 @@ -279,7 +279,7 @@ def _find_port_owner_pid(port):
  
  _instance_lock_socket = None

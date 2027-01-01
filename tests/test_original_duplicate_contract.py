@@ -80,7 +80,7 @@ async def test_original_preview_and_row_controls_show_filename_size_and_impact(t
             assert 'Zip(2).png' in text and 'bytes' in text
             assert group.group_id in view.group_low_buttons
             view.toggle(group.group_id,'2:1',True,view.selection_revision)
-            assert '1組' in view.summary.text and 'bytes' in view.summary.text
+            assert '1組' in view.summary.text and view.summary.text.endswith('101B')
             await view.confirm(group.group_id,view.selection_revision)
             assert 'Zip(2).png' in ' '.join(str(getattr(n,'text','')) for n in view.confirm_rows.descendants())
             assert view.relocation_choice.value is True

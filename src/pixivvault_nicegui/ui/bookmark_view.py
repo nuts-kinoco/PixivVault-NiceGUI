@@ -9,15 +9,18 @@ import inspect
 import json
 from uuid import uuid4
 
-from .manual_toolbar import manual_toolbar
 
 from nicegui import ui
 
-from ..bookmark_state import BookmarkState, BookmarkCard
+from ..bookmark_state import BOOKMARK_WAIT_MESSAGES, BookmarkState, BookmarkCard
+from ..retained_save import RetainedAlreadySaved
+from ..explicit_queue import (CHANGED, NEW, REUSED, QueueAdmission, queue_owner, queue_result, report_queue)
+from .queue_feedback import queue_failure
 from .grid_layout import MAX_COLUMNS
-from .card_size_control import size_buttons, update_size_buttons
+from .network_stop_message import VIEWING_SCOPE
+from .card_size_control import labeled_size_buttons, update_size_buttons
 from .card_grid import CardGrid, MoreCell
-from .action_controls import refresh_button
+from .action_controls import refresh_button, secondary_button
 
 
 def add_library_card_titles(grid, *, caption, action):
@@ -27,14 +30,16 @@ def add_library_card_titles(grid, *, caption, action):
             const title = card.querySelector({json.dumps(caption)});
             const opener = card.matches('[role=button]') ? card : card.querySelector('[role=button]');
             if (!title || !opener) continue;
-            title.title = title.textContent;
-            opener.classList.add('pv-focus-ring');
-            opener.setAttribute('aria-label', {json.dumps(action)} + '：' + title.textContent + '…');
+            const text = title.textContent;
+            if (title.title !== text) title.title = text;
+            if (!opener.classList.contains('pv-focus-ring')) opener.classList.add('pv-focus-ring');
+            const label = {json.dumps(action)} + '：' + text + '…';
+            if (opener.getAttribute('aria-label') !== label) opener.setAttribute('aria-label', label);
             const author = card.querySelector('.pv-card-author');
-            if (author) author.title = author.textContent;
+            if (author && author.title !== author.textContent) author.title = author.textContent;
         }}
         for (const button of el.querySelectorAll('.pv-library-profile, [data-testid=library-external-open], [data-testid=library-similar-open], [data-testid=library-more], [data-testid=bookmark-more]'))
-            button.classList.add('pv-hit28');
+            if (!button.classList.contains('pv-hit28')) button.classList.add('pv-hit28');
     }}"""
     for hook in (':onVnodeMounted', ':onVnodeUpdated'):
         grid.props[hook] = script
@@ -44,6 +49,7 @@ class BookmarkView:
     def __init__(self, state: BookmarkState, *, on_refresh: Callable[[], None] | None = None,
                  on_open: Callable[[str], None] | None = None,
                  on_enqueue: Callable | None = None,
+                 queue_services=None,
                  on_similar: Callable[[str], object] | None = None,
                  on_author: Callable | None = None,
                  image_url: Callable[[str], str] | None = None,
@@ -51,11 +57,13 @@ class BookmarkView:
                  can_open: Callable[[str], bool] | None = None,
                  card_urls: Callable = nullcontext,
                  cache_persistence_unconfirmed: Callable[[], bool] | None = None,
+                 on_displayed_rows: Callable | None = None, partial_snapshot: Callable | None = None,
                  with_filter_toggle: bool = False, standalone: bool = False, on_size_change=None) -> None:
         self.state = state
         self.on_refresh = on_refresh
         self.on_open = on_open
         self.on_enqueue = on_enqueue
+        self.queue_services = queue_services
         self.on_similar = on_similar
         self.on_author = on_author
         self.image_url = image_url
@@ -63,6 +71,8 @@ class BookmarkView:
         self.can_open = can_open
         self.card_urls = card_urls
         self.cache_persistence_unconfirmed = cache_persistence_unconfirmed
+        self.on_displayed_rows = on_displayed_rows
+        self.partial_snapshot = partial_snapshot
         self.with_filter_toggle = with_filter_toggle
         self.standalone = standalone
         self.on_size_change = on_size_change or self.apply_card_size
@@ -85,7 +95,7 @@ class BookmarkView:
             with ui.column().classes("pv-library-panel pv-bookmarks w-full gap-3").props(
                 "data-testid=bookmark-view"
             ) as self.root:
-                with ui.row().classes("pv-library-summary w-full items-center"):
+                with ui.row().classes("pv-library-summary w-full items-center") as self.summary:
                     if self.with_filter_toggle:
                         self.filter_toggle = ui.button("絞り込み ›").classes('pv-hit28').props(
                             "flat dense no-caps data-testid=bookmark-filter-toggle")
@@ -95,9 +105,8 @@ class BookmarkView:
                     self.counter = ui.label().classes("pv-counter").props("data-testid=bookmark-count")
                     self.selected_count = ui.label().classes("pv-counter").props(
                         "data-testid=bookmark-selection")
-                    self.download_button = ui.button("選択をダウンロード", color=None,
-                        on_click=self.download_selected).classes('pv-hit28').props(
-                        "outline dense data-testid=bookmark-download")
+                    self.download_button = secondary_button(
+                        '選択をダウンロード', self.download_selected, outline=True, testid='bookmark-download')
                     self.download_button.disable()
                     if self.on_enqueue is None:
                         self.download_button.tooltip("この起動では作品の保存先が未接続です")
@@ -108,15 +117,13 @@ class BookmarkView:
                     "outlined dense clearable debounce=200 data-testid=bookmark-search")
                 if self.standalone:
                     with ui.row().classes('pv-library-sizes items-center no-wrap') as sizes:
-                        self.size_buttons = size_buttons(self.on_size_change, prefix='bookmarks')
+                        self.size_buttons = labeled_size_buttons(self.on_size_change, prefix='bookmarks')
                         for button in self.size_buttons.values():
                             button.classes('pv-hit28')
                         update_size_buttons(self.size_buttons, self.card_size)
-                    controls = [self.search_input]
-                    if self.filter_toggle is not None:
-                        controls.append(self.filter_toggle)
-                    self.toolbar, _, _ = manual_toolbar(self.root, 'bookmarks', (*controls, sizes))
-                self.message = ui.label().classes("pv-empty").props("data-testid=bookmark-status role=status")
+                with ui.row().classes("pv-bookmark-empty w-full items-center") as self.empty_status:
+                    self.message = ui.label().classes("pv-empty text-center").props(
+                        "data-testid=bookmark-status role=status")
                 self.download_status = ui.label("").classes("pv-subtitle").props(
                     "role=status data-testid=bookmark-download-status")
                 self.persistence_status = ui.label("").classes("pv-subtitle").props(
@@ -193,6 +200,13 @@ class BookmarkView:
             elif action == 'similar':
                 await self.search_similar(work_id, session)
 
+    def _loading_message(self):
+        return BOOKMARK_WAIT_MESSAGES.get(self.state.fetch_stage, 'ブックマークを読み込み中です')
+
+    def refresh_fetch_stage(self):
+        if self.root is not None and self.state.status == 'loading':
+            self.message.set_text(self._loading_message())
+
     def refresh(self, *, reset_controls: bool = False) -> None:
         if self.root is None or self.state.closed:
             return
@@ -205,39 +219,65 @@ class BookmarkView:
         retired = self.grid.publish(list(self.cards.values()),
                                     action_fields=('src', 'disabled', 'author_id', 'downloaded', 'menu'))
         active_changed = self.grid.set_active(self.state.active)
+        if self.state.active and visible and self.on_displayed_rows is not None:
+            self.on_displayed_rows(tuple(item.work_id for item in visible))
         if retired or active_changed:
             self._session = object()
-        if reset_controls or (active_changed and self.state.active):
+        if (reset_controls or (active_changed and self.state.active)) and self.cards:
             self.grid.retry_failed_images()
         has_more = len(visible) < len(matches)
         self.more_cell.set_visibility(has_more)
         status = self.state.status
         persistence_unconfirmed = (self.cache_persistence_unconfirmed is not None
                                    and self.cache_persistence_unconfirmed())
-        if self.cache_persistence_unconfirmed is not None and self.state.has_remote_cache:
+        partial = self.partial_snapshot is not None and self.partial_snapshot()
+        if self.state.has_remote_cache and partial:
+            self.persistence_status.set_text('保存済みの表示分のみです。全件を確認するには「更新」を押してください。')
+        elif self.cache_persistence_unconfirmed is not None and self.state.has_remote_cache:
             self.persistence_status.set_text(
-                'キャッシュの保存を確認できません。' if persistence_unconfirmed else '')
+                'ブックマーク一覧の保存を確認できません。' if persistence_unconfirmed else '')
         messages = {
-            "loading": "ブックマークを読み込み中です",
+            "loading": self._loading_message(),
             "fetch_failed": "ブックマークの取得に失敗しました。再読込できます",
             "empty": "ブックマークはありません",
-            "unloaded": "ブックマークを読み込んでいません",
+            "unloaded": "まだブックマーク一覧を取得していません",
             "no_match": "条件に合うブックマークがありません",
         }
         if status == "fetch_failed":
-            if visible:
+            if self.state.fetch_refusal_notice:
+                message = self.state.fetch_refusal_notice
+                if not visible:
+                    # A saved snapshot may still be waiting for account verification.
+                    message = message.replace(VIEWING_SCOPE, '')
+                if visible:
+                    message += " 現在のブックマーク一覧を表示しています。"
+                elif self.state.items and not matches:
+                    message += " 条件に合うブックマークがありません。"
+                elif self.state.has_remote_cache:
+                    message += " ブックマークはありません。"
+                else:
+                    message += " 現在、ブックマーク一覧を表示できません。"
+                messages["fetch_failed"] = message
+            elif visible:
                 if persistence_unconfirmed:
                     messages["fetch_failed"] = "取得に失敗しました。現在の一覧を表示しています。再読込できます"
                 else:
-                    messages["fetch_failed"] = "取得に失敗しました。保存済みのブックマークを表示しています。再読込できます"
+                    messages["fetch_failed"] = "取得に失敗しました。取得済みのブックマーク一覧を表示しています。再読込できます"
             elif self.state.items and not matches:
                 messages["fetch_failed"] = "取得に失敗しました。条件に合うブックマークがありません。再読込できます"
         self.message.set_text(messages.get(status, ""))
-        self.message.set_visibility(status != "ready")
+        self.empty_status.set_visibility(status != "ready")
+        self.empty_status.props.set_bool('data-has-results', bool(visible))
+        self.retry.set_text('更新' if status == 'unloaded' else '')
+        refresh_host = self.empty_status if status == "unloaded" else self.summary
+        if self.retry.parent_slot is not refresh_host.default_slot:
+            self.retry.move(refresh_host, target_index=1 if status == "unloaded" else -1)
         self.retry.set_visibility(status != "loading")
         matched, total = len(matches), len(self.state.items)
         count = (f"{matched} 件中 {len(visible)} 件を表示 / 全 {total} 件"
                  if has_more else f"{matched} 件 / 全 {total} 件")
+        if partial:
+            count = f"保存済みの表示分: {matched} 件中 {len(visible)} 件を表示"
         self.counter.set_text(count if self.state.has_remote_cache else "ブックマークは未読込です")
         try:
             freshness = datetime.fromisoformat(self.state.loaded_at).strftime('%Y-%m-%d %H:%M')
@@ -264,32 +304,66 @@ class BookmarkView:
             return False
         self._download_busy=True
         self.refresh()
-        accepted=0;failed=0;interrupted=False
+        services = getattr(self, 'queue_services', None)
+        submit = getattr(services, 'queue_explicit_work', None)
+        tracked = callable(submit)
+        current = queue_owner(services, lambda: not self.state.closed)
+        accepted=0;retained=0;reused=0;failed=0;interrupted=False
+        reasons = []
         self.download_status.set_text(f"選択した {len(chosen)} 件を保存キューへ受け付けています")
         try:
             for wid in chosen:
-                if self.state.closed:
+                if not current():
                     interrupted=True
+                    reasons.append(CHANGED)
                     break
                 operation=self._download_operations.setdefault(wid,uuid4().hex)
                 try:
-                    result=self.on_enqueue(wid,operation,
-                        is_current=lambda:not self.state.closed)
+                    result=(submit if tracked else self.on_enqueue)(wid,operation,is_current=current)
                     job=await result if inspect.isawaitable(result) else result
-                except Exception:
+                except RetainedAlreadySaved:
+                    self._download_operations.pop(wid, None)
+                    retained+=1
+                except Exception as error:
                     failed+=1
+                    if tracked:
+                        reason, stop = queue_failure(error)
+                        reasons.append(reason)
+                        if stop:
+                            interrupted=True
+                            break
                 else:
                     if job is None:
                         interrupted=True
+                        reasons.append(CHANGED)
                         break
-                    accepted+=1
+                    code = queue_result(job) if tracked else NEW
+                    if tracked and isinstance(job, QueueAdmission):
+                        self._download_operations[wid] = job.operation_id
+                    if code == NEW:
+                        accepted+=1
+                    elif code == REUSED:
+                        reused+=1
+                    else:
+                        failed+=1
+                        reasons.append(code)
         finally:
             self._download_busy=False
+            message=(f"保存キュー新規受付 {accepted} 件" if tracked else f"保存キュー受付 {accepted} 件")
+            if reused: message+=f"・既存項目の利用 {reused} 件"
+            if retained: message+=f"・以前の保存先に保存済み {retained} 件"
+            if failed: message+=f"・受付できなかった作品 {failed} 件（選択は保持）"
+            if interrupted: message+="・受付が中断されました"
+            message+="。保存完了・失敗はキューで確認してください。"
+            if reasons:
+                message += ' 理由：' + '／'.join(dict.fromkeys(reasons))
+            if tracked:
+                level = 'error' if failed or interrupted else 'normal'
+                report_queue(services, 'ブックマーク', message, level=level)
+                if self.state.closed or not self.state.active:
+                    from .queue_feedback import notify_detached_queue
+                    notify_detached_queue(message, level=level)
             if not self.state.closed:
-                message=f"保存キュー受付 {accepted} 件"
-                if failed: message+=f"・受付できなかった作品 {failed} 件（選択は保持）"
-                if interrupted: message+="・受付が中断されました"
-                message+="。保存完了・失敗はキューで確認してください。"
                 self.download_status.set_text(message)
                 self.refresh()
         return failed==0 and not interrupted

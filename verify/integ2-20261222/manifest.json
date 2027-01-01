@@ -1,0 +1,161 @@
+{
+  "sha": "8520bd27f1733dc91bd68a35fd77fd0696ac34d4",
+  "base": "9fae140997d1e25b8c523be3ae6f583a34f56306",
+  "start": "2026-12-22T22:32:36.090383+09:00",
+  "results": {
+    "backlog_author_pages": {
+      "exit": 0,
+      "seconds": 0.56,
+      "command": [
+        "%USERPROFILE%\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+        "-I",
+        "-B",
+        "-S",
+        "verify/backlog_263_author_pages.py"
+      ]
+    },
+    "backlog_profile_create": {
+      "exit": 0,
+      "seconds": 0.213,
+      "command": [
+        "%USERPROFILE%\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+        "-I",
+        "-B",
+        "-S",
+        "verify/backlog_263_profile_create.py"
+      ]
+    },
+    "backlog_offline_scope": {
+      "exit": 0,
+      "seconds": 0.204,
+      "command": [
+        "%USERPROFILE%\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+        "-I",
+        "-B",
+        "-S",
+        "verify/backlog_263_offline_scope.py"
+      ]
+    },
+    "auto112": {
+      "exit": 0,
+      "seconds": 2.618,
+      "command": [
+        "%USERPROFILE%\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+        "-I",
+        "-B",
+        "-S",
+        "tests/auto112_run.py"
+      ],
+      "rows": 21,
+      "passes": 21,
+      "affected": []
+    },
+    "auto133": {
+      "exit": 0,
+      "seconds": 2.989,
+      "command": [
+        "%USERPROFILE%\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+        "-I",
+        "-B",
+        "-S",
+        "tests/auto133_run.py"
+      ],
+      "rows": 21,
+      "passes": 21,
+      "affected": []
+    },
+    "auto22": {
+      "rows": 22,
+      "passes": 20,
+      "skipped": [
+        "UC-0234",
+        "UC-0230"
+      ],
+      "affected": [],
+      "source": "same per-ID entry point; separate from frozen BASE ledger runner"
+    },
+    "hig_static": {
+      "count": 8,
+      "checks": [
+        {
+          "theme": "dark",
+          "check": "running",
+          "contrast": 5.188
+        },
+        {
+          "theme": "dark",
+          "check": "error",
+          "contrast": 5.464
+        },
+        {
+          "theme": "dark",
+          "check": "selected-outline vs selected fill",
+          "contrast": 6.81
+        },
+        {
+          "theme": "dark",
+          "check": "selected-outline vs neighbor",
+          "contrast": 10.307
+        },
+        {
+          "theme": "light",
+          "check": "running",
+          "contrast": 5.42
+        },
+        {
+          "theme": "light",
+          "check": "error",
+          "contrast": 6.026
+        },
+        {
+          "theme": "light",
+          "check": "selected-outline vs selected fill",
+          "contrast": 5.386
+        },
+        {
+          "theme": "light",
+          "check": "selected-outline vs neighbor",
+          "contrast": 7.398
+        }
+      ],
+      "limit": "no actual rendering/focus"
+    }
+  },
+  "preserved": {
+    "verify/auto22/results.csv": {
+      "git_blob_sha256": "f870ac51e62d7bc52f30e958692913c6c2ee3ae2631c018c01856ad20891dcb1",
+      "checkout_sha256": "3c384a71862981fdd762a97827235ccf422251753ec7fa2f5b3931a74690f0bd",
+      "checkout_eol_only": true
+    },
+    "verify/auto22/run.jsonl": {
+      "git_blob_sha256": "9e3d85c488a6422f8dc02bd4d11c746e961e8ced847b883f6fd5596bccfa162e",
+      "checkout_sha256": "82da31f6e3b9de6a76ab6500ea44f99e02243b847059525c89bee6ad3ebe3de5",
+      "checkout_eol_only": true
+    },
+    "verify/uc0701/red.txt": {
+      "git_blob_sha256": "f2e4b8679d7b031178e10f7aa30f8d916f2603f2c542190a85aa1ed1279ff015",
+      "checkout_sha256": "fbfcd7baa61a5f55a93b5fc1b5ac98a52d77bb2a77ab90bb7fe36d75d6fc3bdd",
+      "checkout_eol_only": true
+    },
+    "verify/uc0701/green.txt": {
+      "git_blob_sha256": "4dd5f6fc05c7d75f60a2af1fedda55281677af09de2b6b6975f97741fa31a283",
+      "checkout_sha256": "abf97397ba1686bc0edad37e57ad134485e725778c10dcb6dbf2a124f2d8750e",
+      "checkout_eol_only": true
+    }
+  },
+  "artifacts": {
+    "auto112.stderr.txt": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "auto112.stdout.txt": "801929ce63eee643d272aa1a91f6a6a1941473dba397925fde2ce248f10f1712",
+    "auto133.stderr.txt": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "auto133.stdout.txt": "821d41a67e94be57c5c67a4f713148dec2cbe2476bfb3169e2fcf678d9384ecb",
+    "auto22_integrated.jsonl": "78cf20cbca7d9a84fa1958419824644eb2b470dd1463a329a91c4aba82b0e165",
+    "backlog_author_pages.stderr.txt": "50a7d5b663153b2abd9a8575465278edbf207265f70e1f94f0f609e08990cfa2",
+    "backlog_author_pages.stdout.txt": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "backlog_offline_scope.stderr.txt": "8c45557de4049360053402f8c228c0538af0724d1af75ea76abbb9f11c6b90f2",
+    "backlog_offline_scope.stdout.txt": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "backlog_profile_create.stderr.txt": "5429027ec645bfbf7895f539d83dfbf2ddf74891a7bd2b3b9876516e18f92f8b",
+    "backlog_profile_create.stdout.txt": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "hig_static.json": "dbe0d372da01a8f3cbe75bed1ac95582ab6f613e6b2ae55bd6e3f6c54068caef"
+  },
+  "finish": "2026-12-22T22:32:46.047896+09:00"
+}

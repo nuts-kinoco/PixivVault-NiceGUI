@@ -1,0 +1,9 @@
+# Optional local GPU coordination (PV rev137)
+
+PV's in-process arbiter always coordinates CUDA similarity scans, tagging, and visual preference embeddings. Shared process coordination is opt-in. It has no default executable, developer path, launch flag, environment variable, or automatic creation of settings.
+
+For an owned Native profile, its operator may place a `gpu-lease.json` alongside the profile database before the usual launch. The two keys are `python` (the absolute path to an existing, local Python executable) and `script` (the absolute path to the existing local helper's `lease.py`). Use JSON-escaped paths. Missing or unavailable configuration leaves the existing in-process CUDA arbiter active with no helpers spawned. The frozen app is not accepted as the interpreter. The existing helper must implement `acquire`, `renew` and `release` with token ownership; no changes to the shared tool are needed.
+
+When set, the first CUDA ticket acquires one external lease off the UI thread. Only the helper's explicit busy response is retried as busy. Startup errors and other replies are failures. Later CUDA tickets reuse the lease while any retained session is resident. A background renewer extends the same token before expiry. If it cannot renew, the arbiter signals cancellation and lets any native call drain before evicting the retained sessions. At idle similarity-scan completion or ordinary session close the local model is dropped before the last external lease is returned. If a concurrent job or waiter still needs the model, release is deferred. Raw output and lease tokens are not logged.
+
+Implementation and lifecycle tests use a synthetic in-process arbiter, fake helper results, and an actual synthetic similarity index. An actual Windows/CUDA and shared-helper timing check is a separate supervisory acceptance step. This feature does not change the CPU/GPU selection rules or establish the cause of initial learning-candidate delay.

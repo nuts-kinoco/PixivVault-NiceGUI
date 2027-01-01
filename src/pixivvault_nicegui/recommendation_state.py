@@ -25,6 +25,10 @@ IDENTITY=b'{"application":"pixivvault-nicegui","purpose":"recommendation-prefere
 class RecommendationError(ValueError):
     def __init__(self):super().__init__('recommendation_state_unavailable_or_changed')
 
+class RecommendationCancelled(RecommendationError):
+    """The view that requested acquisition is no longer current."""
+
+
 def identifier(value):
     if type(value) is not str or re.fullmatch(r'[1-9][0-9]{0,19}',value) is None:raise RecommendationError()
     return value
@@ -372,8 +376,9 @@ class RecommendationController:
     def add_trend(self,tag,display,revision):return self.acquisition.add_trend(tag,display,revision)
     def remove_trend(self,tag,revision):return self.acquisition.remove_trend(tag,revision)
     def next_page(self,kind,tag,revision):return self.acquisition.next_page(kind,tag,revision)
-    def boost(self,author_id,name,enabled,revision,*,visible_limit=None):
-        return self.acquisition.boost(author_id,name,enabled,revision,visible_limit=visible_limit)
+    def boost(self,author_id,name,enabled,revision,*,visible_limit=None,fetch_works=True):
+        return self.acquisition.boost(author_id,name,enabled,revision,visible_limit=visible_limit,
+                                      fetch_works=fetch_works)
     def more_author(self,author_id,limit,revision,*,visible_limit=None):
         return self.acquisition.more_author(author_id,limit,revision,visible_limit=visible_limit)
     def close(self):

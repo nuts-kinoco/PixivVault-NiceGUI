@@ -8,13 +8,14 @@
     const buttons = node => [...node.querySelectorAll('[data-candidate-index]')];
     const open = box => moreOf(box)?.getAttribute('aria-expanded') === 'true';
 
-    function close(box, restore = false) {
+    function close(box, restore = false, recover = false) {
         const more = moreOf(box), menu = menuOf(box);
         if (!more || !menu) return;
         more.setAttribute('aria-expanded', 'false');
         if (menu.matches(':popover-open')) menu.hidePopover();
         menu.hidden = true;
         if (restore) more.focus();
+        else if (recover) window.pvFocus?.restore({origin: more, excluded: menu, retiring: true});
     }
 
     function positionMenu(more, menu) {
@@ -121,7 +122,7 @@
             } else if (open(box) && menu?.contains(event.target) && event.target.closest('[data-candidate-index]')) {
                 close(box, true);
             } else if (open(box) && !box.contains(event.target)) {
-                close(box);
+                close(box, false, true);
             }
         }
     });

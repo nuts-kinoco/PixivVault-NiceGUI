@@ -12,6 +12,8 @@ from pixivvault_nicegui.external_vault import LegacyVaultCrypto, VaultError, LIM
 from pixivvault_nicegui.external_vault_rejections import ARCHIVE_FIELD
 from pixivvault_nicegui.external_vault_transport import VaultResponse, OAUTH
 
+pytestmark = pytest.mark.usefixtures("synthetic_vault_device_settings")
+
 
 def seeded_result(tmp_path, monkeypatch, archive=False):
     original = recovery.make_vault

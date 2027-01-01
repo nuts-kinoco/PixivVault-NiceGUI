@@ -283,6 +283,8 @@ def test_recovered_auth_refuses_a_changed_profile_revision(isolated, monkeypatch
     'allowed', 'stopped', 'uncertain', 'registration', 'profile', 'rollback', 'shared-rollback',
 ])
 def test_busy_native_page_rechecks_locally_without_restarting(isolated, monkeypatch, after_release):
+    # Recovery now starts at the top; open Settings to inspect its auth control.
+    from pixivvault_nicegui.ui.shell import DemoShell  # noqa: F401
     # Keep the same real shared owner and lock through startup and the UI click.
     owner = startup.open_or_initialize_windows_user_stop()
     profile_root = isolated / 'profile'
@@ -347,6 +349,7 @@ def test_busy_native_page_rechecks_locally_without_restarting(isolated, monkeypa
         try:
             with client:
                 pages['/']()
+                client.pixivvault_shell.open_preferences()
                 named = {element.props.get('data-testid'): (element, callback)
                          for element, callback in buttons}
                 element, callback = named['startup-stop-recheck']
@@ -373,11 +376,12 @@ def test_busy_native_page_rechecks_locally_without_restarting(isolated, monkeypa
                 monkeypatch.setattr(startup, 'sleep', unexpected_wait)
                 await callback()
                 assert not element.enabled
-                assert auth_button.visible == (after_release in {'allowed', 'registration', 'profile'})
+                # Rechecking a known 403 enables the manual action without clearing the STOP.
+                assert auth_button.visible == (after_release in {'allowed', 'registration', 'profile', 'stopped'})
                 expected = {'allowed': '通信記録を確認できました',
                             'registration': '通信記録を確認できました',
                             'profile': '通信記録を確認できました',
-                            'stopped': '既存のSTOP記録', 'uncertain': '前回の通信結果が不明',
+                            'stopped': '通信記録を確認できました', 'uncertain': '前回の通信結果が不明',
                             'rollback': 'STOP保護または設定の保存状態を確認できません',
                             'shared-rollback': 'STOP保護または設定の保存状態を確認できません'}
                 assert any(expected[after_release] in element.text for element in labels)
@@ -391,6 +395,7 @@ def test_busy_native_page_rechecks_locally_without_restarting(isolated, monkeypa
         try:
             with new_client:
                 pages['/']()
+                new_client.pixivvault_shell.open_preferences()
                 named = {el.props.get('data-testid'): el for el, _ in buttons}
                 assert named['native-profile-auth-check'].visible
                 assert not named['startup-stop-recheck'].enabled

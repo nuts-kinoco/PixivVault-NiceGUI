@@ -25,14 +25,6 @@ from test_stage5_r1_native_first_draft_shared import _stub_native
 def isolated(tmp_path):
     (tmp_path / '.pixivvault-isolated-test-workspace').write_bytes(
         b'PixivVault isolated source test workspace v1\n')
-    # 同一プロセスで先に走った試験が、終了済み(closing)の ApplicationServices を
-    # NiceGUI のグローバル app.state に残すことがある。実際の起動は 1 プロセス 1 回で
-    # 起きないため、この試験の起動が拒否されないよう、残骸だけを取り除く。
-    from nicegui import app
-    from pixivvault_nicegui.services import _APP_KEY
-    stale = getattr(app.state, _APP_KEY, None)
-    if stale is not None and getattr(stale, 'closing', False):
-        delattr(app.state, _APP_KEY)
     with isolated_test_workspace(tmp_path):
         yield tmp_path
 
@@ -93,6 +85,16 @@ def test_normal_cli_initializes_and_uses_guarded_reader(isolated, cookie, remote
 
 
 def test_new_native_draft_save_restart_borrow_entry(isolated, cookie, remote, monkeypatch):
+    # A configured installation is required to reach the cancelable prompt.
+    # Never fall back to the user's installation settings.
+    import secrets
+    settings = isolated / 'synthetic-local-constants.json'
+    settings.write_text(json.dumps({
+        'premium_salt_hex': secrets.token_hex(16),
+        'premium_verifier_hex': secrets.token_hex(32),
+        'vault_device_suffix_hex': secrets.token_hex(40),
+    }), encoding='utf-8')
+    monkeypatch.setenv('PIXIVVAULT_LOCAL_CONSTANTS', str(settings))
     actual_register = bootstrap.register_pages
     calls, recovery, registrations = _stub_native(monkeypatch)
     profile = isolated/'profile'
@@ -214,7 +216,7 @@ def test_uncertain_get_survives_restart(isolated, cookie, remote):
 @pytest.mark.parametrize('condition,expected', [
     ('missing-owner','owner_absent'), ('bad-cookie','cookie_unreadable'),
     ('stopped','stopped'), ('uncertain','uncertain'),
-        ('denied','remote_denied'), ('anonymous','identity_unverified'), ('rate-limit','rate_limited')])
+        ('denied','remote_denied'), ('anonymous','identity_unverified'), ('rate-limit','process_rate_stopped')])
 def test_authentication_diagnostics_are_distinct(isolated, cookie, remote, monkeypatch, condition, expected):
     from pixivvault_nicegui.pixiv_read_client import LivePixivReadClient, HTTPStatusRejected, AuthenticationMissing
     store = NativeProfileStore(isolated/'profile')
@@ -245,6 +247,9 @@ def test_authentication_diagnostics_are_distinct(isolated, cookie, remote, monke
         result = asyncio.run(binding.check_authentication(cookie))
         assert result.code == expected and not result.ok
         if condition not in ('denied','anonymous','rate-limit'): assert remote == []
+        if condition == 'rate-limit':
+            assert remote == ['generated refusal'] * 3
+            assert '\u901a\u4fe1\u3092\u505c\u6b62' in result.message
         assert str(cookie) not in result.message and '55_generated' not in result.message
     finally: binding.close()
 

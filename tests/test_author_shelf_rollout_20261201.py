@@ -282,9 +282,8 @@ async def test_library_author_card_opens_the_same_shelf_offline(tmp_path):
             await library._author_grid_event({
                 'work_id': '92', 'action': 'author', 'epoch': library.author_grid.render_epoch,
             })
-            hub = library._author_browser
-            assert hub.visible and hub.saved_tab.props['aria-pressed'] == 'true'
-            assert tuple(hub.saved_gallery.cards) == ('101',)
+            assert library.state.selected_author_id == '92'
+            assert {page.work.work_id for page in library.state._pages} == {'101'}
             library.close()
     finally:
         client.delete()
@@ -444,8 +443,14 @@ def test_shelf_prefetch_uses_managed_cache_through_the_published_catalog(composi
     from pixivvault_nicegui.media import DemoImageCatalog
     from pixivvault_nicegui.shared_image_cache import SharedImageCache
     from test_managed_download_catalog import FakeWriter
+    from pixivvault_nicegui.saved_media_guard import MediaVerificationState, VERIFIED
 
-    snapshot, catalog, _ = build_managed_library(FakeWriter())
+    writer = FakeWriter()
+    writer._media_verification = MediaVerificationState()
+    for relative, receipt, digest in writer.rows:
+        writer._media_verification.mark('image', receipt['work_id'], VERIFIED,
+                                        generation=(relative, digest))
+    snapshot, catalog, _ = build_managed_library(writer)
     source = catalog
     if composite:
         composition = compose_library(LibrarySnapshot(()), snapshot, (), (),

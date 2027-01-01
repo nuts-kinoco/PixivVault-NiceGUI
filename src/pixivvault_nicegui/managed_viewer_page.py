@@ -78,8 +78,8 @@ def _prepare(owner):
     return pages, staging
 
 
-def _read(folder, work_id, page_no, page_count, author_id):
-    """Validate all page proof/bytes; unknown extras and links fail closed."""
+def _manifest(folder, work_id, page_no, page_count, author_id, owner):
+    """Validate one isolated page manifest without opening the payload."""
     _safe_path(folder)
     raw = _read_bounded(folder / 'receipt.json', MAX_RECEIPT_BYTES)
     value = json.loads(raw, object_pairs_hook=_json_unique)
@@ -93,7 +93,8 @@ def _read(folder, work_id, page_no, page_count, author_id):
     if value['version'] == 2:
         original_name(value['original_name'])
     spec = _decode(json.dumps(value['record']).encode('utf-8'))
-    if (spec.get('remote_id') != work_id or spec.get('page_count') != page_count
+    selection(work_id, page_no, spec.get('page_count'), spec.get('author_id'))
+    if (spec.get('remote_id') != work_id or page_count is not None and spec['page_count'] != page_count
             or author_id is not None and spec.get('author_id') != author_id):
         raise ManagedDownloadError('viewer page identity changed')
     if (type(value['saved_at']) is not str or len(value['saved_at']) > 64
@@ -114,13 +115,38 @@ def _read(folder, work_id, page_no, page_count, author_id):
             raise ManagedDownloadError('original filename format rejected')
     if ext is None or entry['name'] != f'page-{page_no+1}.{ext}':
         raise ManagedDownloadError('viewer page name rejected')
-    if {item.name for item in folder.iterdir()} != {'receipt.json', entry['name']}:
+    storage = getattr(owner, 'author_storage', None)
+    binding = storage.binding(spec['author_id'], hashlib.sha256(raw).hexdigest()) if storage else None
+    names = {item.name for item in folder.iterdir()}
+    if names != {'receipt.json', entry['name']} and not (binding and names == {'receipt.json'}):
         raise ManagedDownloadError('viewer page contents rejected')
-    data = _read_bounded(folder / entry['name'], MAX_PAGE_BYTES)
+    from .image_budget import dimensions_ok
+    if not dimensions_ok(entry['width'], entry['height']):
+        raise ManagedDownloadError('viewer page dimensions rejected')
+    if binding is None:
+        path = folder / entry['name']
+        _safe_path(path, file=True)
+        info = path.stat()
+        if info.st_nlink != 1 or info.st_size != entry['bytes']:
+            raise ManagedDownloadError('viewer page size changed')
+    return value, hashlib.sha256(raw).hexdigest(), binding
+
+
+def _verified_page(folder, work_id, page_no, page_count, author_id, owner, *, manifest=None):
+    value, digest, binding = manifest or _manifest(folder, work_id, page_no, page_count, author_id, owner)
+    entry = value['file']
+    data = (owner.author_storage.read(binding, 0, entry) if binding else
+            _read_bounded(folder / entry['name'], MAX_PAGE_BYTES))
     if (len(data) != entry['bytes'] or hashlib.sha256(data).hexdigest() != entry['sha256']
             or _image(data)[1:] != (entry['format'], entry['width'], entry['height'])):
         raise ManagedDownloadError('viewer page bytes changed')
-    return value, hashlib.sha256(raw).hexdigest()
+    return value, digest, data
+
+
+def _read(folder, work_id, page_no, page_count, author_id, owner=None):
+    """Existing full-byte verification for mutation, export and reuse."""
+    value, digest, _ = _verified_page(folder, work_id, page_no, page_count, author_id, owner)
+    return value, digest
 
 
 def save_page(owner, work_id, page_no, page_count, author_id, load_record):
@@ -151,7 +177,7 @@ def save_page(owner, work_id, page_no, page_count, author_id, load_record):
         _safe_path(final)
         relative = f'viewer-pages/{name}/receipt.json'
         if final.exists():
-            value, digest = _read(final, work_id, page_no, page_count, author_id)
+            value, digest = _read(final, work_id, page_no, page_count, author_id, owner)
             owner.assert_page_available(work_id, page_no,
                                         expected_work_state_token=work_state_token)
             return SavedViewerPage(work_id, page_no, page_count, relative, digest,
@@ -172,6 +198,11 @@ def save_page(owner, work_id, page_no, page_count, author_id, load_record):
                                     expected_work_state_token=work_state_token)
         data = read_saved_image(owner.client, urls[page_no])
         ext, fmt, width, height = _image(data)
+        suffix = '.' + original.rpartition('.')[2].lower()
+        if suffix not in {'png': ('.png',), 'jpeg': ('.jpg', '.jpeg'), 'webp': ('.webp',)}[fmt]:
+            # The bytes decide the format, as for a whole-work save. Keep the
+            # original stem and give it the extension of the verified image.
+            original = original_name((original.rpartition('.')[0] or original) + '.' + ext)
         if owner.closed:
             raise ManagedDownloadError('managed download is closed')
         owner.assert_page_available(work_id, page_no,
@@ -193,11 +224,25 @@ def save_page(owner, work_id, page_no, page_count, author_id, load_record):
         if owner.closed:
             raise ManagedDownloadError('managed download is closed')
         # No replace/overwrite. Failed staging remains inert for inspection.
-        with owner.work_lock(work_id):
-            owner.assert_page_available(work_id, page_no,
-                                        expected_work_state_token=work_state_token)
+        from .managed_root_writer import writer_fence
+        with writer_fence(owner.root), owner.work_lock(work_id):
+            def check():
+                owner.assert_page_available(work_id, page_no, expected_work_state_token=work_state_token)
+            check()
+            if owner.author_storage:
+                from .author_storage import Source
+                from .legacy_zip_export import legacy_filename, _INVALID_FILENAME
+                storage = owner.author_storage
+                target = legacy_filename(record.title, work_id, page_no, page_count, ext)
+                if storage.services.preferences.get_setting('use_work_folder', '0') == '1':
+                    target = _INVALID_FILENAME.sub('_', record.title)[:30] + f'({work_id})/' + original
+                row = Source(folder / filename, target, len(data), proof['file']['sha256'])
+                storage.publish(record.author_id, record.author_name, {hashlib.sha256(raw).hexdigest(): [row]}, check)
+                (folder / filename).unlink()
             folder.rename(final)
             _fsync_dir(pages)
-            _, digest = _read(final, work_id, page_no, page_count, author_id)
+            _, digest = _read(final, work_id, page_no, page_count, author_id, owner)
+        from .saved_ai_metadata import record_observation
+        record_observation(owner, work_id, digest, record.ai_type)
         return SavedViewerPage(work_id, page_no, page_count, relative, digest,
             f'viewer-pages/{name}/{filename}', False)

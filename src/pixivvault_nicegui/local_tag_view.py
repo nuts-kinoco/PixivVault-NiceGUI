@@ -38,10 +38,11 @@ def _gpu_stop_generation(arbiter):
 
 
 class LocalTagView:
-    def __init__(self, tagger, local_image, saved_works, saved_ids, *, image_token=None):
+    def __init__(self, tagger, local_image, saved_works, saved_ids, *, image_token=None, yield_when=None):
         self.tagger, self.local_image = tagger, local_image
         self.saved_works, self.saved_ids = saved_works, saved_ids
         self.image_token = image_token
+        self._yield_when = yield_when
         self._lock = RLock()
         self._entries = {}
         self._retired = []
@@ -55,14 +56,44 @@ class LocalTagView:
         subscribe = getattr(tagger, 'subscribe_invalidation', None)
         self._unsubscribe = subscribe(self.invalidate) if subscribe is not None else None
         self._stop = Event()
+        self._yield_wake = Event()
+        self._gpu_cancel = Event()
         self._gpu_paused = False
         self._resume_request = None
         self._timer = Thread(target=self._periodic, name='pv-local-tag-timer', daemon=True)
         self._timer.start()
 
+    def notify_yield_changed(self):
+        self._yield_wake.set()
+
+    def _should_yield(self):
+        yield_when = getattr(self, '_yield_when', None)
+        if yield_when is None:
+            return False
+        try:
+            return bool(yield_when())
+        except Exception:
+            return False
+
+    def _wait_while_yielding(self):
+        wake = getattr(self, '_yield_wake', None)
+        while not self._stop.is_set() and not self._closed:
+            DEFAULT_GPU_ARBITER.check_scope()
+            if wake is not None:
+                wake.clear()
+            if not LocalTagView._should_yield(self):
+                return True
+            if wake is not None:
+                wake.wait(0.25)
+            else:
+                self._stop.wait(0.25)
+        return False
+
     def _periodic(self):
         while not self._stop.wait(REFRESH_INTERVAL_SECONDS):
             try:
+                if LocalTagView._should_yield(self):
+                    continue
                 with self._lock:
                     metadata_only = self._running or self._gpu_paused
                 if metadata_only:
@@ -154,7 +185,12 @@ class LocalTagView:
         try:
             while True:
                 try:
-                    with DEFAULT_GPU_ARBITER.stop_scope():
+                    with self._lock:
+                        if self._stop.is_set():
+                            self._running = False
+                            return
+                        self._gpu_cancel = Event()
+                    with DEFAULT_GPU_ARBITER.stop_scope(cancel=self._gpu_cancel):
                         if generation is None or generation != _gpu_stop_generation(DEFAULT_GPU_ARBITER):
                             raise GpuInferenceStopped()
                         self._refresh_batches()
@@ -200,6 +236,8 @@ class LocalTagView:
                     return
 
     def _collect_entries(self, epoch, old):
+        if not self._wait_while_yielding():
+            return None, old
         fingerprint_for_scan = getattr(self.tagger, 'metadata_fingerprint', None)
         if fingerprint_for_scan is None:
             fingerprint_for_scan = self.tagger.current_fingerprint
@@ -207,6 +245,8 @@ class LocalTagView:
         updated = {}
         if fingerprint is not None:
             for wid in sorted(self._eligible()):
+                if not self._wait_while_yielding():
+                    break
                 DEFAULT_GPU_ARBITER.check_scope()
                 if self.epoch() != epoch:
                     break
@@ -288,8 +328,14 @@ class LocalTagView:
             counts['seed_saved'] = counts.get('seed_saved', 0) + amount
         return result if snapshot.epoch == self.epoch() else deepcopy(base)
 
+    def request_stop(self):
+        with self._lock:
+            self._stop.set()
+            self._yield_wake.set()
+            DEFAULT_GPU_ARBITER.cancel(self._gpu_cancel)
+
     def close(self):
-        self._stop.set()
+        self.request_stop()
         self._timer.join()
         if self._unsubscribe is not None:
             self._unsubscribe()

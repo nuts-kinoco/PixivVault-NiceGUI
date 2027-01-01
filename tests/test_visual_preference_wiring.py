@@ -78,54 +78,6 @@ def test_cuda_memory_pressure_from_ort(message):
     assert not cuda_memory_pressure(RuntimeError('Failed to allocate output tensor sequence'))
 
 
-@pytest.mark.parametrize('raise_inside', [False, True])
-def test_shared_lease_releases_only_its_token(tmp_path, raise_inside):
-    from contextlib import nullcontext
-    from pixivvault_nicegui.gpu_arbiter import SharedGpuLease
-
-    script = tmp_path / 'lease.py'
-    script.write_text("""
-import argparse
-import json
-from pathlib import Path
-import time
-
-parser = argparse.ArgumentParser()
-parser.add_argument('command')
-parser.add_argument('--owner', required=True)
-parser.add_argument('--pid')
-parser.add_argument('--vram-gib', type=int)
-parser.add_argument('--minutes', type=int)
-parser.add_argument('--wait', type=float)
-parser.add_argument('--token')
-args = parser.parse_args()
-assert args.owner == 'PV'
-state = Path(__file__).with_suffix('.state')
-if args.command == 'acquire':
-    assert int(args.pid) > 0 and args.vram_gib == 6 and 0 < args.minutes <= 30 and args.wait == 0
-    state.write_text('first')
-    print('acquired', json.dumps(dict(token='first', expires=time.time() + 60)))
-elif args.command == 'release':
-    assert args.token == 'first'
-    with state.with_suffix('.attempts').open('a') as log:
-        log.write('release\\n')
-    if state.read_text() != args.token:
-        print('token mismatch (the lease was re-acquired by someone else)')
-        raise SystemExit(1)
-    state.write_text('released')
-    print('released')
-""", encoding='utf-8')
-    lease = SharedGpuLease(script)
-    with (pytest.raises(ValueError) if raise_inside else nullcontext()):
-        with lease.acquire(Event()):
-            if raise_inside:
-                script.with_suffix('.state').write_text('other')
-                raise ValueError('synthetic inference failure')
-    assert script.with_suffix('.attempts').read_text().splitlines() == ['release']
-    assert script.with_suffix('.state').read_text() == ('other' if raise_inside else 'released')
-
-
-
 def test_service_starts_manually_and_switches_account_scopes(tmp_path):
     from types import SimpleNamespace
 
@@ -239,35 +191,6 @@ def test_status_label_describes_waiting_lease():
 
 
 
-def test_busy_shared_gpu_waits_and_global_stop_cancels(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
-    from pixivvault_nicegui import visual_preference_worker as wiring
-    from pixivvault_nicegui.gpu_arbiter import GpuInferenceArbiter, SharedGpuLease
-
-    script = tmp_path / 'lease.py'
-    script.write_text("import sys; raise SystemExit(2 if sys.argv[1] == 'acquire' else 1)")
-    arbiter = GpuInferenceArbiter()
-    called = Event()
-
-    def unexpected_inference(*args, **kwargs):
-        called.set()
-        raise AssertionError('prediction while another application holds the lease')
-
-    monkeypatch.setattr(wiring, 'EgaraInference', unexpected_inference)
-    worker = VisualPreferenceWorker(store_at(tmp_path / 'visual'), tmp_path / 'fake.onnx',
-                                    gpu_arbiter=arbiter, shared_lease=SharedGpuLease(script))
-    try:
-        worker.start()
-        assert worker.submit_image('1', 0, SimpleNamespace(variant='regular_view', data=b'image'))
-        wait_for(lambda: worker.status()['waiting_for_lease'])
-        arbiter.release_all()
-        wait_for(lambda: worker.status()['phase'] == 'paused')
-        assert not called.is_set()
-    finally:
-        worker.stop()
-
-
 def test_visual_lease_releases_after_vram_and_before_runtime_close(tmp_path, monkeypatch):
     import struct
     from contextlib import contextmanager
@@ -285,24 +208,35 @@ def test_visual_lease_releases_after_vram_and_before_runtime_close(tmp_path, mon
         def acquire(self, cancel):
             calls.append('acquire')
             try:
-                yield time() + 120
+                yield SimpleNamespace(expires=time() + 600, renew=lambda: time() + 600)
             finally:
                 calls.append('release')
+
+    arbiter = gpu_arbiter.GpuInferenceArbiter(shared_lease=Lease())
 
     class Predictor:
         def __init__(self, model, *, provider, **kwargs):
             assert provider == 'cuda'
-            calls.append('load')
+            self.resident = False
 
         def infer_with_meta(self, image):
-            entered.set()
-            assert resume.wait(5)
-            return {wiring.STYLE: struct.pack('<1024f', 1, *([0] * 1023))}, 'cuda'
+            with arbiter.acquire(self):
+                calls.append('load')
+                arbiter.retain_session(self)
+                self.resident = True
+                entered.set()
+                assert resume.wait(5)
+                return {wiring.STYLE: struct.pack('<1024f', 1, *([0] * 1023))}, 'cuda'
 
         def close(self):
-            calls.append('vram')
+            if self.resident:
+                calls.append('vram')
+                self.resident = False
+                arbiter.forget_session(self)
 
-    monkeypatch.setattr(gpu_arbiter, 'SharedGpuLease', Lease)
+        release_session = close
+
+    monkeypatch.setattr(wiring, 'DEFAULT_GPU_ARBITER', arbiter)
     monkeypatch.setattr(wiring, 'EgaraInference', Predictor)
     reader = SimpleNamespace(_verified_identity='123', close=lambda: calls.append('reader'))
     services = ApplicationServices(live_client=reader, preferences_root=tmp_path / 'preferences',
@@ -425,26 +359,6 @@ def test_owned_visual_database_can_be_cleared_after_open_fails(tmp_path):
         services.close()
 
 
-def test_lease_failure_is_reported_with_no_subprocess_output(tmp_path):
-    from pixivvault_nicegui.gpu_arbiter import SharedGpuLease, SharedGpuLeaseReleaseError
-
-    script = tmp_path / 'lease.py'
-    script.write_text('''
-import json
-import sys
-import time
-if sys.argv[1] == 'acquire':
-    print('acquired', json.dumps({'token': 'fake', 'expires': time.time() + 100}))
-else:
-    print('fake')
-    raise SystemExit(3)
-''', encoding='utf-8')
-    with pytest.raises(SharedGpuLeaseReleaseError, match='^shared GPU lease release unconfirmed$'):
-        with SharedGpuLease(script).acquire(Event()):
-            pass
-
-
-
 def test_idle_mode_opts_into_shadow_analysis_without_enabling_correction(tmp_path):
     from types import SimpleNamespace
 
@@ -470,64 +384,3 @@ def test_idle_mode_opts_into_shadow_analysis_without_enabling_correction(tmp_pat
         wait_for(lambda: worker.status()['phase'] == 'paused')
     finally:
         services.close()
-
-
-
-def test_start_rechecks_release_outcome_after_join(tmp_path, monkeypatch):
-    import struct
-    from contextlib import contextmanager
-    from threading import Thread
-    from time import time
-    from types import SimpleNamespace
-
-    from pixivvault_nicegui import visual_preference_worker as wiring
-    from pixivvault_nicegui.gpu_arbiter import GpuInferenceArbiter, SharedGpuLeaseReleaseError
-
-    releasing, resume, joining = Event(), Event(), Event()
-
-    class Lease:
-        @contextmanager
-        def acquire(self, stop):
-            yield time() + 120
-            releasing.set()
-            assert resume.wait(5)
-            raise SharedGpuLeaseReleaseError('synthetic release failure')
-
-    predictor = SimpleNamespace(close=lambda: None,
-        infer_with_meta=lambda _data: ({wiring.STYLE: struct.pack('<1024f', 1, *([0] * 1023))}, 'cuda'))
-    monkeypatch.setattr(wiring, 'EgaraInference', lambda *args, **kwargs: predictor)
-    arbiter = GpuInferenceArbiter()
-    worker = VisualPreferenceWorker(store_at(tmp_path / 'visual'), tmp_path / 'fake.onnx',
-                                    gpu_arbiter=arbiter, shared_lease=Lease())
-    join = worker._join
-    errors = []
-
-    def report_join(thread, timeout):
-        joining.set()
-        join(thread, timeout)
-
-    def restart():
-        try:
-            worker.start()
-        except RuntimeError as error:
-            errors.append(error)
-
-    monkeypatch.setattr(worker, '_join', report_join)
-    thread = Thread(target=restart)
-    worker.start()
-    try:
-        worker.submit_image('1', 0, SimpleNamespace(variant='regular_view', data=b'image'))
-        assert releasing.wait(5)
-        arbiter.release_all()
-        thread.start()
-        assert joining.wait(5)
-        resume.set()
-        thread.join(5)
-        assert not thread.is_alive()
-        assert errors and worker.status()['phase'] != 'running'
-    finally:
-        resume.set()
-        if thread.ident is not None:
-            thread.join(5)
-        with pytest.raises(SharedGpuLeaseReleaseError):
-            worker.stop()

@@ -39,7 +39,7 @@ def test_routes_snapshot_preferences(monkeypatch):
             v=PreferencesView(store,extension_status=lambda:'running',extension_snapshot=b.response_snapshot)
             v.open()
             labels=[getattr(e,'text','') for e in v.dialog.descendants()]
-            assert any('200 1 / 400 1 / 503 1' in t for t in labels if isinstance(t,str))
+            assert any('成功(200) 1件 / 不正(400) 1件 / 利用不可(503) 1件' in t for t in labels if isinstance(t,str))
             assert any('正常応答 1' in t and 'コマンド不正 1' in t and '状態取得不可 1' in t for t in labels if isinstance(t,str))
             v.close()
     finally:

@@ -50,18 +50,23 @@ def _legacy_download_interval(value):
 SPECS = (
     PreferenceSpec('auto_archive_new_users', 'legacy new author archive default', '0', ('0', '1'), 'ui_internal'),
     PreferenceSpec('automation_nav_hint_seen', 'automation navigation hint', '0', ('0', '1'), 'ui_internal'),
-    PreferenceSpec('local_tagger_path', 'model path', r'S:\EMAKINOCO-Models\tagger\wd-swinv2-tagger-v3', (), 'local_tagger_internal'),
+    PreferenceSpec('local_tagger_path', 'model path', '', (), 'local_tagger_internal'),
     PreferenceSpec('local_tagger_enabled', 'enabled', '1', ('0','1'), 'local_tagger_internal'),
+    PreferenceSpec('local_saved_tag_backfill_enabled', 'saved tag backfill', '0', ('0','1'), 'local_tagger_internal'),
     PreferenceSpec('local_tagger_receipt', 'receipt', '', (), 'local_tagger_internal'),
     PreferenceSpec('view_history_layout', '閲覧履歴の表示', 'grid', ('grid','list'), 'ui_internal'),
+    PreferenceSpec('viewer_layout', '見開き', 'single', ('single', 'spread'), 'ui_internal'),
+    PreferenceSpec('viewer_binding', '綴じ方向', 'right', ('right', 'left'), 'ui_internal'),
+    PreferenceSpec('viewer_cover', '表紙を単独で表示', '1', ('0', '1'), 'ui_internal'),
+    PreferenceSpec('viewer_local_preload', '', '1', ('0', '1'), 'ui_internal'),
     PreferenceSpec('grid_card_size_mode', 'カードサイズ', 'large', ('large','medium','small'), '表示'),
     PreferenceSpec('use_work_folder','作品ごとのフォルダーを使う','0',('0','1'),'保存'),
-    PreferenceSpec('nana7mi_shaft_refresh_interval_hours', 'Nana7mi借用アカウント自動更新間隔', '24', ('1','6','12','24','48'), '保存'),
+    PreferenceSpec('nana7mi_shaft_refresh_interval_hours', '借用アカウント自動更新間隔', '24', ('1','6','12','24','48'), '保存'),
     PreferenceSpec('novel_save_format', '小説の保存形式', 'epub', ('epub','txt','both'), '保存'),
     PreferenceSpec('ugoira_save_format', 'うごイラの保存形式', 'gif', ('gif','mp4','folder'), '保存'),
-    PreferenceSpec('zip_all_after_download', '作者のダウンロード完了後ZIPにする', '0', ('0','1'), '保存'),
+    PreferenceSpec('zip_all_after_download', '全作者の作品をZIPに保存する', '1', ('0','1'), '保存'),
     PreferenceSpec('bookmark_download_mode', 'ブックマークの保存方法', 'direct', ('direct','link'), '保存'),
-    PreferenceSpec('bookmark_auto_refresh', 'マイブックマークを開いた時に自動更新', '1', ('0','1'), '通信'),
+    PreferenceSpec('bookmark_auto_refresh', 'マイブックマークを開くときに保存済み一覧を読み込む', '1', ('0','1'), '通信'),
     PreferenceSpec('auto_following_sync', '認証確認後にフォロー中リストを自動同期', '1', ('0','1'), '通信'),
     PreferenceSpec('legacy_novel_thumbnail_auto', '旧ライブラリの小説サムネイルを自動取得', '1', ('0','1'), '通信'),
     PreferenceSpec('pixiv_actions_enabled', 'Pixiv操作（ブクマ・フォロー）', '1', ('0','1'), '通信'),
@@ -85,6 +90,7 @@ SPECS = (
     PreferenceSpec('pixiv_disk_thumbnail_cache_size_gb', '全タブ共有ディスクキャッシュ上限（GB）', '12', ('4','8','12','16','24','32'), 'キャッシュ'),
     PreferenceSpec('minimize_to_tray', '最小化時にタスクトレイに格納', '1', ('0','1'), 'Windows'),
     PreferenceSpec('enable_notifications', '通知', '1', ('0','1'), 'Windows'),
+    PreferenceSpec('external_viewer_path', '外部ビューアの実行ファイル', '', (), 'Windows'),
 )
 SPEC_BY_KEY = MappingProxyType({spec.key: spec for spec in SPECS})
 LEGACY_GENERAL_PREFERENCE_KEYS = (
@@ -255,7 +261,14 @@ class PreferencesStore:
 
     @staticmethod
     def _validate(key,value):
+        # First-run scheduling defaults live here until a managed ledger exists.
+        if key == 'auto_check_interval_hours' and value in ('0', '6', '12', '24', '48'):
+            return
+        if key == 'check_on_startup' and value in ('0', '1'):
+            return
         if key in ('local_tagger_path', 'local_tagger_receipt') and type(value) is str and len(value) <= 32767 and '\x00' not in value:
+            return
+        if key == 'external_viewer_path' and type(value) is str and len(value) <= 32767 and not any(c in value for c in ('\x00', '\r', '\n')):
             return
         if key == 'download_interval' and type(value) is str and _legacy_download_interval(value) == value:
             return

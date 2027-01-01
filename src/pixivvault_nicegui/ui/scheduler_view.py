@@ -6,7 +6,9 @@ import sqlite3
 from datetime import datetime, timezone
 from threading import Event
 from uuid import uuid4
-from .view_lifetime import register_view_cleanup
+from .artwork_status import DETAIL_UNCONFIRMED
+from .view_lifetime import activate_reused_detail_timer, register_view_cleanup
+from .network_stop_message import FORBIDDEN_SCOPE
 from ..account_scope import AccountMismatch, require_same_account
 from ..following_sync import subscribe_owner_on_loop
 from ..legacy_author_sync import LegacyAuthorSourceError
@@ -19,9 +21,10 @@ from .action_controls import notify_action, outlined_input, outlined_select, pri
 STATUS_LABELS = {
     'never': '未実行', 'saved': '完了', 'queued': '受付済み', 'running': '実行中',
     'deferred': '保留', 'failed': '失敗', 'error': 'エラー', 'empty': '対象なし',
-    'partial': '一部完了', 'unknown': '不明', 'interrupted': '中断',
+    'partial': '一部完了', 'unknown': '不明', 'interrupted': '中断', 'stopped': '停止',
 }
 FAILED_STATUSES = {'failed', 'error', 'interrupted'}
+_UNSET = object()
 
 
 def format_next_due(value):
@@ -59,11 +62,17 @@ class SchedulerView:
         self._stop_owner = None
         self._completion_notification = None
         self._hidden_star_draft = None
+        self._preauth_base = None
+        self._preauth_conflict = False
         self._busy = False
         self._confirming = False
         self._settings_dirty = False
         self._loading_settings = False
         self._refresh_pending = False
+        self._status_label = None
+        self._status_error = False
+        self._hosted_next = None
+        self._automation_running = False
         with ui.column().classes('pv-scheduler-view w-full gap-2').props('data-testid=scheduler-view') as self.root:
             ui.label('お気に入り作者の定期チェック').classes('pv-library-heading pv-serif-heading')
             ui.label('☆を付けた作者全員をチェックします（☆はダウンロード画面で変更できます）。'
@@ -76,7 +85,7 @@ class SchedulerView:
                 self.ack_button = secondary_button('中断状態を確認して解除', self.acknowledge, testid='scheduler-ack')
                 self._show_acknowledgement(False)
                 if hosted:
-                    self.stop_button = secondary_button('取得の停止を要求', self.request_dispatch_stop,
+                    self.stop_button = secondary_button('取得の停止を要求', self.request_dispatch_stop, outline=True,
                                                         testid='scheduler-stop')
                     self.stop_button.disable()
             with ui.row().classes('w-full items-baseline gap-x-4 gap-y-1'):
@@ -86,6 +95,7 @@ class SchedulerView:
             if hosted:
                 self.automation_status = ui.label('').classes('pv-subtitle').props(
                     'data-testid=scheduler-automation-status')
+                self.automation_status.set_visibility(False)
             self.action_notice = ui.label('').classes('pv-subtitle pv-tone-b-notice').props(
                 'data-testid=scheduler-action-notice role=status')
             with ui.expansion('定期チェックの設定', icon='settings').props(
@@ -112,6 +122,12 @@ class SchedulerView:
             for control in (self.interval, self.startup, self.authors):
                 control.on_value_change(lambda _: self._mark_settings_dirty())
         self._set_controls(False)
+        self._startup_preferences = (services.preferences if getattr(services, 'profile_root', None) is not None
+                                     and services.managed_downloads is None else None)
+        if self._startup_preferences is not None:
+            self.authors.set_visibility(False)
+            self.account_label.set_text('認証後に☆を付けた作者が対象になります。')
+            self._load_startup_preferences()
         self._refreshing = False
         self._background_refresh_tasks: set[asyncio.Task] = set()
         self._timer = ui.timer(5.0, self.refresh, active=not hosted, immediate=not hosted)
@@ -122,10 +138,18 @@ class SchedulerView:
     def set_detail_active(self, active):
         if self.closed or active == self._detail_active:
             return
+        if active and self._startup_preferences is None:
+            timer = activate_reused_detail_timer(self.root, self._timer, 5.0, self.refresh)
+            if timer is None:
+                return
+            self._timer = timer
         self._detail_active = active
         self._detail_epoch += 1
         if active:
-            self._timer.activate()
+            if self._startup_preferences is not None:
+                if not self._settings_dirty:
+                    self._load_startup_preferences()
+                return
             try:
                 asyncio.get_running_loop()
             except RuntimeError:
@@ -134,10 +158,31 @@ class SchedulerView:
         else:
             self._timer.deactivate()
 
-    def update_automation_controls(self, state, running):
-        self.automation_status.set_text(state)
+    def update_automation_controls(self, state, running, *, next_display=_UNSET):
+        show_live = bool(running)
+        was_running = self._automation_running
+        self._automation_running = show_live
+        self.automation_status.set_text(state if show_live else '')
+        self.automation_status.set_visibility(show_live)
         runner = getattr(self.services, 'managed_schedule_runner', None)
         self.stop_button.set_enabled(bool(running and state == '実行中' and runner is not None))
+        if next_display is not _UNSET:
+            self._hosted_next = next_display
+        if self.hosted:
+            self._render_status()
+            if was_running and not show_live and self._detail_active and not self.closed and self._startup_preferences is None:
+                try:
+                    asyncio.get_running_loop()
+                except RuntimeError:
+                    pass
+                else:
+                    self._schedule_refresh()
+
+    def _render_status(self):
+        if self._status_label is None:
+            return
+        self._show_notice(self.status, f'定期状態: {self._status_label} / 次回: {self._hosted_next or "—"}',
+                          error=self._status_error)
 
     def request_dispatch_stop(self):
         runner = getattr(self.services, 'managed_schedule_runner', None)
@@ -154,6 +199,7 @@ class SchedulerView:
             self._show_notice(self.action_notice, '現在の定期チェックを確認できません', error=True)
 
     def _show_status(self, text, *, error=False):
+        self._status_label = None
         self._show_notice(self.status, text, error=error)
 
     @staticmethod
@@ -182,8 +228,27 @@ class SchedulerView:
             self._settings_dirty = True
             self._enable_save()
 
+    def _load_startup_preferences(self):
+        snapshot = self._startup_preferences.snapshot()
+        self.revision = snapshot.revision
+        self._loading_settings = True
+        try:
+            self.interval.set_value(snapshot.values.get('auto_check_interval_hours', '24'))
+            self.startup.set_value(snapshot.values.get('check_on_startup', '0') == '1')
+        finally:
+            self._loading_settings = False
+        self._settings_dirty = False
+        self.interval.enable()
+        self.startup.enable()
+        self.discard_button.enable()
+        self._enable_save()
+        self._show_status('定期状態: 認証前に間隔と起動時の動作を設定できます。')
+
     def _enable_save(self):
         self.discard_button.set_visibility(self._settings_dirty)
+        if getattr(self, '_startup_preferences', None) is not None:
+            self.save_button.set_enabled(self._settings_dirty and not self._busy)
+            return
         ledger = self.services.managed_scheduler
         if ledger is None or self.revision is None:
             return
@@ -220,19 +285,51 @@ class SchedulerView:
     def _load(self, ledger):
         guarded = getattr(ledger, '_account_guard', False)
         account_id = self._settings_account
-        if not self._settings_dirty:
+        account_read_failed = False
+        if not self._settings_dirty or (self._preauth_base is not None and account_id is None):
             try:
                 account_id = ledger.favourite_account()
             except (OSError, RuntimeError, sqlite3.Error):
                 account_id = None
+                account_read_failed = True
         editor = self._editor(ledger, account_id) if guarded else None
         state = editor.state if editor is not None else ledger.snapshot()
+        lookup_account = account_id
+        if self._settings_dirty and self._preauth_base is not None and editor is not None:
+            if (state.interval_hours, state.startup_check) != self._preauth_base:
+                self._preauth_conflict = True
+            if self._settings_account is None and self._hidden_star_draft is None:
+                # Only global fields were available before identity verification.
+                self._settings_account = account_id
+                self._loading_settings = True
+                try:
+                    self.authors.set_value(','.join(editor.authors))
+                    self._loaded_authors = self.authors.value or ''
+                    self._stars_unknown_in_form = False
+                finally:
+                    self._loading_settings = False
+            if (not self._preauth_conflict and self._settings_account == account_id
+                    and not self._stars_unknown_in_form
+                    and ','.join(editor.authors) == self._loaded_authors):
+                self.revision = state.revision
         if guarded and editor is None and not self._settings_dirty:
             # A new unverified editor has only global controls, including OFF.
             account_id = None
         if not self._settings_dirty:
             # The revision belongs to the editable form, even during a poll.
             self.revision = state.revision
+            reader = getattr(self.services, 'live_client', None)
+            book = getattr(ledger, '_favourites_source', None)
+            preauth = (guarded and editor is None and reader is not None and not account_read_failed
+                       and getattr(reader, '_verified_identity', None) is None
+                       and getattr(book, 'following', None) is not None)
+            if preauth and lookup_account is not None:
+                try:
+                    ledger.favourites(lookup_account)
+                except (OSError, RuntimeError, sqlite3.Error):
+                    preauth = False
+            self._preauth_base = (state.interval_hours, state.startup_check) if preauth else None
+            self._preauth_conflict = False
             self._stop_owner = editor.owner if editor is not None else None
             self._hidden_star_draft = None
             self._loading_settings = True
@@ -266,8 +363,11 @@ class SchedulerView:
             self._show_status('定期状態: 実行履歴の紐づけを確認できません')
             return
         status_label = STATUS_LABELS.get(status, '状態不明')
-        self._show_status(f'定期状態: {status_label} / 次回: {format_next_due(state.next_due_utc)}',
-                          error=status in FAILED_STATUSES)
+        self._status_label = status_label
+        self._status_error = status in FAILED_STATUSES
+        if not self.hosted:
+            self._hosted_next = format_next_due(state.next_due_utc)
+        self._render_status()
 
     def _show_acknowledgement(self, visible):
         self.ack_button.set_visibility(visible)
@@ -430,6 +530,10 @@ class SchedulerView:
 
     def discard_changes(self):
         """Explicitly abandon stale edits and adopt the newest CAS revision."""
+        if not self.closed and self._startup_preferences is not None:
+            self._load_startup_preferences()
+            self._show_notice(self.action_notice, '')
+            return
         if self.closed or self.services.managed_scheduler is None:
             return
         if self._busy:
@@ -484,7 +588,7 @@ class SchedulerView:
             self._finish_action()
 
     async def refresh(self, *, ensure_after_current: bool = False):
-        if self.closed or not self._detail_active:
+        if self.closed or not self._detail_active or self._startup_preferences is not None:
             return
         if self._refreshing:
             # Queue explicit user/manual-run refreshes, but do not let every
@@ -497,6 +601,10 @@ class SchedulerView:
         try:
             ledger = self.services.managed_scheduler
             if ledger is None:
+                if (getattr(self.services, 'profile_root', None) is not None
+                        and self.services.preferences is None and self.services.managed_downloads is None):
+                    self._show_status('定期状態: 利用できません')
+                    return
                 initialize = getattr(self.services, 'enable_managed_scheduler', None)
                 if initialize is None:
                     self._show_status('定期状態: 利用できません')
@@ -563,10 +671,13 @@ class SchedulerView:
                     notification_error = True
             if history:
                 latest = history[0]
-                status_label = STATUS_LABELS.get(latest['status'], '状態不明')
+                status_label = ('対象あり・実行中のため見送り'
+                                if latest.get('error_code') == 'run_active'
+                                else STATUS_LABELS.get(latest['status'], '状態不明'))
                 if latest['status'] in {'failed', 'error'}:
                     self._show_retry(latest['status'])
-                finished = latest['finished_utc'] or ('実行中' if latest['status'] == 'running' else '完了日時なし')
+                finished = (format_next_due(latest['finished_utc']) if latest['finished_utc']
+                            else ('実行中' if latest['status'] == 'running' else '完了日時なし'))
                 self._show_notice(self.history_label,
                     f'最終実行: {status_label} / 受付 {latest["accepted"]}件 / '
                     f'保留 {latest["deferred"]}件 / {finished}', error=latest['status'] in FAILED_STATUSES)
@@ -596,6 +707,18 @@ class SchedulerView:
             return
         if self._busy:
             self._show_notice(self.action_notice, '処理中です。完了後に設定を保存してください')
+            return
+        if self._startup_preferences is not None:
+            from ..preferences import PreferencesError
+            try:
+                self._startup_preferences.update({
+                    'auto_check_interval_hours': self.interval.value,
+                    'check_on_startup': '1' if self.startup.value else '0',
+                }, expected_revision=self.revision)
+                self._load_startup_preferences()
+                self._show_notice(self.action_notice, '設定を保存しました。')
+            except (PreferencesError, sqlite3.Error):
+                self._show_notice(self.action_notice, '設定を保存できません。編集を破棄して再読込してください。', error=True)
             return
         self._busy = True
         self._show_notice(self.action_notice, '')
@@ -713,18 +836,44 @@ class SchedulerView:
         if self._settings_dirty:
             self._show_notice(self.action_notice, '未保存の設定があります。保存または破棄してからチェックしてください')
             return
+        runner = getattr(self.services, 'managed_schedule_runner', None)
+        manual_runner = runner if (runner is not None and callable(getattr(runner, 'begin_manual_dispatch', None))) else None
+        cancellation = None
+        handed_off = False
+        ledger = self.services.managed_scheduler
+        if manual_runner is not None:
+            try:
+                cancellation = manual_runner.begin_manual_dispatch()
+            except Exception as error:
+                self._show_notice(self.action_notice, check_failure_message(error), error=True)
+                return
+            if cancellation is None:
+                self._show_notice(self.action_notice, '定期チェックを実行中です。完了または停止後にもう一度操作してください')
+                return
+        else:
+            cancellation = self.services._scheduler_cancel_event
         self._busy = True
         self._show_notice(self.action_notice, '作者一覧を確認中です。受付件数を集計しています…')
         self.run_button.set_enabled(False)
         self.save_button.set_enabled(False)
+        if self.hosted and manual_runner is not None:
+            self.update_automation_controls('実行中', True)
+        slot = f'manual-{uuid4().hex}'
         try:
             from ..managed_scheduler import reserve_scheduler_dispatch, submit_author_batch
-            ledger = self.services.managed_scheduler
-            slot = f'manual-{uuid4().hex}'
             guarded = getattr(ledger, '_account_guard', False)
             owner = self._settings_owner
             if guarded:
                 self._verify_result(owner)
+
+            def on_batch_started(stop_callback):
+                if manual_runner is not None:
+                    manual_runner.attach_manual_stop(cancellation, stop_callback)
+
+            def on_manual_complete(*, outcome='waiting', keep_failure=False):
+                if manual_runner is not None:
+                    manual_runner.finish_manual_dispatch(
+                        cancellation, outcome=outcome, slot=slot, keep_failure=keep_failure)
 
             def submit():
                 with reserve_scheduler_dispatch(self.services):
@@ -735,25 +884,45 @@ class SchedulerView:
                     dispatch = getattr(self.services, 'dispatch_author_check', None)
                     displayed = {} if owner is None else {'displayed_owner': owner}
                     if dispatch is not None:
-                        return dispatch(ledger, slot, self.services._scheduler_cancel_event, wait=False, **displayed)
+                        return dispatch(ledger, slot, cancellation, wait=False,
+                                        on_batch_started=on_batch_started,
+                                        on_manual_complete=on_manual_complete, **displayed)
                     source = getattr(self.services, 'scheduler_favourite_authors', None)
                     authors = source() if source is not None else ledger.favourites()
                     if source is not None:
                         ledger._sync_favourites(authors)
                     return submit_author_batch(self.services, authors,
-                                               cancellation=self.services._scheduler_cancel_event,
+                                               cancellation=cancellation,
                                                ledger=ledger, slot=slot, **displayed)
             result = await asyncio.to_thread(submit)
+            handed_off = bool(result.get('started'))
+            if not handed_off:
+                if (not result.get('skipped_active') and hasattr(ledger, '_record_manual_outcome')
+                        and getattr(self.services, 'batch_runs', None) is None):
+                    bound = ledger._bound_account() if hasattr(ledger, '_bound_account') else None
+                    manual_status = ('stopped' if cancellation.is_set()
+                                     else 'queued' if result.get('accepted') else 'empty')
+                    ledger._record_manual_outcome(status=manual_status, account_id=bound)
+                if manual_runner is not None:
+                    outcome = 'stopped' if cancellation.is_set() else 'waiting'
+                    manual_runner.finish_manual_dispatch(cancellation, outcome=outcome, slot=slot)
             if self.closed:
                 return
             if guarded:
                 self._verify_result(owner)
-            if result.get('started'):
+            if handed_off:
                 self._show_notice(self.action_notice, f'☆作者 {result["authors"]}人のチェックを始めました。進捗はダウンロード画面で確認できます')
-            elif not self.closed:
+                self._schedule_refresh()
+            elif cancellation.is_set():
+                self._show_notice(self.action_notice, '定期チェックの停止を受け付けました')
+                if self.hosted and manual_runner is not None:
+                    self.update_automation_controls('停止しました', False)
+                self._schedule_refresh()
+            else:
                 self._show_notice(self.action_notice,
                     f'受付 {result["accepted"]}件、保留 {result["deferred"]}件。保存結果はキューで確認してください')
-            if not self.closed and not result.get('started'):
+                if self.hosted and manual_runner is not None:
+                    self.update_automation_controls('予定待ち', False)
                 self.history_label.set_visibility(True)
                 self._show_notice(self.history_label,
                     f'今回のチェック: 受付 {result["accepted"]}件 / 保留 {result["deferred"]}件 / 保存結果を確認中')
@@ -763,9 +932,38 @@ class SchedulerView:
                 # the UI only needs a background history refresh.
                 self._schedule_refresh()
         except Exception as error:
+            from ..acquisition_stop import stop_code
+            from ..job_service import JobCancelled
+            from ..managed_network_stop_gate import ManagedNetworkStopped
+            cancelled_by_user = isinstance(error, JobCancelled) and cancellation.is_set()
+            account_error = isinstance(error, (ScheduleAccountError, AccountMismatch))
+            if not handed_off:
+                if not account_error and hasattr(ledger, '_record_manual_outcome'):
+                    try:
+                        bound = ledger._bound_account() if hasattr(ledger, '_bound_account') else None
+                        if not (getattr(ledger, '_account_guard', False) and bound is None):
+                            ledger._record_manual_outcome(
+                                status='stopped' if cancelled_by_user else 'error', account_id=bound)
+                    except (ScheduleAccountError, AccountMismatch, OSError, sqlite3.Error):
+                        pass
+                if manual_runner is not None:
+                    outcome = ('stopped' if cancelled_by_user
+                               else 'waiting' if account_error
+                               else 'blocked' if (isinstance(error, ManagedNetworkStopped)
+                                                  or stop_code(error) in ('verification_pending', 'retry_pending')
+                                                  or getattr(error, 'process_rate_stopped', False))
+                               else 'failed')
+                    manual_runner.finish_manual_dispatch(
+                        cancellation, outcome=outcome, slot=slot, keep_failure=account_error)
             if not self.closed:
-                self._show_account(ledger)
-                self._show_notice(self.action_notice, check_failure_message(error), error=True)
+                if self.hosted and manual_runner is not None and not handed_off:
+                    self.update_automation_controls('停止しました' if cancelled_by_user else '予定待ち', False)
+                if cancelled_by_user:
+                    self._show_notice(self.action_notice, '定期チェックの停止を受け付けました')
+                    self._schedule_refresh()
+                else:
+                    self._show_account(ledger)
+                    self._show_notice(self.action_notice, check_failure_message(error), error=True)
         finally:
             self._finish_action()
 
@@ -783,7 +981,7 @@ def check_failure_message(error):
     if isinstance(error, LegacyAuthorSourceError):
         return '参照用データベースまたは画像フォルダーを確認できません。参照先を確認してください'
     from ..managed_network_stop_gate import ManagedNetworkStopped, ManagedNetworkGateBusy, ManagedNetworkGateStorageError
-    from ..pixiv_read_client import HTTPStatusRejected, AuthenticationMissing
+    from ..pixiv_read_client import HTTPStatusRejected, AuthenticationMissing, ArtworkDetailUnconfirmed
     if isinstance(error, ScheduleConfirmationUnavailable):
         return CONFIRMATION_STATUS.get(error.reason, '定期チェックの認証を確認できません。')
     if isinstance(error, (ScheduleAccountError, AccountMismatch)):
@@ -791,11 +989,15 @@ def check_failure_message(error):
             return '定期チェックの既存データの出所を確認できません。データを保持して停止しました。'
         return '定期チェックの同期先または台帳が別のアカウントです。既存データを保持して停止しました。画面を再読込してください。'
     if isinstance(error, ManagedNetworkStopped):
+        if error.status_code == 403:
+            return 'HTTP 403による取得停止が記録されています（アクセス拒否）。' + FORBIDDEN_SCOPE
         return f'HTTP {error.status_code}による取得停止が記録されています。取得停止の確認・回復で状態を確認してください。'
     if isinstance(error, ManagedNetworkGateBusy):
         return '別の取得処理が通信記録を使用中です。完了を待って再確認してください。'
     if isinstance(error, ManagedNetworkGateStorageError):
         return '前の送信結果が不確か、または通信記録を確認できないため停止しました。「取得停止の確認・回復」を開いて確認してください。'
+    if isinstance(error, ArtworkDetailUnconfirmed):
+        return DETAIL_UNCONFIRMED
     if isinstance(error, AuthenticationMissing):
         return '認証情報を確認できません。Cookieの読込・認証状態を確認してください。'
     if isinstance(error, HTTPStatusRejected):
@@ -806,5 +1008,5 @@ def check_failure_message(error):
             return '通信先がHTTP 404を返したためチェックを完了できませんでした。作者IDと作品の公開状態を確認して、再実行してください。'
         return f'通信先がHTTP {error.status_code}を返したためチェックを完了できませんでした。'
     if isinstance(error, (TimeoutError, ConnectionError, OSError)):
-        return '通信または保存先へのアクセスに失敗しました。接続状態と試験保存先を確認してください。'
+        return '通信または保存先へのアクセスに失敗しました。接続状態と保存先を確認してください。'
     return '作者情報またはチェック結果を確認できませんでした。作者ID・接続状態・保存先を確認して再実行してください。'

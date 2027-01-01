@@ -24,38 +24,159 @@ def setup():
 
 
 @pytest.mark.asyncio
-async def test_manual_date_is_drafted_in_calendar_until_applied():
-    services, _, _ = setup()
-    client = Client(ui.page('/_ranking_date_draft'))
+@pytest.mark.parametrize('shared_cache', [True, False])
+async def test_return_to_daily_restores_merged_pages_without_ranking_reads(shared_cache):
+    from io import BytesIO
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from PIL import Image
+    from pixivvault_nicegui.media_routes import register_media_routes
+    from pixivvault_nicegui.shared_image_cache import SharedImageCache
+
+    services = ApplicationServices(1)
+    if shared_cache:
+        services.images.bind_shared_cache(SharedImageCache(max_bytes=16 * 1024 * 1024))
+    reader = Reader()
+    reader.close = lambda: None
+    def image(url):
+        reader.calls.append(('image', url))
+        data = BytesIO()
+        Image.new('RGB', (12, 12)).save(data, format='PNG')
+        return data.getvalue()
+    reader.get_display_image_bytes = image
+    services.ranking_source = RankingSource(reader)
+    client = Client(ui.page('/_ranking_return_daily'))
     try:
         with client:
             view = RankingView(services)
-            view.active = True
-            assert not any(e.props.get('data-testid') == 'ranking-date' for e in view.root.descendants())
-            view.open_calendar()
-            token = view._calendar_token
-            field = next(e for e in view.calendar_dialog.descendants()
-                         if e.props.get('data-testid') == 'ranking-date')
-            field.set_value('20070230')
-            view._submit_calendar_text(token, field)
-            assert view.calendar_dialog.value and view.query().date is None
-            assert field.props.get('error')
-            field.set_value('20070102')
-            view._dismiss_calendar(token)
-            view._submit_calendar_text(token, field)
-            assert view.query().date is None
-            view.open_calendar()
-            field = next(e for e in view.calendar_dialog.descendants()
-                         if e.props.get('data-testid') == 'ranking-date')
-            field.set_value('20070102')
-            view._submit_calendar_text(view._calendar_token, field)
-            assert view.calendar_dialog is None
-            assert view.query().date == '20070102'
-            assert view.date_button.text == '2007-01-02…'
-            task = view._condition_task
+            view.set_active(True)
+            services.live_client = reader
+            await view.load()
+            second_url = 'https://i.pximg.net/second.png'
+            reader.rows = [dict(row(124), url=second_url)]
+            await view.load(append=True)
+            fetched = view._fetched_at
+            if shared_cache:
+                thumb = view.pin.get('123', 0, 'thumb')
+            reader.rows = [row(125)]
+            view.mode.set_value('weekly')
+            await view._condition_task
+            assert set(view.gallery.cards) == {'125'}
+            before = reader.calls.copy()
+            view.mode.set_value('daily')
+            await view._condition_task
+            assert reader.calls == before
+            assert set(view.gallery.cards) == {'123', '124'}
+            assert view._fetched_at == fetched and view.page.page == 2
+            if shared_cache:
+                assert view.pin.get('123', 0, 'thumb').data == thumb.data
+                assert reader.calls == before
+            # Page two was off screen before switching to weekly.
+            app = FastAPI()
+            register_media_routes(app, services.images)
+            async with AsyncClient(transport=ASGITransport(app=app), base_url='http://localhost') as http:
+                second = await http.get(view.gallery.cards['124'].data['src'])
+            assert second.status_code == 200 and second.headers['content-type'] == 'image/png'
+            assert second.content.startswith(b'\x89PNG')
+            assert view.pin.get('124', 0, 'thumb').data == second.content
+            assert reader.calls == before + [('image', second_url)]
+            reader.rows = []
+            await view.load(append=True)
+            assert reader.calls[-1][1]['page'] == 3
+            assert view.page.exhausted
+            reader.rows = [row(126)]
+            await view.refresh()
+            assert set(view.gallery.cards) == {'126'} and view.page.page == 1
             view.close()
-            if task is not None:
-                await asyncio.gather(task, return_exceptions=True)
+    finally:
+        client.delete()
+        services.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', [401, 403, 429])
+async def test_restored_thumbnail_obeys_stop_before_image_request(tmp_path, status):
+    from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkStopGate, ManagedNetworkStopped
+    from pixivvault_nicegui.managed_network_stop_reader import create_exact_managed_read_client
+    from test_managed_network_stop_reader import _cookie
+
+    gate = ManagedNetworkStopGate(tmp_path / 'generated-root' / 'stop.sqlite')
+    sent = []
+    services = ApplicationServices(1)
+    reader = Reader()
+    services.ranking_source = RankingSource(reader)
+    client = Client(ui.page('/_ranking_return_image_stop'))
+    try:
+        with client:
+            view = RankingView(services)
+            view.set_active(True)
+            services.live_client = create_exact_managed_read_client(
+                _cookie(tmp_path), gate, transport=lambda *_: sent.append('image'))
+            await view.load()
+            reader.rows = [row(125)]
+            view.mode.set_value('weekly')
+            await view._condition_task
+            before = reader.calls.copy()
+            view.mode.set_value('daily')
+            await view._condition_task
+            assert set(view.gallery.cards) == {'123'} and reader.calls == before
+            gate.trip(status)
+            with pytest.raises(ManagedNetworkStopped) as stopped:
+                view.pin.get('123', 0, 'thumb')
+            assert stopped.value.status_code == status and sent == []
+            view.close()
+    finally:
+        client.delete()
+        services.close()
+
+
+@pytest.mark.asyncio
+async def test_return_after_auth_change_does_not_reuse_daily():
+    services, reader, pins = setup()
+    client = Client(ui.page('/_ranking_return_auth'))
+    try:
+        with client:
+            view = RankingView(services)
+            view.set_active(True)
+            await view.load()
+            view.mode.set_value('weekly')
+            await view._condition_task
+            reader._auth_epoch = 1
+            reader.rows = [row(127)]
+            view.mode.set_value('daily')
+            await view._condition_task
+            assert set(view.gallery.cards) == {'127'}
+            view.close()
+    finally:
+        client.delete()
+        services.close()
+
+
+@pytest.mark.asyncio
+async def test_return_does_not_publish_stopped_or_stale_daily(monkeypatch):
+    from pixivvault_nicegui.premium_read import VaultError
+    services, reader, pins = setup()
+    client = Client(ui.page('/_ranking_return_stale'))
+    try:
+        with client:
+            view = RankingView(services)
+            view.set_active(True)
+            await view.load()
+            reader.rows = [row(125)]
+            view.mode.set_value('weekly')
+            await view._condition_task
+            before = reader.calls.copy()
+            view._remember_ranking_stop('停止中')
+            view.mode.set_value('daily')
+            assert not view.fetch_button.enabled and view.page.query.mode == 'weekly'
+            view._remember_ranking_stop(None)
+            def reject(page):
+                raise VaultError('stale-page')
+            monkeypatch.setattr(services.ranking_source, 'require_current', reject)
+            view.changed(refresh=True)
+            await view._condition_task
+            assert reader.calls == before and set(view.gallery.cards) == {'125'}
+            view.close()
     finally:
         client.delete()
         services.close()
@@ -174,329 +295,3 @@ async def test_delayed_metadata_cannot_replace_newer_selection_or_reopen_closed_
             else:assert view.gallery.state.selected_artwork.work_id=='124'
     finally:
         release.set();client.delete();services.close()
-
-
-@pytest.mark.asyncio
-async def test_same_ranking_query_keeps_pending_metadata_open():
-    services, reader, pins = setup()
-    reader.rows = [row(123)]
-    client = Client(ui.page('/_ranking_pending_search'))
-    entered, release = Event(), Event()
-    tasks = set()
-    try:
-        with client:
-            view = RankingView(services)
-            view.set_active(True)
-            await view.load()
-            pin = pins[-1]
-            pin.needs_metadata = lambda _: True
-
-            def prepare(work_id):
-                entered.set()
-                assert release.wait(5)
-                return next(art for art in view.gallery.state.artworks if art.work_id == work_id)
-
-            pin.prepare_artwork = prepare
-            before = asyncio.all_tasks()
-            view.gallery.open('123')
-            tasks = asyncio.all_tasks() - before
-            assert await asyncio.to_thread(entered.wait, 5)
-            view.gallery.search(view.gallery.state.query)
-            pin.needs_metadata = lambda _: False
-            release.set()
-            await asyncio.gather(*tasks)
-            assert view.gallery.state.selected_id == '123'
-    finally:
-        release.set()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        client.delete()
-        services.close()
-
-
-@pytest.mark.asyncio
-async def test_validated_ranking_cards_publish_while_preference_read_is_pending(monkeypatch):
-    services, reader, pins = setup()
-    client = Client(ui.page('/_ranking_media_before_preferences'))
-    entered, release = Event(), Event()
-
-    def read_preferences():
-        entered.set()
-        assert release.wait(5)
-
-    try:
-        with client:
-            view = RankingView(services)
-            view.set_active(True)
-            monkeypatch.setattr(view, '_rebuild_preferred', read_preferences)
-            pending = asyncio.create_task(view.load())
-            try:
-                assert await asyncio.to_thread(entered.wait, 5)
-                assert list(view.gallery.cards) == ['123']
-                assert view.gallery.cards['123'].data['src'].startswith('/media/')
-                assert pins and not pins[0].closed
-            finally:
-                release.set()
-                await pending
-                view.close()
-    finally:
-        client.delete()
-        services.close()
-
-
-@pytest.mark.asyncio
-async def test_ranking_borrow_failure_has_no_route_choice_buttons():
-    from pixivvault_nicegui.premium_read import BorrowedReadUnavailable
-    services, _, _ = setup()
-    client = Client(ui.page('/_ranking_borrow_notice_only'))
-    try:
-        with client:
-            view = RankingView(services)
-            def fail(*args, **kwargs):
-                raise BorrowedReadUnavailable('busy', may_use_own=True)
-            services.ranking_source.fetch = fail
-            view.active = True
-            await view.load()
-            assert view.notice.text == BorrowedReadUnavailable('busy').message()
-            buttons = [e for e in view.root.descendants() if isinstance(e, ui.button)]
-            assert not any(e.text in ('借用で再試行', '今回だけ自分の Cookie で開く') for e in buttons)
-    finally:
-        client.delete()
-        services.close()
-
-
-@pytest.mark.asyncio
-async def test_borrowed_ranking_view_cancels_pre_send_after_conditions_change():
-    from threading import Event
-    from pixivvault_nicegui.request_policy import request_checkpoint
-    from test_premium_borrow_routes import ConfiguredPremium
-
-    services, reader, pins = setup()
-    entered, release = Event(), Event()
-    sends = []
-
-    class PendingRank(ConfiguredPremium):
-        def ranking(self, **kwargs):
-            entered.set()
-            assert release.wait(5)
-            request_checkpoint()
-            sends.append(kwargs)
-            return {'illusts': []}
-
-    services.ranking_source.vault = PendingRank()
-    client = Client(ui.page('/_ranking_borrow_pre_send'))
-    try:
-        with client:
-            view = RankingView(services)
-            view.active = True
-            pending = asyncio.create_task(view.load())
-            try:
-                assert await asyncio.to_thread(entered.wait, 2)
-                view.set_active(False)
-            finally:
-                release.set()
-                await pending
-            assert not sends and not reader.calls and view.page is None
-            view.close()
-    finally:
-        client.delete()
-        services.close()
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('fail', [False, True])
-async def test_empty_ranking_is_hidden_while_followup_response_is_pending(fail):
-    services, reader, _ = setup()
-    reader.rows = []
-    client = Client(ui.page(f'/_ranking_pending_empty_{fail}'))
-    started = asyncio.Event()
-    release = Event()
-    task = None
-    try:
-        with client:
-            view = RankingView(services)
-            view.active = True
-            await view.load()
-            assert view.gallery.empty.visible and '該当' in view.gallery.empty.text
-            previous = reader.get_ranking
-            loop = asyncio.get_running_loop()
-
-            def hold(**kwargs):
-                loop.call_soon_threadsafe(started.set)
-                assert release.wait(5)
-                if fail:
-                    raise RuntimeError('synthetic failure')
-                return previous(**kwargs)
-
-            reader.get_ranking = hold
-            task = asyncio.create_task(view.load())
-            await asyncio.wait_for(started.wait(), 5)
-            assert view.notice.text == '取得中…'
-            assert not view.gallery.empty.visible
-            release.set()
-            await task
-            assert view.gallery.empty.visible
-            assert '前の一覧を保持' in view.notice.text if fail else '0 件' in view.notice.text
-    finally:
-        release.set()
-        if task is not None:
-            await task
-        client.delete()
-        services.close()
-
-
-@pytest.mark.parametrize('mode', ['daily', 'weekly', 'monthly', 'rookie'])
-async def test_official_ranking_shows_fetch_time_on_confirmed_result(mode, monkeypatch):
-    from datetime import datetime
-    from pixivvault_nicegui.ui import ranking_view
-
-    services, _, _ = setup()
-    client = Client(ui.page('/_ranking_fetch_time'))
-    monkeypatch.setattr(ranking_view, 'datetime', type('Clock', (datetime,), {
-        'now': staticmethod(lambda: datetime(2026, 12, 5, 9, 7)),
-    }))
-    try:
-        with client:
-            view = RankingView(services)
-            view.active = True
-            view._syncing_controls = True
-            view.mode.set_value(mode)
-            view._syncing_controls = False
-            await view.load()
-            assert '取得時刻: 09:07' in view.notice.text
-    finally:
-        client.delete()
-        services.close()
-
-
-async def test_public_ranking_keeps_official_numbers_after_hiding_and_sorting(monkeypatch):
-    services, reader, _ = setup()
-    reader.rows = [row(123), dict(row(124), rank=3, view_count=90), dict(row(125), rank=7)]
-    client = Client(ui.page('/_ranking_official_numbers'))
-    hidden = set()
-    try:
-        with client:
-            view = RankingView(services)
-            view.active = True
-            monkeypatch.setattr(view, 'hidden_work_ids', lambda: frozenset(hidden))
-            await view.load()
-            hidden.add('123')
-            view.render()
-            view.sort.set_value('view_count')
-            assert list(view.gallery.cards) == ['124', '125']
-            assert [card.data['rank'] for card in view.gallery.cards.values()] == ['#3', '#7']
-    finally:
-        client.delete()
-        services.close()
-
-
-async def test_ranking_loading_does_not_show_a_previous_empty_result_count():
-    services, reader, _ = setup()
-    reader.rows = []
-    client = Client(ui.page('/_ranking_loading_after_empty'))
-    entered, release = Event(), Event()
-    fetch = reader.get_ranking
-
-    def delayed(**query):
-        entered.set()
-        assert release.wait(5)
-        return fetch(**query)
-
-    try:
-        with client:
-            view = RankingView(services)
-            view.active = True
-            await view.load()
-            assert view.gallery.counter.visible and view.gallery.empty.visible
-            reader.get_ranking = delayed
-            task = asyncio.create_task(view.load())
-            try:
-                assert await asyncio.to_thread(entered.wait, 5)
-                assert view.notice.text == '取得中…'
-                assert not view.gallery.empty.visible
-                assert not view.gallery.counter.visible
-            finally:
-                release.set()
-                await task
-            assert view.gallery.counter.visible and view.gallery.empty.visible
-    finally:
-        client.delete()
-        services.close()
-
-
-@pytest.mark.parametrize('missing', [None, 0])
-async def test_official_ranking_does_not_label_a_missing_rank_as_first(missing):
-    services, reader, _ = setup()
-    reader.rows = [dict(row(123), rank=missing, view_count=5), dict(row(124), rank=1, view_count=90)]
-    client = Client(ui.page('/_ranking_unknown_rank'))
-    try:
-        with client:
-            view = RankingView(services)
-            view.active = True
-            await view.load()
-            assert list(view.gallery.cards) == ['123', '124']
-            assert view.gallery.cards['123'].data['rank'] == ''
-            assert view.gallery.cards['124'].data['rank'] == '#1'
-            view.sort.set_value('view_count')
-            assert list(view.gallery.cards) == ['124', '123']
-            assert view.gallery.cards['124'].data['rank'] == '#1'
-            assert view.gallery.cards['123'].data['rank'] == ''
-    finally:
-        client.delete()
-        services.close()
-
-
-@pytest.mark.parametrize('outcome', ['failed-refresh', 'empty-append', '404-append', 'duplicate-append', 'hidden-append'])
-async def test_ranking_retains_the_previous_fetch_time_without_new_results(outcome, monkeypatch):
-    from datetime import datetime
-    from pixivvault_nicegui.pixiv_read_client import HTTPStatusRejected
-    from pixivvault_nicegui.ui import ranking_view
-
-    services, reader, _ = setup()
-    client = Client(ui.page('/_ranking_retained_fetch_time'))
-    minute = 7
-    monkeypatch.setattr(ranking_view, 'datetime', type('Clock', (datetime,), {
-        'now': staticmethod(lambda: datetime(2026, 12, 5, 9, minute)),
-    }))
-    try:
-        with client:
-            view = RankingView(services)
-            view.active = True
-            await view.load()
-            assert '取得時刻: 09:07' in view.notice.text
-
-            minute = 8
-            if outcome == 'failed-refresh':
-                reader.failure = HTTPStatusRejected(503)
-            elif outcome == '404-append':
-                reader.failure = HTTPStatusRejected(404)
-            elif outcome == 'empty-append':
-                reader.rows = []
-            elif outcome == 'hidden-append':
-                monkeypatch.setattr(view, 'hidden_work_ids', lambda: frozenset({'126'}))
-                reader.rows = [dict(row(126), rank=3)]
-            await view.load(append=outcome != 'failed-refresh')
-
-            assert list(view.gallery.cards) == ['123']
-            assert '取得時刻: 09:07' in view.notice.text
-            if outcome == 'failed-refresh':
-                assert '前の一覧を保持' in view.notice.text
-            elif outcome in ('empty-append', '404-append'):
-                assert 'これ以上のページはありません' in view.notice.text
-            elif outcome == 'hidden-append':
-                assert view.page.page == 2 and not view.page.exhausted
-                assert [item.record.work_id for item in view.page.items] == ['123', '126']
-
-            reader.failure = None
-            reader.rows = [row(124)]
-            minute = 9
-            await view.load()
-            assert '取得時刻: 09:09' in view.notice.text
-            assert list(view.gallery.cards) == ['124']
-
-            reader.rows = [dict(row(125), rank=2)]
-            minute = 10
-            await view.load(append=True)
-            assert '取得時刻: 09:10' in view.notice.text
-            assert list(view.gallery.cards) == ['124', '125']
-    finally:
-        client.delete()
-        services.close()

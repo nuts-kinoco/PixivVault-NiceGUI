@@ -7,6 +7,7 @@ from ..viewer_metadata import BorrowedAuthorRead, author_browse_available, pixiv
 from ..premium_read import (BorrowedReadUnavailable, VaultError, borrow_enabled,
                             own_read_scope, unavailable_message)
 from ..request_policy import request_scope
+from ..library_media_registry import PinnedLibraryImages
 from ..state import GalleryState
 from .card_actions import CardActions
 from .card_context_menu import MenuEntry
@@ -77,8 +78,10 @@ class _Gallery(GalleryView):
     def render_gallery(self):
         super().render_gallery()
         owner = getattr(self, 'owner', None)
-        if owner is not None and owner.has_borrowed_more:
-            self.more_button.set_visibility(True)
+        if owner is not None:
+            if owner.has_borrowed_more:
+                self.more_button.set_visibility(True)
+            self.more_button.set_enabled(owner._more_allowed(owner.epoch))
 
     def more(self):
         if not self.state.has_more and self.owner.has_borrowed_more:
@@ -131,6 +134,7 @@ class AuthorBrowseView:
         self._rendered_author_id = self._rendered_records = None
         self._borrowed_read = self._borrowed_page = None
         self._more_epoch = None
+        self._refused_epoch = None
         self._retry_borrowed = False
         self.missing_previews = set()
         self.unavailable_works = set()
@@ -209,7 +213,7 @@ class AuthorBrowseView:
         self._public_read_generation += 1
         self.pending.clear()
 
-    def show_saved(self, author_id, name):
+    def show_saved(self, author_id, name, *, origin_viewer=None):
         if self.closed or getattr(self.services, 'closing', False):
             return
         # Changing tabs invalidates pending remote events before any local UI
@@ -221,7 +225,7 @@ class AuthorBrowseView:
         self.root.props['data-author-epoch'] = str(self.epoch)
         self.root.props['data-author-id'] = author_id
         if not self.visible:
-            remember_focus(self.root)
+            remember_focus(self.root, origin_viewer=origin_viewer)
         self.visible = True
         self.root.classes(remove='hidden')
         self.title.set_text(f'{name} ({author_id})')
@@ -285,7 +289,8 @@ class AuthorBrowseView:
 
         def load():
             before_send()
-            with own_read_scope(vault, explicit=own_once), request_scope(before_send=before_send):
+            with (own_read_scope(vault, explicit=own_once), request_scope(
+                    checkpoint=before_send, before_send=before_send, wait_for_local_read_gate=True)):
                 records = read_author(self.reader, author_id, **options)
             check()
             return records
@@ -308,7 +313,7 @@ class AuthorBrowseView:
             if task.done() and self.pending.get(author_id) is task:
                 self.pending.pop(author_id)
 
-    async def show(self, author_id, name, *, own_once=False, borrow_only=False, refresh=False):
+    async def show(self, author_id, name, *, own_once=False, borrow_only=False, refresh=False, origin_viewer=None):
         if (self.closed or getattr(self.services, 'closing', False)
                 or getattr(self.services, 'live_client', None) is not self._bound_live_reader):
             return
@@ -359,16 +364,17 @@ class AuthorBrowseView:
             self.author_download.set_active(True)
         self.root.props['data-author-id'] = author_id
         self.root.props['data-author-epoch'] = str(epoch)
-        remember_focus(self.root)
+        remember_focus(self.root, origin_viewer=origin_viewer)
         self.root.classes(remove='hidden')
         self.title.set_text(f'{name} ({author_id})')
         self.retry.set_visibility(False)
         self.own_choice.set_visibility(False)
-        self.gallery.more_button.set_enabled(self._more_epoch != epoch)
+        self.gallery.more_button.set_enabled(self._more_allowed(epoch))
         if reuse:
             # Keep the expanded/search state and the existing scroll/card DOM.
             # Reopening a hidden author still has a new author epoch.
-            self.status.set_text('')
+            if self._refused_epoch != epoch:
+                self.status.set_text('')
             self.gallery.set_viewer_active(True)
             self.gallery.root.set_visibility(True)
             return
@@ -389,7 +395,6 @@ class AuthorBrowseView:
             previews = tuple(record for record in batch[:self.gallery.state.page_size] if record.thumbnail)
             if not previews:
                 return
-            from ..library_media_registry import PinnedLibraryImages
             try:
                 pin = self.services.acquire_ranking_images(batch[:self.gallery.state.page_size])
             except (ValueError, RuntimeError):
@@ -419,6 +424,8 @@ class AuthorBrowseView:
                 if records[:len(early_prefix)] != early_prefix:
                     raise ValueError('author media prefix changed')
                 candidate.append_author_records(records[len(early_prefix):])
+            if isinstance(candidate, PinnedLibraryImages):
+                candidate.reuse_list_thumbnails(previous)
             self.proxy.images = candidate
             self.missing_previews = {r.work_id for r in records if not r.thumbnail}
             self.unavailable_works = {r.work_id for r in records if getattr(r, 'unavailable', False)}
@@ -455,6 +462,11 @@ class AuthorBrowseView:
     def has_borrowed_more(self):
         return self._borrowed_page is not None and self._borrowed_page.next_offset is not None
 
+    def _more_allowed(self, epoch):
+        # A locally loaded next page is usable even after a refused network read.
+        return (self._more_epoch != epoch
+                and (self._refused_epoch != epoch or self.gallery.state.has_more))
+
     async def _fetch_borrowed(self, read, epoch, previous=None):
         def check():
             if (not self._usable(epoch)
@@ -469,7 +481,7 @@ class AuthorBrowseView:
     async def load_more(self):
         epoch = self.epoch
         if (not self._usable(epoch) or not self.has_borrowed_more
-                or self._more_epoch == epoch):
+                or self._more_epoch == epoch or self._refused_epoch == epoch):
             return
         self._more_epoch = epoch
         self.gallery.more_button.disable()
@@ -487,6 +499,8 @@ class AuthorBrowseView:
                              for record in self._rendered_records) + records
             if redactions:
                 replacement = self.services.acquire_ranking_images(combined)
+                if isinstance(replacement, PinnedLibraryImages):
+                    replacement.reuse_list_thumbnails(self.pin)
                 self.proxy.images = replacement
                 self.missing_previews = {record.work_id for record in combined if not record.thumbnail}
                 self.unavailable_works.update(redactions)
@@ -499,6 +513,8 @@ class AuthorBrowseView:
                     append(records)
                 else:
                     replacement = self.services.acquire_ranking_images(combined)
+                    if isinstance(replacement, PinnedLibraryImages):
+                        replacement.reuse_list_thumbnails(self.pin)
                     self.proxy.images = replacement
                 self.missing_previews.update(r.work_id for r in records if not r.thumbnail)
                 self.unavailable_works.update(r.work_id for r in records if r.unavailable)
@@ -521,9 +537,20 @@ class AuthorBrowseView:
             if self._more_epoch == epoch:
                 self._more_epoch = None
             if self._usable(epoch):
-                self.gallery.more_button.enable()
+                self.gallery.more_button.set_enabled(self._more_allowed(epoch))
 
     def _show_failure(self, error, *, borrowed):
+        from ..comm_diagnostics import record_ui_failure
+        record_ui_failure('author_list', error, self.services)
+        from .network_stop_message import refusal_kind, refusal_message
+        if refusal_kind(error) in ('stopped', 'unknown'):
+            self._refused_epoch = self.epoch
+            self.status.set_text(refusal_message(error))
+        if self._refused_epoch == self.epoch:
+            self.retry.set_visibility(False)
+            self.own_choice.set_visibility(False)
+            self.gallery.more_button.set_enabled(self._more_allowed(self.epoch))
+            return
         code = getattr(error, 'code', None)
         self.status.set_text(unavailable_message(code, reason=getattr(error, 'reason', None))
                              or '作者の作品を取得できませんでした。再取得できます。')
@@ -627,11 +654,20 @@ class AuthorBrowseView:
                 state = recommendations.refresh()
             if not state.get('writable') or not self._usable(epoch):
                 return False
-            recommendations.boost(author_id, author_name, True, state['revision'])
+            if self._refused_epoch == epoch:
+                recommendations.boost(author_id, author_name, True, state['revision'], fetch_works=False)
+            else:
+                recommendations.boost(author_id, author_name, True, state['revision'])
             return True
 
         try:
-            ok = await asyncio.to_thread(work)
+            from ..request_policy import read_operation_owner
+            with read_operation_owner(lambda: self._usable(epoch)) as checkpoint:
+                def apply():
+                    checkpoint()
+                    return work()
+
+                ok = await asyncio.to_thread(apply)
         except Exception:
             if self._usable(epoch):
                 self._say_action('もっと見るに追加できませんでした。')
@@ -688,6 +724,15 @@ class AuthorBrowseView:
             lambda: self._guarded(epoch, actions.enqueue(art.work_id, is_current=current, wait_for_save=True)),
             enabled=actions.can_enqueue(), testid='author-browse-save'))
 
+    def _queue_selection_current(self, art):
+        generation = self._public_read_generation
+        author, reader = self.author_id, self.reader
+        source = self._borrowed_read
+        return lambda: (not self.closed and self._public_read_generation == generation
+                        and self.author_id == author and self.reader is reader
+                        and self._borrowed_read is source and art.work_id not in self.unavailable_works
+                        and self.gallery._card_artworks.get(art.work_id) is art)
+
     def _default_card_menu(self, art):
         epoch = self.epoch
         render_epoch = self.gallery.grid.render_epoch
@@ -709,7 +754,9 @@ class AuthorBrowseView:
                       enabled=actions.can_write() and bool(author_id),
                       disabled_reason=write_reason),
             MenuEntry('queue', 'ダウンロードキューへ積む', 'download_for_offline',
-                      lambda: self._guarded(epoch, actions.enqueue(art.work_id, is_current=current)),
+                      lambda: self._guarded(epoch, actions.enqueue(
+                          art.work_id, is_current=current,
+                          queue_current=self._queue_selection_current(art), source='作者ページ')),
                       enabled=actions.can_enqueue()),
             MenuEntry('hide', '出さない', 'visibility_off',
                       lambda: self._hide_work(art.work_id, art.title, epoch),

@@ -25,6 +25,8 @@ def batch(tmp_path, monkeypatch):
     inventory = tuple(dict(id=wid, user_id='91', type=0, page_count=1, title='Synthetic',
                            update_date='2026-11-27') for wid in ('206', '207'))
     monkeypatch.setattr(reader, 'get_author_artworks_complete', lambda _: inventory)
+    monkeypatch.setattr(reader, 'get_author_artworks_with_unavailable',
+                        lambda _, *, early_exit_checker=None: inventory)
     monkeypatch.setattr(reader, 'get_author_novel_ids', lambda _: ())
     monkeypatch.setattr(reader, 'get_artwork_update_revision', lambda wid, aid: {
         'work_id': wid, 'author_id': aid, 'illustration_type': 0,
@@ -155,7 +157,7 @@ def test_batch_boundaries_keep_committed_account_then_reject_revocation(batch, m
 
 
 @pytest.mark.parametrize('method,target', [
-    ('get_author_artworks_complete', 'illust'), ('get_author_novel_ids', 'novel'),
+    ('get_author_artworks_with_unavailable', 'illust'), ('get_author_novel_ids', 'novel'),
 ])
 def test_preview_keeps_inventory_during_worker_proof(batch, monkeypatch, method, target):
     services, reader, _ = batch

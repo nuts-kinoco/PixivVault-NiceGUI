@@ -96,14 +96,77 @@ def mount_cards(page, paths):
                                          title:'作品 ' + (i + 1), author:'合成データ'})),
             grid_active:true, render_epoch:1, retry_epoch:0, progress_slot:'progress-slot',
         });
-        const app = Vue.createApp({render:() => Vue.h('div', {class:'pv-gallery-scroll',
-            style:'height:480px; position:relative'}, [
-                Vue.h('div', {id:'progress-slot', class:'pv-image-progress-anchor'}),
+        const app = Vue.createApp({render:() => Vue.h('div', {style:'height:480px; display:flex; flex-direction:column'}, [
+            Vue.h('div', {class:'pv-gallery-scroll', style:'flex:1 1 0; min-height:0; position:relative'}, [
                 Vue.h(CardGrid, {...props, class:'pv-grid', style:'grid-template-columns:repeat(4,1fr)'})
-            ])});
+            ]),
+            Vue.h('div', {id:'progress-slot', class:'pv-image-progress-anchor pv-image-progress-footer'})
+        ])});
         app.use(Quasar);
         app.mount('#app');
     }""", paths)
+
+
+def mount_saved_authors(page):
+    page.evaluate("""() => {
+        window.path_prefix = '';
+        window.props = Vue.reactive({
+            layout:'library-author', grid_active:true, render_epoch:1, retry_epoch:0,
+            cards:['a','b','c'].map(id => ({work_id:id, title:id, saved_thumb:true,
+                representative_id:'work-' + id, src:'/media/' + id})),
+        });
+        Vue.createApp({render:() => Vue.h(CardGrid, {...props, class:'pv-grid'})})
+            .use(Quasar).mount('#app');
+    }""")
+
+
+@pytest.mark.parametrize('status', [200, 404])
+def test_saved_author_cover_starts_before_siblings_and_releases_them(image_page, status):
+    page, pending, expect = image_page
+    # Keep the timeout fallback from masking a missing load/error handler.
+    page.clock.install(time=1_700_000_000)
+    page.clock.pause_at(1_700_000_010)
+    mount_saved_authors(page)
+    cards = page.locator('.pv-library-author-card')
+    assert cards.evaluate_all('nodes => nodes.map(n => n.dataset.authorId)') == ['a', 'b', 'c']
+    assert cards.locator('img').evaluate_all('nodes => nodes.map(n => n.getAttribute("src"))') == [
+        '/media/a', None, None]
+    resolve(page, pending, 'a', status)
+    for name in ('b', 'c'):
+        resolve(page, pending, name)
+    expect(cards.locator('img').nth(2)).to_have_attribute('src', '/media/c')
+    expect(cards.locator('[data-testid=thumbnail-unavailable]')).to_have_count(int(status != 200))
+
+
+def test_saved_cover_priority_does_not_bypass_a_foreground_viewer(image_page):
+    page, pending, _ = image_page
+    page.clock.install(time=1_700_000_000)
+    page.evaluate("""() => {
+        const viewer = document.createElement('div');
+        viewer.dataset.testid = 'library-viewer';
+        viewer.dataset.viewerPending = 'true';
+        document.body.append(viewer);
+    }""")
+    mount_saved_authors(page)
+    page.clock.fast_forward(300)
+    assert not page.locator('.pv-library-author-card img[src]').count()
+    assert not pending
+    page.evaluate("document.querySelector('[data-testid=library-viewer]').remove()")
+    for name in ('a', 'b', 'c'):
+        resolve(page, pending, name)
+
+
+def test_stalled_saved_cover_cannot_block_other_authors_or_a_new_search(image_page):
+    page, pending, expect = image_page
+    mount_saved_authors(page)
+    first = take_request(page, pending, 'a')
+    page.evaluate('props.cards = props.cards.slice(1); props.render_epoch++')
+    # The first remaining card starts even while the previous request is outstanding.
+    second = take_request(page, pending, 'b')
+    resolve(page, pending, 'c')
+    first.abort()
+    second.abort()
+    expect(page.locator('.pv-library-author-card')).to_have_count(2)
 
 
 def test_retired_loading_animation_stays_stopped_after_screenshot_cleanup(image_page):
@@ -223,12 +286,18 @@ def test_card_loading_delay_success_failure_and_missing(image_page):
     resolve(page, pending, 'slow')
     expect(slow.get_by_test_id('thumbnail-loading')).to_be_hidden()
     expect(slow.locator('img')).to_have_js_property('naturalWidth', 160)
-    assert slow.bounding_box() == before
+    after = slow.bounding_box()
+    assert {k: after[k] for k in ('x', 'width', 'height')} == {k: before[k] for k in ('x', 'width', 'height')}
+    banner_box = page.locator('.pv-image-progress').bounding_box()
+    scroll_box = page.locator('.pv-gallery-scroll').bounding_box()
+    assert banner_box['y'] >= scroll_box['y'] + scroll_box['height'] - 0.5
+    assert banner_box['y'] + banner_box['height'] <= 480.5
     page.evaluate("props.retry_epoch++")
     expect(error.get_by_test_id('thumbnail-loading')).to_be_visible()
     resolve(page, pending, 'fail')
     expect(error.get_by_test_id('thumbnail-loading')).to_be_hidden()
     expect(error.locator('img')).to_have_js_property('naturalWidth', 160)
+    assert slow.bounding_box() == before
     capture(page, 'cards-ready')
 
 
@@ -253,6 +322,10 @@ def test_viewer_pending_slow_retained_cancelled_failed_and_empty(image_page):
         change('front');
     }""")
     expect(page.get_by_text('画像を読み込んでいます', exact=True).filter(visible=True)).to_be_visible()
+    assert page.locator('.pv-image-loading-float').evaluate("""el => {
+        const rect = el.getBoundingClientRect();
+        return rect.left === 0 && rect.top === 0 && rect.right === innerWidth && rect.bottom === innerHeight;
+    }""")
     expect(page.get_by_test_id('viewer-image-placeholder')).to_have_count(0)
     capture(page, 'viewer-initial-loading')
     page.clock.fast_forward(8250)
@@ -295,6 +368,30 @@ def test_viewer_pending_slow_retained_cancelled_failed_and_empty(image_page):
     expect(elapsed).to_be_hidden()
 
 
+@pytest.mark.parametrize('viewer_id', ['recommend-viewer', 'gallery-viewer',
+                                       'view-history-viewer', 'library-viewer'])
+def test_initial_viewer_loading_has_one_status_and_blocks_background(image_page, viewer_id):
+    page, pending, expect = image_page
+    page.evaluate("""viewerId => {
+        window.props = Vue.reactive({src:'/media/slow', request_id:1, auto_reveal:true});
+        const app = Vue.createApp({render:() => Vue.h('div', [
+            Vue.h('button', {id:'behind', style:'position:fixed;inset:0'}, 'behind'),
+            Vue.h('div', {class:'pv-viewer-overlay hidden', 'data-testid':viewerId,
+                'data-viewer-pending':'true', style:'position:fixed;inset:0'}, [
+                Vue.h('header', [Vue.h('button', {'data-testid':'viewer-close'}, 'close')]),
+                Vue.h(VerifiedImage, props)
+            ])
+        ])});
+        app.use(Quasar);
+        app.mount('#app');
+    }""", viewer_id)
+    expect(page.get_by_text('画像を読み込んでいます', exact=True).filter(visible=True)).to_have_count(1)
+    expect(page.get_by_test_id('viewer-close')).to_be_hidden()
+    expect(page.get_by_test_id('viewer-loading-close')).to_be_visible()
+    assert page.evaluate("document.elementFromPoint(10, innerHeight - 10).id !== 'behind'")
+    resolve(page, pending, 'slow')
+
+
 def test_list_progress_counts_started_requests_and_preserves_scroll(image_page):
     page, pending, expect = image_page
     mount_cards(page, ['/media/slow', '/media/ready', '/media/fail', *[None]*98, '/media/far'])
@@ -312,10 +409,10 @@ def test_list_progress_counts_started_requests_and_preserves_scroll(image_page):
     capture(page, 'list-progress')
     resolve(page, pending, 'fail', 503)
     expect(progress).to_have_attribute('aria-valuenow', '2')
-    expect(page.get_by_text('1 件失敗。画面を開き直して再試行できます。')).to_be_visible()
+    expect(page.get_by_text('1 件失敗。画面に取得停止の表示がないか、通信状態を確認してください。')).to_be_visible()
     resolve(page, pending, 'slow')
     expect(progress).to_be_hidden()
-    expect(page.get_by_text('1 件失敗。画面を開き直して再試行できます。')).to_be_visible()
+    expect(page.get_by_text('1 件失敗。画面に取得停止の表示がないか、通信状態を確認してください。')).to_be_visible()
     assert scroll.evaluate('node => node.scrollTop') == 30
     capture(page, 'list-failure')
     assert 'far' not in pending
@@ -323,7 +420,11 @@ def test_list_progress_counts_started_requests_and_preserves_scroll(image_page):
     scroll.evaluate('node => { node.scrollTop = node.scrollHeight; }')
     expect(progress).to_have_attribute('aria-valuemax', '1')
     assert 'far' in pending
-    assert page.locator('#progress-slot').bounding_box()['y'] == pytest.approx(scroll.bounding_box()['y'], abs=1)
+    # O1: progress remains visible below the viewport, even at the last row, without overlapping cards.
+    box = page.locator('.pv-image-progress').bounding_box()
+    sbox = scroll.bounding_box()
+    assert box['y'] >= sbox['y'] + sbox['height'] - 0.5
+    assert box['y'] + box['height'] <= 480.5
     page.evaluate('props.cards = props.cards.slice(0, -1)')
     take_request(page, pending, 'far').abort()
     expect(progress).to_be_hidden()
@@ -375,3 +476,59 @@ def test_quasar_preview_uses_same_skeleton_and_respects_reduced_motion(image_pag
     resolve(page, pending, 'preview')
     expect(skeleton).to_be_hidden()
     expect(page.locator('img')).to_have_js_property('naturalWidth', 160)
+
+def test_sparse_library_context_menu_stays_local(image_page):
+    """Use the product card payload and rendered menu; abort all external traffic."""
+    from types import SimpleNamespace
+    from pixivvault_nicegui.author_zip_catalog import Store, _pages
+    from pixivvault_nicegui import sparse_display
+    from pixivvault_nicegui.ui.library_view import LibraryView
+
+    source = Store('author(456)', None, 'author', '2026-12-30T00:00:00+00:00')
+    pages = _pages([('work(123)_1.png', 10, (1,)), ('work(123)_3.png', 10, (3,))],
+                   source, ())
+    work = sparse_display.rows('456', pages)['123'].library_work()
+    view = LibraryView.__new__(LibraryView)
+    view.services = SimpleNamespace(desktop=object())
+    view.similarity = object()
+    view._saved_thumbnail = lambda *_: False
+    view._image_provider = SimpleNamespace(
+        url=lambda *_: '/media/sparse', can_open=lambda *_: True,
+        can_open_external=lambda *_: False)
+    card = view._make_page_card(SimpleNamespace(work=work, page_no=1, legacy_page_no=2))
+    assert work.display_only_pages == (0, 2)
+    assert [(e['key'], e['enabled'], e['href']) for e in card['menu']] == [
+        ('similar', False, None), ('external', False, None),
+        ('pixiv', True, 'https://www.pixiv.net/artworks/123'),
+    ]
+
+    page, pending, expect = image_page
+    page.add_script_tag(path=UI / 'focus_recovery.js')
+    outbound = []
+    popups = []
+    page.context.on('request', lambda req: outbound.append(req.url)
+                    if not req.url.startswith(('data:', 'blob:', ORIGIN + '/')) else None)
+    page.on('popup', lambda popup: popups.append(popup.url))
+    page.evaluate("""card => {
+        window.path_prefix = '';
+        window.cardEvents = [];
+        Vue.createApp({render:() => Vue.h(CardGrid, {
+            cards:[card], layout:'library-page', grid_active:true, render_epoch:1, retry_epoch:0,
+            onCardAction:event => cardEvents.push(event),
+        })}).use(Quasar).mount('#app');
+    }""", card)
+    resolve(page, pending, 'sparse')
+    tile = page.locator('.pv-library-page-card')
+    expect(tile).to_be_visible()
+    assert outbound == [] and popups == [] and page.evaluate('cardEvents') == []
+    tile.click(button='right')
+    menu = page.get_by_role('menu')
+    expect(menu).to_be_visible()
+    expect(menu.get_by_test_id(card['menu'][2]['testid'])).to_have_attribute(
+        'href', 'https://www.pixiv.net/artworks/123')
+    for item in card['menu'][:2]:
+        assert menu.get_by_test_id(item['testid']).get_attribute('href') is None
+    assert outbound == [] and popups == [] and page.evaluate('cardEvents') == []
+    page.keyboard.press('Escape')
+    expect(menu).not_to_be_visible()
+    assert outbound == [] and popups == [] and page.evaluate('cardEvents') == []

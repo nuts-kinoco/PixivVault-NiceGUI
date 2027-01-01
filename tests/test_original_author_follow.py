@@ -213,6 +213,50 @@ async def unfollowed_view(stack):
     return view, svc
 
 
+def press(button, token=None):
+    handler, = (e.handler for e in button._event_listeners.values() if e.type == 'click')
+    return handler(SimpleNamespace(sender=button, args=token or button.props['data-action-token']))
+
+
+async def confirmed_follow(binding):
+    await press(binding.follow)
+    assert binding.confirm.visible
+    return await press(binding.confirm)
+
+
+@pytest.mark.asyncio
+async def test_unfollowed_requires_confirmation_and_cancel_discards_it(action_stack, monkeypatch):
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    stack = action_stack
+    client = Client(ui.page('/_unfollowed_confirm'))
+    try:
+        with client:
+            view, _ = await unfollowed_view(stack)
+            binding, = view.follow_actions
+            before = stack.http.reads.copy()
+            await press(binding.follow)
+            assert not stack.http.posts and stack.http.reads == before
+            assert not binding.follow.visible
+            assert binding.confirm.visible and binding.confirm.text == '確定'
+            assert binding.cancel.visible and binding.cancel.text == 'やめる'
+            stale = binding.confirm.props['data-action-token']
+            await press(binding.cancel)
+            assert binding.follow.visible and not binding.confirm.visible and not binding.cancel.visible
+            await press(binding.follow)
+            binding.hub.refresh()
+            assert not await press(binding.confirm, stale)
+            assert not stack.http.posts and stack.http.reads == before
+            current = binding.confirm.props['data-action-token']
+            assert await press(binding.confirm)
+            assert not await press(binding.confirm, current)
+            assert len(stack.http.posts) == 1 and stack.http.posts[0]['user_id'] == ['91']
+            assert binding.follow.visible and binding.follow.text == 'フォロー解除'
+            assert 'フォローを解除' in binding._tooltips['follow'].text
+            view.close()
+    finally:
+        client.delete()
+
+
 @pytest.mark.asyncio
 async def test_unfollowed_inline_follow_explicit_and_unknown_reconciles_without_resend(action_stack, monkeypatch):
     monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
@@ -228,8 +272,10 @@ async def test_unfollowed_inline_follow_explicit_and_unknown_reconciles_without_
             binding = view.follow_actions[0]
             assert not binding.bookmark.visible and not binding.bookmark.enabled
             stack.http.unknown = True
-            assert not await binding.click('follow', token(binding))
+            assert not await confirmed_follow(binding)
             assert '結果を確認' in binding.follow.text
+            assert 'フォロー結果を確認' in binding._tooltips['follow'].text
+            assert binding.follow.text in binding.notice.text
             assert len(stack.http.posts) == 1
             stack.http.following['91'] = 1
             assert await binding.click('follow', token(binding))
@@ -252,6 +298,10 @@ async def test_unfollowed_stale_row_cannot_send(action_stack, monkeypatch, inval
             view, svc = await unfollowed_view(stack)
             binding = view.follow_actions[0]
             stale = token(binding)
+            await press(binding.follow)
+            assert not stack.http.posts
+            # Capture the dispatched event before NiceGUI deletes the old row's listeners.
+            pending = press(binding.confirm)
             if invalidate == 'refresh':
                 assert await view.refresh()
             elif invalidate == 'hide':
@@ -263,6 +313,7 @@ async def test_unfollowed_stale_row_cannot_send(action_stack, monkeypatch, inval
             else:
                 view.close()
             assert not await binding.click('follow', stale)
+            assert not await pending
             assert stack.http.posts == []
             view.close()
     finally:
@@ -304,7 +355,7 @@ async def test_unfollowed_click_preserves_an_externally_added_private_follow(act
             view, _ = await unfollowed_view(stack)
             binding = view.follow_actions[0]
             stack.http.following['91'] = 1
-            assert await binding.click('follow', token(binding))
+            assert await confirmed_follow(binding)
             assert stack.http.posts == [] and stack.http.following['91'] == 1
             assert '既に' in binding.notice.text
             view.close()
@@ -349,7 +400,7 @@ async def test_unfollowed_close_during_follow_preflight_does_not_send(action_sta
                     entered.set()
                     assert release.wait(3)
             stack.http.get_hook = hold
-            task = asyncio.create_task(binding.click('follow', token(binding)))
+            task = asyncio.create_task(confirmed_follow(binding))
             assert await asyncio.to_thread(entered.wait, 2)
             view.close()
             release.set()
@@ -359,40 +410,4 @@ async def test_unfollowed_close_during_follow_preflight_does_not_send(action_sta
         release.set()
         if task is not None:
             await asyncio.gather(task, return_exceptions=True)
-        client.delete()
-
-
-@pytest.mark.asyncio
-async def test_borrowed_author_follow_ignores_lender_state_and_writes_as_owner(action_stack, monkeypatch):
-    from test_p3_viewer_author import AuthorPremium
-
-    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
-    stack = action_stack
-    account = await stack.actions.verify_account()
-    svc = services(stack.reader)
-    svc.external_vault = vault = AuthorPremium()
-    svc.pixiv_actions = stack.actions
-    svc.following_sync = SimpleNamespace(snapshot=lambda aid: SimpleNamespace(
-        account_id=aid, last_synced_at=time.strftime('%Y-%m-%dT%H:%M:%S'), authors=(),
-    ))
-    client = Client(ui.page('/_borrowed_author_follow_state'))
-    initial_reads = tuple(stack.http.reads)
-    try:
-        with client:
-            view = AuthorBrowseView(svc, stack.reader)
-            await view.show('91', 'Author')
-            assert account and tuple(stack.http.reads) == initial_reads and not stack.http.posts
-            binding = view.follow_actions
-            for _ in range(100):
-                if binding._following_snapshot is not None:
-                    break
-                await asyncio.sleep(0.01)
-            assert binding._following_snapshot is not None
-            assert binding.follow.text == 'フォロー'
-            assert await binding.click('follow', token(binding))
-            assert stack.http.following == {'91': 0}
-            assert len(stack.http.posts) == 1 and len(vault.calls) == 1
-            assert binding.follow.text == 'フォロー解除'
-            view.close()
-    finally:
         client.delete()

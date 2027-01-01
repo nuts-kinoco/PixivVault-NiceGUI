@@ -488,6 +488,17 @@ class BatchRunLedger:
             RUN_ACTIVE).fetchone())
         return None if row is None else self._run_row(row)
 
+    def completed_direct_author_dates(self, account_id):
+        """Read verified ID-run completions without modifying the follow list."""
+        _identifier(account_id)
+        return dict(self._read(lambda c: c.execute(
+            "SELECT a.author_id, MAX(a.finished_utc) FROM runs r "
+            "JOIN run_flags f ON f.run_id=r.run_id "
+            "JOIN run_authors a ON a.run_id=r.run_id "
+            "WHERE r.account_id=? AND r.kind='authors' AND f.stamp_following=0 "
+            "AND a.state='done' AND a.n_failed=0 AND a.finished_utc IS NOT NULL "
+            "GROUP BY a.author_id", (account_id,)).fetchall()))
+
     @staticmethod
     def _require_run_owner(connection, run_id, account_id):
         row = connection.execute('SELECT account_id FROM runs WHERE run_id=?', (run_id,)).fetchone()
@@ -541,6 +552,24 @@ class BatchRunLedger:
                     (now, run_id))
             return tuple(ids)
         return self._transaction(recover)
+
+    def reopen_save_drain(self, handle):
+        """Resume only untouched author rows of the durably accepted run."""
+        def reopen(connection):
+            self._require_run_owner(connection, handle.run_id, handle.account_id)
+            kind, state = connection.execute('SELECT kind,state FROM runs WHERE run_id=?',
+                                             (handle.run_id,)).fetchone()
+            if kind != 'authors' or state != 'interrupted' or connection.execute(
+                    'SELECT 1 FROM runs WHERE state IN (?,?,?)', RUN_ACTIVE).fetchone():
+                raise BatchRunConflict()
+            authors = tuple(connection.execute('SELECT author_id,state FROM run_authors WHERE run_id=? ORDER BY seq',
+                                               (handle.run_id,)))
+            if any(state not in ('pending', 'done') for _, state in authors):
+                raise BatchRunConflict()
+            connection.execute("UPDATE runs SET state='running',finished_utc=NULL,revision=revision+1 "
+                               "WHERE run_id=?", (handle.run_id,))
+            return tuple(author for author, state in authors if state == 'pending')
+        return self._transaction(reopen)
 
     RESUMABLE_STATES = ('stopped', 'interrupted', 'failed')
 

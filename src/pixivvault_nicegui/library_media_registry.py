@@ -1,13 +1,14 @@
 """Reference-counted image snapshots: one client's reload cannot change another's images."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from threading import RLock
 from uuid import uuid4
 import re
 
 from .author_shelf import shelf_identity
-from .local_media_adapter import LegacyRecoveryRequired
+from .local_media_adapter import MediaMissing, MediaUnavailable
 from .media import ImageBlob
 from .image_concurrency import DisplayImageConcurrency
 from .list_thumbnail_prefetch import ListThumbnailPrefetch
@@ -21,8 +22,11 @@ class _Version:
     remote: object | None
     preview: object | None = None
     refs: int = 0
-    thumbnail_tokens: dict[str, str] = field(default_factory=dict)
+    pins: int = 0
+    thumbnail_mode: str | None = None
+    thumbnail_tokens: dict[tuple[str, str], str] = field(default_factory=dict)
     reading_proof: tuple | None = None
+    parent: str | None = None  # a private local listing borrows one shared version
 
     def close(self) -> None:
         if self.local is not None:
@@ -98,6 +102,13 @@ class PinnedLibraryImages:
             return None
         return self.registry.shelf_saved_image(self.token, work_id, page_no)
 
+    def shelf_view_url(self, work_id, page_no, *, verified_only=False):
+        descriptor = self.shelf_source_page(work_id, page_no)
+        if descriptor is None:
+            return ''
+        suffix = '&verified_view=1' if verified_only else ''
+        return f'{self.url(work_id, page_no, "view")}&shelf_media={descriptor[1]}{suffix}'
+
     def shelf_reading_page(self, work_id, page_no, *, load=False, expected=None, match_identity=None):
         if self.closed:
             return None
@@ -125,6 +136,10 @@ class PinnedLibraryImages:
         if self.closed:
             raise RuntimeError('image snapshot closed')
         return self.registry.source_page_identity_versioned(self.token, work_id, page_no)
+
+    def is_saved_still_thumbnail(self, work_id: str) -> bool:
+        """Scheduling hint only; URL and HTTP access checks still run independently."""
+        return not self.closed and self.registry.is_saved_still_thumbnail(self.token, work_id)
 
     def is_remote_view(self, work_id: str) -> bool:
         return not self.closed and self.registry.is_remote_view(work_id, token=self.token)
@@ -159,6 +174,9 @@ class PinnedLibraryImages:
     def reuse_ranking_thumbnails(self, previous=None) -> None:
         self.registry.link_ranking_thumbnails(self, previous)
 
+    def reuse_list_thumbnails(self, previous=None) -> None:
+        self.registry.link_list_thumbnails(self, previous)
+
     def prefetch_thumbnails(self, owner, work_ids, *, bookmark=False):
         self.registry._thumbnail_prefetch.update(owner, self, work_ids, bookmark=bookmark)
 
@@ -178,7 +196,8 @@ class LibraryImageRegistry:
         if shared_cache is not None:demo.configure_cache(shared_cache)
         self._lock = RLock()
         self._versions: dict[str, _Version] = {}
-        self._thumbnail_owners: dict[str, dict[str, str]] = {}
+        self._thumbnail_owners: dict[str, dict[str, tuple[str, str]]] = {}
+        self._missing_recommendation_thumbnails = OrderedDict()
         self._current: str | None = None
         self._closed = False
         self._max_versions = max_versions
@@ -214,6 +233,11 @@ class LibraryImageRegistry:
             return self._versions[self._current].local
 
     def _prune(self) -> None:
+        for key, scope in tuple(self._versions.items()):
+            if scope.parent is not None and scope.refs == 0:
+                self._versions.pop(key)
+                self._versions[scope.parent].refs -= 1
+                scope.close()  # its local facade never closes the borrowed provider
         retired = [key for key, value in self._versions.items()
                    if key != self._current and value.refs == 0]
         for key in retired:
@@ -241,6 +265,54 @@ class LibraryImageRegistry:
             preview = self._version(self._current).preview
             return None if preview is None else preview.clone(reader)
 
+    def projection_base(self, pin):
+        with self._lock:
+            if self._closed or pin.closed or pin.registry is not self or pin.token != self._current:
+                raise MediaUnavailable('saved listing retired')
+            return self._version(pin.token).local
+
+    def acquire_local_projection(self, base, local) -> PinnedLibraryImages:
+        """A read-only local listing, not a remote catalog or a new shared current."""
+        with self._lock:
+            if self._closed or base.closed or base.registry is not self or base.token != self._current:
+                raise MediaUnavailable("saved listing retired")
+            self._prune()
+            if len(self._versions) >= self._max_versions:
+                raise MediaUnavailable("saved listing capacity exhausted")
+            parent = self._versions[base.token]
+            if local.complete_catalog is not parent.local:
+                raise MediaUnavailable("saved listing source changed")
+            token = uuid4().hex
+            self._versions[token] = _Version(local, None, refs=1, pins=1, parent=base.token)
+            parent.refs += 1
+            return PinnedLibraryImages(self, token)
+
+    def acquire_display_overlay(self, base, local) -> PinnedLibraryImages:
+        """Add a view-private display facade without publishing a new saved source."""
+        from .sparse_display import Catalog
+        with self._lock:
+            if (self._closed or base.closed or base.registry is not self
+                    or type(local) is not Catalog or not self.shelf_is_current(base.token)):
+                raise MediaUnavailable("saved listing retired")
+            parent = self._version(base.token)
+            if (local.complete_catalog is not parent.local
+                    or (parent.parent is not None and parent.parent != self._current)):
+                raise MediaUnavailable("saved listing source changed")
+            self._prune()
+            if len(self._versions) >= self._max_versions:
+                raise MediaUnavailable("saved listing capacity exhausted")
+            token = uuid4().hex
+            self._versions[token] = _Version(local, None, refs=1, pins=1, parent=base.token)
+            parent.refs += 1
+            return PinnedLibraryImages(self, token)
+
+    def display_overlay_base(self, pin):
+        with self._lock:
+            if (self._closed or pin.closed or pin.registry is not self
+                    or not self.shelf_is_current(pin.token)):
+                raise MediaUnavailable("saved listing retired")
+            return self._version(pin.token).local
+
     def acquire_catalog(self, remote) -> PinnedLibraryImages:
         """Own a non-current catalog; ranking refresh never replaces library media."""
         with self._lock:
@@ -251,7 +323,7 @@ class LibraryImageRegistry:
                 raise RuntimeError("too many active image snapshots; close an older view")
             if self.shared_cache is not None:remote.configure_cache(self.shared_cache)
             token = uuid4().hex
-            self._versions[token] = _Version(None, remote, refs=1)
+            self._versions[token] = _Version(None, remote, refs=1, pins=1)
             return PinnedLibraryImages(self, token)
 
     def append_author_records(self, pin, records) -> None:
@@ -261,17 +333,12 @@ class LibraryImageRegistry:
             version = self._version(pin.token)
             remote = version.remote
             if (pin.closed or pin.token == self._current or version.local is not None
-                    or version.thumbnail_tokens or type(remote) is not RemoteBookmarkImages
+                    or version.thumbnail_mode == 'ranking' or type(remote) is not RemoteBookmarkImages
                     or not remote.works):
                 raise ValueError('author image snapshot unavailable')
             remote.append_author_records(records)
 
     def link_ranking_thumbnails(self, pin, previous) -> None:
-        """Keep page-zero listing URLs stable across immutable ranking snapshots.
-
-        An alias is owned by open pins, independently of response references.
-        Each alias is bound to one work and one thumbnail source.
-        """
         from .remote_media import RemoteBookmarkImages
 
         with self._lock:
@@ -280,22 +347,69 @@ class LibraryImageRegistry:
             if (pin.closed or pin.token == self._current or not isinstance(remote, RemoteBookmarkImages)
                     or version.local is not None):
                 raise ValueError("ranking thumbnail snapshot unavailable")
-            if version.thumbnail_tokens:
+            self.link_list_thumbnails(pin, previous, mode='ranking')
+
+    def link_list_thumbnails(self, pin, previous, *, mode='list') -> None:
+        """Hand off issued page-zero list URLs before releasing the old pin.
+
+        Each alias is scoped to a work and variant and owned by active pins.
+        No old version is retained solely for its thumbnail URLs.
+        """
+        with self._lock:
+            version = self._version(pin.token)
+            if pin.closed:
+                raise ValueError('list image snapshot unavailable')
+            if version.thumbnail_mode is None:
+                version.thumbnail_mode = mode
+            if (not isinstance(previous, PinnedLibraryImages) or previous.closed
+                    or previous.registry is not self or previous.token == pin.token):
                 return
-            prior = None
-            if isinstance(previous, PinnedLibraryImages) and not previous.closed and previous.registry is self:
-                prior = self._versions.get(previous.token)
-                if prior is not None and getattr(prior.remote, 'client', None) is not remote.client:
-                    prior = None
-            for work_id, record in remote.works.items():
-                token = None
-                if prior is not None:
-                    old = prior.remote.works.get(work_id)
-                    if old is not None and old.thumbnail == record.thumbnail:
-                        token = prior.thumbnail_tokens.get(work_id)
-                token = token or uuid4().hex
-                version.thumbnail_tokens[work_id] = token
-                self._thumbnail_owners.setdefault(token, {})[pin.token] = work_id
+            prior = self._version(previous.token)
+            for identity, alias in prior.thumbnail_tokens.items():
+                if identity in version.thumbnail_tokens:
+                    continue
+                source = self._list_thumbnail_source(prior, *identity)
+                if source is not None and source == self._list_thumbnail_source(version, *identity):
+                    version.thumbnail_tokens[identity] = alias
+                    self._thumbnail_owners[alias][pin.token] = identity
+
+    def _list_thumbnail_source(self, version, work_id, variant):
+        provider = (version.remote if variant == 'bookmark_thumb'
+                    else self._provider(version, work_id, variant))
+        if provider is None or provider is self.demo:
+            return None
+        if variant == 'bookmark_thumb':
+            covers = getattr(version.local, 'supports_novel_cover', None)
+            if not callable(covers) or not covers(work_id):
+                return None
+        if provider is version.local:
+            source_base = getattr(provider, "listing_thumbnail_source_base", None)
+            if source_base is not None:
+                provider = source_base(work_id)
+                if provider is None:
+                    return None  # Display-only data must not borrow thumbnail aliases.
+            work = provider.works.get(work_id)
+            pages = getattr(provider, 'source_pages', {}).get(work_id)
+            if work is None or (pages is not None and not pages):
+                return None
+            # Reads still validate the source from the replacement library catalog.
+            selection = getattr(getattr(provider, 'composition', None), 'selections', {}).get(work_id)
+            return (type(provider), getattr(provider, 'root', None), work.author_id, work.work_type,
+                    pages, getattr(selection, 'source', None))
+        identity = getattr(provider, 'listing_thumbnail_identity', None)
+        source = identity(work_id) if identity is not None else None
+        return (type(provider), source) if source is not None else None
+
+    def _list_thumbnail_token(self, version, token, work_id, variant):
+        if version.thumbnail_mode is None or not version.pins:
+            return token
+        identity = (work_id, variant)
+        alias = version.thumbnail_tokens.get(identity)
+        if alias is None and self._list_thumbnail_source(version, *identity) is not None:
+            alias = uuid4().hex
+            version.thumbnail_tokens[identity] = alias
+            self._thumbnail_owners[alias] = {token: identity}
+        return alias or token
 
     def release_pin(self, pin: PinnedLibraryImages) -> None:
         with self._lock:
@@ -305,12 +419,14 @@ class LibraryImageRegistry:
             token = pin.token
             version = self._versions.get(token)
             if version is not None:
-                for alias in version.thumbnail_tokens.values():
-                    owners = self._thumbnail_owners[alias]
-                    owners.pop(token)
-                    if not owners:
-                        self._thumbnail_owners.pop(alias)
-                version.thumbnail_tokens.clear()
+                version.pins -= 1
+                if not version.pins:
+                    for alias in version.thumbnail_tokens.values():
+                        owners = self._thumbnail_owners[alias]
+                        owners.pop(token)
+                        if not owners:
+                            self._thumbnail_owners.pop(alias)
+                    version.thumbnail_tokens.clear()
             self.release(token)
 
     def _thumbnail_version(self, token, work_id, page_no, variant):
@@ -318,7 +434,7 @@ class LibraryImageRegistry:
         if owners is None:
             return token
         owner = next(reversed(owners))
-        if work_id != owners[owner] or page_no != 0 or variant != 'thumb':
+        if page_no != 0 or (work_id, variant) != owners[owner]:
             raise ValueError('image not found')
         return owner
 
@@ -328,6 +444,7 @@ class LibraryImageRegistry:
                 raise RuntimeError("image registry closed")
             token = self._current
             self._versions[token].refs += 1
+            self._versions[token].pins += 1
             return PinnedLibraryImages(self, token)
 
     def release(self, token: str) -> None:
@@ -421,6 +538,11 @@ class LibraryImageRegistry:
             provider = self._provider(version, work_id)
             version.refs += 1
         try:
+            can_open_some = getattr(provider, "display_can_open_work", None)
+            if can_open_some is not None:
+                verdict = can_open_some(work_id)
+                if verdict is not None:
+                    return verdict
             provider.url(work_id, 0, "view")
             return True
         except (ValueError, RuntimeError):
@@ -443,7 +565,9 @@ class LibraryImageRegistry:
     def can_open_external(self,token,work_id):
         with self._lock:
             provider=self._provider(self._version(token),work_id)
-            return callable(getattr(provider,'external_target',None)) and work_id in getattr(provider,'works',{})
+            allowed = getattr(provider, 'allows_external_target', None)
+            return (callable(getattr(provider,'external_target',None)) and work_id in getattr(provider,'works',{})
+                    and (not callable(allowed) or allowed(work_id)))
 
     def external_target(self,token,work_id,page_no=0):
         with self._lock:
@@ -491,7 +615,29 @@ class LibraryImageRegistry:
     def shelf_is_current(self, token):
         # Identity is atomically replaced when the local registry publishes a
         # snapshot. This path also runs while the image cache owns its lock.
-        return not self._closed and token == self._current
+        projection = self._versions.get(token)
+        if self._closed:
+            return False
+        if token == self._current:
+            return True
+        if projection is None or projection.parent is None:
+            return False
+        # A still-open private reader survives unrelated publications, but not
+        # the retirement of its actual storage owner. No network policy changes.
+        from .sparse_display import Catalog
+        if type(projection.local) is Catalog:
+            parent = self._versions.get(projection.parent)
+            return (not projection.local.closed and parent is not None
+                    and (projection.parent == self._current or parent.parent == self._current))
+        guard = getattr(projection.local, 'source_active', None)
+        return guard() if guard is not None else projection.parent == self._current
+
+    @staticmethod
+    def _shelf_source_name(source, work_id):
+        # Adding separately saved pages must not invalidate existing reading
+        # positions for works still supplied by the very same base catalog.
+        name_for = getattr(source, "shelf_source_name", None)
+        return name_for(work_id) if name_for is not None else type(source).__name__
 
     def shelf_saved_image(self, token, work_id, page_no, *, warm=None, cached_only=False):
         """Use only this pin's local catalog; speculative reads cannot go online."""
@@ -509,8 +655,15 @@ class LibraryImageRegistry:
                 cache = self.shared_cache
                 if cache is None or not warm():
                     return False
-                if source.peek(work_id, page_no, 'view', promote=False) is not None:
-                    return warm()
+                background = getattr(source, 'preload_requires_background', None)
+                if cached_only and background is not None and background(work_id, page_no):
+                    return False  # Full receipt checks must not block foreground requests.
+                allowed = getattr(source, 'preload_permitted', None)
+                if allowed is not None and not allowed(work_id, page_no):
+                    return False
+                blob = source.peek(work_id, page_no, 'view', promote=False)
+                if blob is not None:
+                    return self._cached_source_current(source, work_id, page_no, blob) and warm()
                 if cached_only:
                     return False
                 stats = cache.stats()
@@ -518,12 +671,24 @@ class LibraryImageRegistry:
                     return False
                 with shelf_cache_warm(warm):
                     source.get(work_id, page_no, 'view')
-                return warm() and source.peek(work_id, page_no, 'view', promote=False) is not None
+                blob = source.peek(work_id, page_no, 'view', promote=False)
+                return (blob is not None and self._cached_source_current(source, work_id, page_no, blob)
+                        and warm())
             identity = shelf_identity(
-                type(source).__name__, source.image_token(work_id, page_no, 'view'))
+                self._shelf_source_name(source, work_id), source.image_token(work_id, page_no, 'view'))
             return (pages[page_no], identity) if identity is not None else None
         finally:
             self.release(token)
+
+    @staticmethod
+    def _cached_source_current(source, work_id, page_no, blob):
+        check = getattr(source, 'preload_blob_valid', None)
+        if check is not None:
+            return check(work_id, page_no, blob)
+        # Legacy local view blobs bind the bytes to a checked file/ZIP handle.
+        if blob.source_token is None:
+            return False
+        return source.image_token(work_id, page_no, 'view') == blob.source_token
 
     def shelf_reading_page(self, token, work_id, page_no, *, load=False, expected=None, match_identity=None):
         """Identify verified page content independently of its storage location."""
@@ -543,7 +708,7 @@ class LibraryImageRegistry:
                 # The media receipt and cached blob describe the bytes actually
                 # displayed. Recording them requires no new filesystem access.
                 if (blob is None or blob.source_token is None
-                        or expected != (source_page, shelf_identity(type(source).__name__,
+                        or expected != (source_page, shelf_identity(self._shelf_source_name(source, work_id),
                                                                     blob.source_token))):
                     return None
             elif load:
@@ -592,7 +757,7 @@ class LibraryImageRegistry:
         try:
             def checked_token():
                 raw = source.image_token(work_id, page_no, variant)
-                if (shelf_identity(type(source).__name__, raw) != identity
+                if (shelf_identity(self._shelf_source_name(source, work_id), raw) != identity
                         or not self.shelf_is_current(token)):
                     raise ValueError('saved media source changed')
                 return raw
@@ -600,7 +765,8 @@ class LibraryImageRegistry:
             raw = checked_token()
             if cached_only:
                 blob = source.peek(work_id, page_no, variant, promote=False)
-                if blob is None or blob.source_token not in (None, raw):
+                if (blob is None or blob.source_token not in (None, raw)
+                        or not self._cached_source_current(source, work_id, page_no, blob)):
                     raise ValueError('no matching prefetched saved page')
             else:
                 proof = version.reading_proof
@@ -647,7 +813,7 @@ class LibraryImageRegistry:
             key = token or self._current
             version = self._version(key)
             provider = self._provider(version, work_id, variant)
-            url_token = (version.thumbnail_tokens.get(work_id, token)
+            url_token = (self._list_thumbnail_token(version, key, work_id, variant)
                          if variant == 'thumb' and page_no == 0 else token)
             version.refs += 1
         try:
@@ -660,12 +826,44 @@ class LibraryImageRegistry:
                     return f"/media/{work_id}/{page_no}/{variant}.png?catalog={token}"
             try:
                 return provider.url(work_id, page_no, variant) + f"?catalog={url_token}"
-            except LegacyRecoveryRequired:
+            except MediaUnavailable:
                 if variant in {'thumb', 'cover'}:
                     return ''  # Keep the card in the grid with its existing placeholder.
                 raise
         finally:
             self.release(key)
+
+    @staticmethod
+    def _recommendation_thumbnail_key(provider, token, work_id):
+        identity = getattr(provider, 'recommendation_thumbnail_identity', None)
+        return identity(work_id) if identity is not None else (token, work_id)
+
+    def _remember_missing_recommendation_thumbnail(self, key):
+        with self._lock:
+            missing = self._missing_recommendation_thumbnails
+            if self._closed or key in missing:
+                return False
+            missing[key] = None
+            if len(missing) > 1024:
+                missing.popitem(last=False)
+            return True
+
+    def recommendation_thumbnail_url(self, token, work_id):
+        with self._lock:
+            provider = self._provider(self._version(token), work_id, 'thumb')
+            if provider is self.demo:
+                try:
+                    return self.demo.url(work_id, 0, 'thumb')
+                except ValueError:
+                    return None
+            key = self._recommendation_thumbnail_key(provider, token, work_id)
+            if key in self._missing_recommendation_thumbnails:
+                return None
+        url = self.url_for(token, work_id, 0, 'thumb')
+        return url + '&recommend_thumb=1' if url else None
+
+    def get_recommendation_thumbnail(self, token, work_id):
+        return self.get_versioned(token, work_id, 0, 'thumb', recommendation_thumbnail=True)
 
     def prefetch_view_url_for(self, token, work_id, page_no, *, before_decode):
         with self._lock:
@@ -694,14 +892,23 @@ class LibraryImageRegistry:
             if (callable(covers) and covers(work_id) and version.remote is not None
                     and work_id in getattr(version.remote, 'works', {})):
                 remote = version.remote
+                url_token = self._list_thumbnail_token(version, key, work_id, 'bookmark_thumb')
                 version.refs += 1
         if remote is not None:
             try:
                 remote.url(work_id, 0, 'thumb')
-                return f'/media/{work_id}/0/bookmark_thumb.png?catalog={token}'
+                return f'/media/{work_id}/0/bookmark_thumb.png?catalog={url_token}'
             finally:
                 self.release(key)
         return self.url_for(token, work_id, 0, 'thumb')
+
+    def is_saved_still_thumbnail(self, token: str, work_id: str) -> bool:
+        with self._lock:
+            version = self._version(token)
+            work = getattr(version.local, 'works', {}).get(work_id)
+            return (not getattr(work, 'display_only_pages', ())
+                    and getattr(work, 'work_type', None) in {'illustration', 'illust', 'manga'}
+                    and self._provider(version, work_id, 'thumb') is version.local)
 
     def is_remote_view(self, work_id: str, *, token=None) -> bool:
         with self._lock:
@@ -793,13 +1000,19 @@ class LibraryImageRegistry:
         return self.get_versioned(token, work_id, page_no, variant)
 
     def get_versioned(self, token: str | None, work_id: str, page_no: int, variant: str,
-                      *, verified_view=False, thumbnail_prefetch=False) -> ImageBlob:
+                      *, verified_view=False, thumbnail_prefetch=False,
+                      recommendation_thumbnail=False) -> ImageBlob | None:
         if verified_view and (token is None or variant != 'view'):
             raise ValueError('verified view snapshot required')
         if token is None:
             return self.demo.get(work_id, page_no, variant)
         if not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{32}", token):
             raise ValueError("invalid image snapshot")
+        if not thumbnail_prefetch and variant in ('thumb', 'bookmark_thumb'):
+            notify = getattr(self, '_on_foreground_activity', None)
+            if callable(notify):
+                notify(0.35)
+        recommendation_key = None
         with self._lock:
             key = self._thumbnail_version(token, work_id, page_no, variant)
             version = self._version(key)
@@ -815,17 +1028,29 @@ class LibraryImageRegistry:
             else:
                 provider = self._provider(version, work_id, variant)
                 actual_variant = variant
+            if recommendation_thumbnail:
+                # Resolve and pin the live owner before checking confirmed source
+                # misses. A retired alias fails above and cannot mark a source missing.
+                recommendation_key = self._recommendation_thumbnail_key(provider, key, work_id)
+                if recommendation_key in self._missing_recommendation_thumbnails:
+                    return None
             if thumbnail_prefetch:
                 eligible = getattr(provider, 'can_prefetch_thumbnail', None)
                 if not callable(eligible) or not eligible(work_id):
                     raise ValueError('no remote listing thumbnail')
+                identity = getattr(provider, 'recommendation_thumbnail_identity', None)
+                if identity is not None:
+                    recommendation_key = identity(work_id)
+                    if recommendation_key in self._missing_recommendation_thumbnails:
+                        raise ValueError('recommendation thumbnail not found')
             version.refs += 1  # Own the resource while a response is decoded.
         try:
             if verified_view:
                 if provider is version.local:
                     if self.shelf_is_current(key):
                         blob = provider.peek(work_id, page_no, 'view', promote=False)
-                        if blob is not None and self.shelf_is_current(key):
+                        if (blob is not None and self._cached_source_current(provider, work_id, page_no, blob)
+                                and self.shelf_is_current(key)):
                             return blob
                     raise ValueError('no prefetched saved page')
                 read = getattr(provider, 'get_verified_view_page', None)
@@ -836,11 +1061,22 @@ class LibraryImageRegistry:
             covers = getattr(version.local, 'supports_novel_cover', None)
             guarded = (actual_variant == 'thumb' and provider in (version.remote, version.preview)
                     and callable(guard) and callable(covers) and covers(work_id))
-            if guarded:
-                guard(work_id, page_no)
-            result = provider.get(work_id, page_no, actual_variant)
-            if guarded:
-                guard(work_id, page_no)
+            try:
+                if guarded:
+                    guard(work_id, page_no)
+                result = provider.get(work_id, page_no, actual_variant)
+                if guarded:
+                    guard(work_id, page_no)
+            except (MediaMissing, RuntimeError) as error:
+                from .remote_media import RemoteImageNotFound
+
+                if recommendation_key is not None and isinstance(error, (MediaMissing, RemoteImageNotFound)):
+                    first = self._remember_missing_recommendation_thumbnail(recommendation_key)
+                    if recommendation_thumbnail:
+                        if first:
+                            raise MediaMissing('recommendation thumbnail not found') from None
+                        return None
+                raise
             return result
         finally:
             self.release(key)
@@ -908,4 +1144,5 @@ class LibraryImageRegistry:
                 version.close()
             self._versions.clear()
             self._thumbnail_owners.clear()
+            self._missing_recommendation_thumbnails.clear()
             self.demo.close()

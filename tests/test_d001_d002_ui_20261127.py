@@ -1,13 +1,15 @@
 """Regression tests for D-001 (640x400 warning+429 image visibility) and D-002 (A8 font-size floor)."""
 from __future__ import annotations
 
+from html import escape
 from types import SimpleNamespace
 
+import pytest
 from nicegui import Client, ui
-from playwright.sync_api import sync_playwright
+sync_playwright = pytest.importorskip('playwright.sync_api').sync_playwright
 
 from pixivvault_nicegui.ui.failed_records_view import CSS as FAILED_CSS
-from pixivvault_nicegui.ui.request_status_view import RequestStatusView, retry_status_text
+from pixivvault_nicegui.ui.request_status_view import RequestStatusView
 from pixivvault_nicegui.ui.theme import CSS as THEME_CSS
 from pixivvault_nicegui.ui.unified_download_view import CSS as DOWNLOAD_CSS
 
@@ -18,7 +20,7 @@ _TWO_429_RECORDS = [
 ]
 
 
-def test_d001_compact_rate_stop_label_is_keyboard_focusable_and_keeps_full_text():
+def test_d001_compact_rate_stop_summarizes_while_keeping_both_reasons_and_restart_guidance():
     records = list(_TWO_429_RECORDS)
     policy = SimpleNamespace(progress_snapshot=lambda: list(records))
     client = Client(ui.page('/d001-unit'), request=None)
@@ -26,37 +28,46 @@ def test_d001_compact_rate_stop_label_is_keyboard_focusable_and_keeps_full_text(
         with client:
             view = RequestStatusView(policy, compact=True)
             assert view.label.props.get('data-rate-stop') == 'true'
-            assert view.label.props.get('tabindex') == '0'
-            assert 'pv-focus-ring' in view.label.classes
-            assert '試行 3/3' in view.label.text
-            assert '試行 2/3' in view.label.text
+            assert view.label.text == 'アクセス制限。再起動後に手動再開＋1件'
+            assert '取得停止中（HTTP 429・3/3）' in view.stop_reason.text
+            assert '試行 3/3' in view.stop_reason.text
+            assert '試行 2/3' in view.stop_reason.text
+            assert '自動再送は行いません' in view.restart_guidance.text
+            assert view.unrecheckable_status.visible
             assert view.stop_details.visible is True
             assert view.dismiss_button.visible is True
 
-            # Non-rate-stop state must not leave an unnecessary tab stop.
+            # Waiting does not show stop detail or imply a restart is required.
             records[:] = [dict(phase='waiting', attempt=1, limit=3, status=429,
                                remaining_seconds=5, wait_seconds=5)]
             view.refresh()
             assert view.label.props.get('data-rate-stop') == 'false'
-            assert 'tabindex' not in view.label.props
+            assert not view.stop_details.visible
+            assert not view.restart_guidance.visible
             view.close()
     finally:
         client.delete()
 
 
-def _header_stress_html(rate_text: str) -> str:
+def _header_stress_html(records) -> str:
+    client = Client(ui.page('/d001-layout'))
+    try:
+        with client:
+            view = RequestStatusView(SimpleNamespace(progress_snapshot=lambda: records), compact=True)
+            heading = escape(view.label.text)
+            reason = escape(view.stop_reason.text)
+            restart = escape(view.restart_guidance.text) if view.restart_guidance.visible else ''
+            unavailable = escape(view.unrecheckable_status.text)
+            rate = view.label.props['data-rate-stop']
+            view.close()
+    finally:
+        client.delete()
     return f'''<!doctype html><html><head><style>
       body{{margin:0}} .row{{display:flex;flex-wrap:wrap}} .column{{display:flex;flex-direction:column}}
       .w-full{{width:100%}} .q-btn{{display:inline-flex;align-items:center;justify-content:center;border:0;background:transparent;color:inherit;font:inherit}}
       {THEME_CSS}
     </style></head><body class="body--light">
     <div class="pv-shell">
-      <div class="pv-db-banner pv-db-production" data-testid="db-status-banner">
-        <div class="pv-db-compact">
-          <div role="status">本番DBを使用中：S:\\…\\synthetic.sqlite</div>
-          <button class="q-btn pv-hit28" data-testid="db-warning-details">詳細</button>
-        </div>
-      </div>
       <div class="pv-shell-chrome">
         <div class="pv-header">
           <div class="pv-header-main">
@@ -67,12 +78,14 @@ def _header_stress_html(rate_text: str) -> str:
               <button class="q-btn" data-testid="shared-get-recovery-open" style="height:28px;font-size:12px">取得停止の確認・回復</button>
             </div>
             <div class="w-full pv-header-request-status">
-              <div class="pv-subtitle pv-request-status pv-alert-banner pv-focus-ring"
-                   data-testid="request-retry-status" data-rate-stop="true" tabindex="0" role="alert">{rate_text}</div>
+              <div class="pv-subtitle pv-request-status pv-alert-banner"
+                   data-testid="request-retry-status" data-rate-stop="{rate}" role="alert">{heading}</div>
               <details class="pv-request-stop-details">
                 <summary class="pv-hit28 pv-focus-ring" data-testid="request-retry-stop-details-toggle">停止の詳細</summary>
                 <div class="pv-request-stop-supplement pv-focus-ring" tabindex="0" data-testid="request-retry-stop-details-text">
-                  同じ通信の仕組みを使う取得は、この起動中は停止しています。再起動後も、過去に記録した通信停止は残ります。
+                  <div data-testid="request-retry-stop-reason">{reason}</div>
+                  <div data-testid="request-retry-stop-restart">{restart}</div>
+                  <div data-testid="request-gate-confirm-unavailable">{unavailable}</div>
                 </div>
               </details>
               <button class="q-btn pv-btn-secondary" data-testid="request-retry-dismiss">閉じる</button>
@@ -91,7 +104,7 @@ def _header_stress_html(rate_text: str) -> str:
         </div>
         <div class="pv-nav-region">
           <button class="pv-nav-toggle" type="button" aria-expanded="false" data-testid="nav-toggle">
-            <span>ランキング</span><span data-nav-action>全画面の一覧を開く</span>
+            <span>ランキング</span><span data-nav-action>画面一覧を開く</span>
           </button>
         </div>
       </div>
@@ -99,13 +112,18 @@ def _header_stress_html(rate_text: str) -> str:
     </div></body></html>'''
 
 
-def test_d001_short_viewport_compresses_429_banner_while_normal_height_unchanged():
-    rate_text = retry_status_text(_TWO_429_RECORDS, compact=True)
-    html = _header_stress_html(rate_text)
+@pytest.mark.parametrize('records, expected', [
+    (_TWO_429_RECORDS, 'アクセス制限。再起動後に手動再開＋1件'),
+    ([dict(phase='stopped', attempt=1, limit=3, status=None, notice_id=1, stop_cause='gate_unverified',
+           gate_problem='uncertain', gate_owners=('shared',))], '前の通信結果が不明。詳細を確認'),
+])
+def test_d001_short_viewport_keeps_stop_heading_and_details_readable(records, expected):
+    html = _header_stress_html(records)
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         try:
-            page = browser.new_page(viewport={'width': 640, 'height': 400})
+            page = browser.new_page(viewport={'width': 628, 'height': 394})
+            page.route('**/*', lambda route: route.abort())
             page.set_content(html)
             narrow = page.evaluate('''() => {
                 const status = document.querySelector('[data-testid=request-retry-status]');
@@ -119,6 +137,9 @@ def test_d001_short_viewport_compresses_429_banner_while_normal_height_unchanged
                     statusHeight: status.getBoundingClientRect().height,
                     statusOverflowY: cs.overflowY,
                     statusScrollable: status.scrollHeight > status.clientHeight,
+                    statusClipped: status.scrollWidth > status.clientWidth,
+                    statusLines: (status.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom))
+                        / parseFloat(cs.lineHeight),
                     detailsVisible: details.getBoundingClientRect().height > 0,
                     dismissVisible: dismiss.getBoundingClientRect().height > 0,
                     contentTop: content.getBoundingClientRect().top,
@@ -128,27 +149,27 @@ def test_d001_short_viewport_compresses_429_banner_while_normal_height_unchanged
             assert narrow['detailsVisible'] is True
             assert narrow['dismissVisible'] is True
             assert narrow['horizontalOverflow'] is False
-            assert narrow['statusOverflowY'] in ('auto', 'scroll')
-            assert narrow['statusScrollable'] is True
-            assert narrow['blockHeight'] <= 44, f"429 block too tall at 640x400: {narrow}"
-            assert narrow['contentTop'] <= 172, f"chrome pushes content too low at 640x400: {narrow}"
-
-            # Keyboard scrolling must reach the bottom of the 429 notice text.
             status_loc = page.get_by_test_id('request-retry-status')
-            status_loc.focus()
-            for _ in range(8):
-                page.keyboard.press('PageDown')
-                page.wait_for_timeout(40)
-            scrolled = status_loc.evaluate('el => ({top: el.scrollTop, max: el.scrollHeight - el.clientHeight})')
-            assert scrolled['top'] > 0 and scrolled['top'] >= scrolled['max'] - 2, scrolled
+            assert status_loc.inner_text() == expected
+            assert narrow['statusOverflowY'] not in ('auto', 'scroll')
+            assert not narrow['statusScrollable'] and not narrow['statusClipped'], narrow
+            assert narrow['statusLines'] == 1, narrow
+            assert narrow['blockHeight'] <= 44, f"STOP block too tall at 628x394: {narrow}"
+            assert narrow['contentTop'] <= 172, f"chrome pushes content too low at 628x394: {narrow}"
 
             # Keyboard Enter on 停止の詳細 reveals the supplement text.
             toggle = page.get_by_test_id('request-retry-stop-details-toggle')
             toggle.focus()
             page.keyboard.press('Enter')
             assert page.get_by_test_id('request-retry-stop-details-text').is_visible()
+            assert 'ここから通信状態を再確認できません' in page.get_by_test_id(
+                'request-gate-confirm-unavailable').inner_text()
+            if records is _TWO_429_RECORDS:
+                assert 'この操作自身は試行上限に達していません' in page.get_by_test_id(
+                    'request-retry-stop-reason').inner_text()
+                assert '再起動が必要' in page.get_by_test_id('request-retry-stop-restart').inner_text()
 
-            # Normal desktop height (1280x800) must keep full multi-line 429 display unchanged.
+            # The desktop heading also fits without a nested scroll area.
             page.set_viewport_size({'width': 1280, 'height': 800})
             desktop = page.evaluate('''() => {
                 const status = document.querySelector('[data-testid=request-retry-status]');

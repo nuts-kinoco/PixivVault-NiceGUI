@@ -11,17 +11,28 @@ from time import monotonic
 from uuid import uuid4
 
 from nicegui import ui
+from .artwork_status import DETAIL_UNCONFIRMED
+from .action_controls import primary_button, secondary_button
 
 from .view_lifetime import register_view_cleanup
 from ..bookmark_remote_adapter import RemoteBookmark
+from ..download_estimate import EstimateSelection
 from ..author_download import AuthorTarget, Difference, filter_authors, select_author
 from ..author_target_selection import MAX_SELECTED_AUTHORS, visible_authors, select_many_authors
 from ..managed_download_requests import ManagedAuthorIntent
 from ..job_service import JobCancelled
-from ..pixiv_read_client import ReadDeadlineExceeded, AuthenticationMissing, CookieSourceRejected
-from ..managed_network_stop_gate import ManagedNetworkStopped, ManagedNetworkGateStorageError
+from ..pixiv_read_client import (ReadDeadlineExceeded, AuthenticationMissing, CookieSourceRejected,
+                                 ArtworkNotFound, ArtworkUnavailable, ArtworkUnsupported,
+                                 ArtworkDetailUnconfirmed)
 from .job_views import _accepted_call, _browser_event
 from .download_status_details import DownloadStatusDetails
+from .download_estimate import DownloadEstimatePanel
+from .network_stop_message import refusal_kind, refusal_message
+
+
+def _refusal_or(error, text):
+    # A stop, a busy record or an unreadable one is not "check the ID / connection".
+    return refusal_message(error) if refusal_kind(error) else text
 
 BOOKMARK_REFRESH_TIMEOUT = 45.0  # Maximum time without a completed page or stage change.
 _REFRESH_LABELS = {'lock': '開始待ち', 'identity': '認証確認', 'network': '一覧取得',
@@ -43,7 +54,7 @@ def _supported(record: object) -> bool:
 class ManagedDownloadView:
     """Bookmark cache is read-only; only explicit selections enter the managed queue."""
 
-    def __init__(self, services):
+    def __init__(self, services, *, on_open_preferences=None):
         self.services = services
         self.client = ui.context.client
         self.active = True
@@ -68,6 +79,7 @@ class ManagedDownloadView:
         self.author_revision = 0
         self.follow_render_generation = 0
         self.follow_authors: tuple[AuthorTarget, ...] = ()
+        self._mirrored_favorite = None
         self.follow_query = ''
         self.follow_shown = 48
         self.author_chips_shown = 48
@@ -87,7 +99,10 @@ class ManagedDownloadView:
         self.query = ""
         self.shown = 50
         self.selected: dict[str, RemoteBookmark] = {}
-        self._available_author_intents: dict[str, ManagedAuthorIntent] = {}
+        self._independent_selection: dict[str, RemoteBookmark] = {}
+        self._ordinary_records: dict[str, RemoteBookmark] = {}
+        self._author_records: dict[str, RemoteBookmark] = {}
+        self._available_author_intents: dict[str, ManagedAuthorIntent | None] = {}
         # Explicit-ID candidates belong to this client, not the shared
         # bookmark listing seen by another browser tab or client.
         self._direct_records: dict[str, RemoteBookmark] = {}
@@ -200,7 +215,13 @@ class ManagedDownloadView:
                 self.follow_list = ui.column().classes('w-full gap-1').props(
                     'data-testid=managed-download-follow-list')
             ui.label("ブックマーク取得はGETのみ。元DBは変更せず、保存先は設定済みの専用フォルダーです。").classes("pv-subtitle")
-            self.notice = ui.label().props("data-testid=managed-download-notice role=status")
+            with ui.row().classes("w-full items-center gap-2"):
+                self.notice = ui.label().props("data-testid=managed-download-notice role=status")
+                self.settings_button = secondary_button(
+                    "設定を開く", on_open_preferences, outline=True,
+                    testid="managed-download-open-settings")
+                self.settings_button.set_visibility(
+                    on_open_preferences is not None and services.managed_downloads is None)
             self.details = DownloadStatusDetails(self, managed=True)
             with ui.row().classes("pv-download-body w-full"):
                 with ui.column().classes('pv-download-candidates').props(
@@ -216,8 +237,8 @@ class ManagedDownloadView:
                 with ui.column().classes("pv-download-targets"):
                     self.selection_count = ui.label().props("data-testid=managed-download-selection")
                     self.targets = ui.column().classes("w-full gap-1")
-                    self.submit_button = ui.button("キューへ追加", color=None).props(
-                        "flat no-caps data-testid=managed-download-submit")
+                    self.estimate = DownloadEstimatePanel(services)
+                    self.submit_button = primary_button("キューへ追加", testid="managed-download-submit")
                     self.submit_button.on("click", self._submit_event,
                         js_handler=f"() => {{const d=document.getElementById('{self.root.html_id}').dataset;emit({{epoch:d.epoch,selectionRevision:d.selectionRevision}})}}")
         if getattr(services, "author_media", None) is not None:
@@ -238,19 +259,27 @@ class ManagedDownloadView:
                           else self.services.download_candidates())
         except Exception:
             return False
-        self.records = {r.work_id: r for r in candidates if _supported(r)}
+        self._ordinary_records = {r.work_id: r for r in candidates if _supported(r)}
         for wid, record in self._direct_records.items():
-            # Author-origin v2 chooses the freshly verified artwork metadata;
-            # ordinary explicit-ID lookup still defers to current bookmarks.
-            if wid in self._available_author_intents:
-                self.records[wid] = record
-            else:
-                self.records.setdefault(wid, record)
+            self._ordinary_records.setdefault(wid, record)
+        self.records = self._ordinary_records | self._author_records
         return True
 
     def _valid(self, epoch=None):
         return (self.active and not self.closed
                 and (epoch is None or str(epoch) == str(self.epoch)))
+
+    def _lookup_busy(self):
+        return self.looking_up or self.refreshing or self.busy or self.author_loading
+
+    def _sync_direct_button(self):
+        if not self.closed:
+            self.direct_button.set_enabled(self.active and not self._lookup_busy()
+                                           and self.services.managed_downloads is not None)
+
+    def _set_author_loading(self, loading):
+        self.author_loading = loading
+        self._sync_direct_button()
 
     def open_unfollowed(self):
         if not self._valid():return
@@ -273,6 +302,10 @@ class ManagedDownloadView:
             self.root.props['data-epoch'] = str(self.epoch)
             self.target_mode = mode
             self._sync_target_mode()
+            # These controls capture the epoch when their rows are rendered.
+            self._render_author_targets()
+            self._render_author_differences()
+            self._render_follow_list()
         return True
 
     def _sync_target_mode(self):
@@ -290,6 +323,15 @@ class ManagedDownloadView:
             self.author_media_slot.set_visibility(self.target_mode == 'author')
         if self.author_media_view is not None:
             self.author_media_view.set_active(self.active and self.target_mode == 'author')
+        self._render_estimate()
+
+    def _render_estimate(self):
+        if self.target_mode == 'author':
+            selection = EstimateSelection(authors=tuple(author.user_id for author in self.author_targets),
+                                          works=tuple(self.selected.values()), target_type='illust')
+        else:
+            selection = EstimateSelection(works=tuple(self.selected.values()), target_type='illust')
+        self.estimate.update(selection)
 
     def _bump_selection(self):
         self.selection_revision += 1
@@ -321,8 +363,7 @@ class ManagedDownloadView:
             self.notice.set_text('一度にキューへ積める対象は128件までです。対象を減らしてください')
             return False
         for record in pending:
-            self._available_author_intents.pop(record.work_id, None)
-            self.selected[record.work_id] = record
+            self._select_record(record)
         if pending:
             self._bump_selection()
             self.render()
@@ -332,16 +373,15 @@ class ManagedDownloadView:
     def _clear_bookmark_selection(self):
         if not self._valid() or self.busy or self.author_loading:
             return False
-        author_ids = tuple(wid for wid in self.selected if wid in self._available_author_intents)
-        if author_ids:
-            forget = getattr(self.services, 'forget_accepted_managed_author_batch', None)
-            if callable(forget):
-                forget(self._owner, author_ids)
         changed = bool(self.selected)
+        author_work_ids = tuple(self._author_records)
+        self._independent_selection.clear()
+        if author_work_ids:
+            self._forget_author_works(author_work_ids)
+            self._discard_author_works(author_work_ids)
         self.selected.clear()
-        self._available_author_intents.clear()
         self._operations.clear()
-        if changed:
+        if changed or author_work_ids:
             self._bump_selection()
             self.render()
         self.notice.set_text('作品の選択をすべて解除しました')
@@ -355,6 +395,15 @@ class ManagedDownloadView:
             choice.props["data-row-generation"] = str(generation)
             choice.update()
 
+    def _select_record(self, record):
+        work_id = record.work_id
+        ordinary = self._ordinary_records.get(work_id)
+        if ordinary is not None or work_id not in self._author_records:
+            record = ordinary if ordinary is not None else record
+            self._independent_selection[work_id] = record
+            self._available_author_intents.pop(work_id, None)
+        self.selected[work_id] = record
+
     def select(self, work_id, checked, epoch=None, *, from_checkbox=False):
         if not self._valid(epoch) or self.busy or self.author_loading:
             return
@@ -364,16 +413,13 @@ class ManagedDownloadView:
                 return
             if work_id in self.selected:
                 return
-            # A new manual checkbox action cannot inherit an earlier author
-            # generation CAS intent merely because the artwork ID is equal.
-            self._available_author_intents.pop(work_id, None)
-            self.selected[work_id] = record
+            self._select_record(record)
         else:
             if work_id not in self.selected:
                 return
             del self.selected[work_id]
+            self._independent_selection.pop(work_id, None)
             self._operations.pop(work_id, None)
-            self._available_author_intents.pop(work_id, None)
         if not from_checkbox:
             # Target-chip removal and other server-side updates invalidate
             # already emitted checkbox events for this same row.
@@ -469,8 +515,11 @@ class ManagedDownloadView:
         self._render_targets()
 
     def _render_targets(self):
+        self._sync_direct_button()
         self.selection_count.set_text(f"対象 {len(self.selected)} 件")
-        self.targets.clear()
+        self._render_estimate()
+        if self.targets.default_slot.children:
+            self.targets.clear()
         with self.targets:
             for record in self.selected.values():
                 with ui.row().classes("w-full items-center"):
@@ -534,7 +583,8 @@ class ManagedDownloadView:
             nonlocal waiting_for_lock
             waiting_for_lock = waiting
         def checkpoint():
-            if cancelled.is_set():
+            if (cancelled.is_set() or not self._valid(issued_epoch)
+                    or getattr(self.services, 'closing', False)):
                 raise BookmarkRefreshInterrupted()
             with activity_lock:
                 if monotonic() - last_progress >= BOOKMARK_REFRESH_TIMEOUT:
@@ -565,7 +615,9 @@ class ManagedDownloadView:
         method = getattr(self.services, 'refresh_bookmark_cache_with_progress', None)
         call = (method(checkpoint=checkpoint, progress=progress) if callable(method)
                 else self.services.refresh_bookmark_cache())
-        worker = asyncio.create_task(call)
+        from ..request_policy import request_scope
+        with request_scope(checkpoint=checkpoint, before_send=checkpoint):
+            worker = asyncio.create_task(call)
         waiter = asyncio.create_task(wakeup.wait())
         activity_waiter = asyncio.create_task(activity.wait())
         def finished(task):
@@ -628,12 +680,14 @@ class ManagedDownloadView:
             logging.getLogger(__name__).warning('bookmark refresh stage=%s type=%s',
                                                self._refresh_stage, type(error).__name__)
             if not self.closed:
-                reason = ('取得停止中です' if isinstance(error, ManagedNetworkStopped) else
-                          '取得停止の状態を確認できません' if isinstance(error, ManagedNetworkGateStorageError) else
-                          '認証を確認してください' if isinstance(error, (AuthenticationMissing, CookieSourceRejected)) else
-                          '更新を中断しました' if isinstance(error, BookmarkRefreshInterrupted) else
-                          '更新の制限時間に達しました' if isinstance(error, ReadDeadlineExceeded) else '更新に失敗しました')
-                self.notice.set_text(f'{reason}（{_REFRESH_LABELS.get(self._refresh_stage, "処理中")}・{type(error).__name__}）。以前の一覧を保持しています')
+                refusal = refusal_kind(error)
+                if refusal:
+                    self.notice.set_text(refusal_message(error) + ' 現在の表示は保持しています。')
+                else:
+                    reason = ('認証を確認してください' if isinstance(error, (AuthenticationMissing, CookieSourceRejected)) else
+                              '更新を中断しました' if isinstance(error, BookmarkRefreshInterrupted) else
+                              '更新の制限時間に達しました' if isinstance(error, ReadDeadlineExceeded) else '更新に失敗しました')
+                    self.notice.set_text(f'{reason}（{_REFRESH_LABELS.get(self._refresh_stage, "処理中")}）。以前の一覧を保持しています。状態を確認してから更新してください。')
             return False
         finally:
             waiter.cancel()
@@ -664,39 +718,81 @@ class ManagedDownloadView:
             self.author_status_label.set_text(f'作者 {raw} を確認できません。接続設定を確認してください')
             return
         issued_epoch, issued_revision = self.epoch, self.author_revision
-        self.author_loading = True
+        self._set_author_loading(True)
         self.author_add_button.set_enabled(False)
         self.author_status_label.set_text(f'作者 {raw} を確認しています')
         try:
-            await asyncio.to_thread(lookup, raw)
-        except Exception:
-            if self._valid(issued_epoch):
-                self.author_status_label.set_text(
-                    f'作者 {raw} を確認できません。IDと接続状態を確認してください')
+            save_read = getattr(self.services, '_run_save_read', None)
+            if save_read is None:
+                await asyncio.to_thread(lookup, raw)
+            else:
+                await save_read(reader, lookup, raw)
+        except Exception as error:
+            if self._valid(issued_epoch) and issued_revision == self.author_revision:
+                self.author_status_label.set_text(_refusal_or(
+                    error, f'作者 {raw} を確認できません。IDと接続状態を確認してください'))
             return
         finally:
-            self.author_loading = False
+            self._set_author_loading(False)
             if not self.closed:
                 self.author_add_button.set_enabled(self.active)
         if not self._valid(issued_epoch) or issued_revision != self.author_revision:
             return
-        before = self.author_targets
-        self.author_targets = select_author(self.author_targets, candidate)
-        if before is not self.author_targets:
-            self.author_revision += 1
+        self._set_author_targets(select_author(self.author_targets, candidate))
         self._render_author_targets()
         self._render_follow_list()
         self.author_status_label.set_text(f'作者 {raw} を選択しました')
 
     def _remove_author(self, user_id, epoch, revision):
-        if not self._valid(epoch) or self.author_loading or revision != self.author_revision:
+        if not self._valid(epoch) or self.author_loading or self.busy or revision != self.author_revision:
             return
-        previous = self.author_targets
-        self.author_targets = tuple(a for a in previous if a.user_id != user_id)
-        if len(previous) != len(self.author_targets):
-            self.author_revision += 1
+        if self._set_author_targets(tuple(a for a in self.author_targets if a.user_id != user_id)):
             self._render_author_targets()
             self._render_follow_list()
+
+    def _set_author_targets(self, targets):
+        if targets == self.author_targets:
+            return False
+        self.author_targets = targets
+        self.author_revision += 1
+        # An already accepted submit owns its targets until it finishes.
+        if not self.busy and self._prune_author_works():
+            self.render()
+        self.author_status_label.set_text('')
+        self._render_author_differences()
+        self._render_remote_absent()
+        return True
+
+    def _prune_author_works(self):
+        author_ids = frozenset(author.user_id for author in self.author_targets)
+        retain = getattr(self.services, 'retain_managed_download_authors', None)
+        if callable(retain):
+            retain(self._owner, author_ids)
+        dropped = tuple(wid for wid, record in self._author_records.items()
+                        if record.author_id not in author_ids)
+        if not dropped:
+            return False
+        self._discard_author_works(dropped)
+        self._bump_selection()
+        return True
+
+    def _forget_author_works(self, work_ids):
+        forget = getattr(self.services, 'forget_accepted_managed_author_batch', None)
+        if callable(forget):
+            forget(self._owner, work_ids)
+
+    def _discard_author_works(self, work_ids):
+        for work_id in work_ids:
+            independent = self._independent_selection.get(work_id)
+            if independent is None:
+                self.selected.pop(work_id, None)
+                self._operations.pop(work_id, None)
+            else:
+                self.selected[work_id] = independent
+            self._available_author_intents.pop(work_id, None)
+            self._author_records.pop(work_id, None)
+            self.records.pop(work_id, None)
+        self._load_cached()
 
     def _render_author_targets(self):
         if self.author_media_view is not None:
@@ -704,12 +800,14 @@ class ManagedDownloadView:
         self.root.props['data-author-revision'] = str(self.author_revision)
         self.root.update()
         self.author_selected_label.set_text(f'選択作者 {len(self.author_targets)} 件')
+        self._render_estimate()
         self.author_fetch_button.set_enabled(self.active and bool(self.author_targets)
                                              and not self.author_loading)
         if self.author_scan_button is not None:
             self.author_scan_button.set_enabled(
                 self.active and not self.author_loading and len(self.author_targets) == 1)
-        self.author_chips.clear()
+        if self.author_chips.default_slot.children:
+            self.author_chips.clear()
         with self.author_chips:
             for author in self.author_targets[:self.author_chips_shown]:
                 with ui.row().classes('w-full items-center'):
@@ -721,7 +819,7 @@ class ManagedDownloadView:
                         ui.tooltip('取り消す')
                     button.on('click', lambda _e, uid=author.user_id, epoch=self.epoch,
                               revision=self.author_revision: self._remove_author(uid, epoch, revision))
-                    button.set_enabled(self.active and not self.author_loading)
+                    button.set_enabled(self.active and not self.author_loading and not self.busy)
             if len(self.author_targets) > self.author_chips_shown:
                 ui.button('選択作者をもっと見る', color=None,
                     on_click=self._show_more_author_chips).props(
@@ -736,7 +834,8 @@ class ManagedDownloadView:
 
     def _render_author_differences(self):
         """All inspected classifications, including deferred legacy states."""
-        self.author_diff_list.clear()
+        if self.author_diff_list.default_slot.children:
+            self.author_diff_list.clear()
         if self.author_diff_revision != self.author_revision:
             return
         titles = {
@@ -760,7 +859,8 @@ class ManagedDownloadView:
                 button.set_enabled(self.active and not self.author_loading)
 
     def _render_remote_absent(self):
-        self.author_remote_absent_list.clear()
+        if self.author_remote_absent_list.default_slot.children:
+            self.author_remote_absent_list.clear()
         if self.author_diff_revision != self.author_revision:
             return
         with self.author_remote_absent_list:
@@ -834,8 +934,7 @@ class ManagedDownloadView:
             return False
         added = len(updated) - len(self.author_targets)
         if added:
-            self.author_targets = updated
-            self.author_revision += 1
+            self._set_author_targets(updated)
             self._render_author_targets()
             self._render_follow_list()
         self.author_status_label.set_text(f'作者 {added} 件を追加しました（選択 {len(self.author_targets)} 件）')
@@ -854,11 +953,16 @@ class ManagedDownloadView:
         if not self._valid() or self.author_loading or self.busy:
             return False
         if self.author_targets:
-            self.author_targets = ()
-            self.author_revision += 1
-            self._render_author_targets()
-            self._render_follow_list()
-        self.author_status_label.set_text('作者の選択をすべて解除しました')
+            # Match the scope of "select filtered results", not only the rendered page.
+            matching_ids = {author.user_id for author in self._visible_follow_authors()}
+            kept = tuple(author for author in self.author_targets
+                         if author.user_id not in matching_ids)
+            removed = len(self.author_targets) - len(kept)
+            if self._set_author_targets(kept):
+                self._render_author_targets()
+                self._render_follow_list()
+                self.author_status_label.set_text(
+                    f'作者 {removed} 件の選択を解除しました（選択 {len(kept)} 件）')
         return True
 
     def _visible_follow_authors(self):
@@ -867,7 +971,7 @@ class ManagedDownloadView:
             sort_key=self.follow_sort_key, descending=self.follow_descending)
 
     def _follow_pick(self, uid, epoch, selected_revision):
-        if (not self._valid(epoch) or self.author_loading or
+        if (not self._valid(epoch) or self.author_loading or self.busy or
                 self.follow_render_generation != selected_revision):
             return
         author = next((item for item in self.follow_authors if item.user_id == uid), None)
@@ -876,10 +980,7 @@ class ManagedDownloadView:
         if len(self.author_targets) >= MAX_SELECTED_AUTHORS and not any(
                 a.user_id == uid for a in self.author_targets):
             return
-        previous = self.author_targets
-        self.author_targets = select_author(previous, author)
-        if previous is not self.author_targets:
-            self.author_revision += 1
+        self._set_author_targets(select_author(self.author_targets, author))
         self._render_author_targets()
         # Selection mark repaint must not invalidate another quick click
         # from the same filtered author page.
@@ -891,12 +992,15 @@ class ManagedDownloadView:
         author = next((item for item in self.follow_authors if item.user_id == uid), None)
         if author is None or author.is_favorite is None:
             return
-        self.author_loading = True
+        self._set_author_loading(True)
         self._render_follow_list()
         try:
-            changed = await self.services.set_followed_author_favorite(
-                uid, owner=self._owner, account_id=author.account_id, expected=author.is_favorite,
-                favorite=not author.is_favorite)
+            if self._mirrored_favorite is not None:
+                changed = self._mirrored_favorite(author)
+            else:
+                changed = await self.services.set_followed_author_favorite(
+                    uid, owner=self._owner, account_id=author.account_id, expected=author.is_favorite,
+                    favorite=not author.is_favorite)
             if not changed:
                 raise RuntimeError('author favorite changed')
             if self._valid(epoch):
@@ -904,9 +1008,9 @@ class ManagedDownloadView:
                                             if item.user_id == uid else item for item in self.follow_authors)
         except Exception:
             if self._valid(epoch):
-                self.author_status_label.set_text('☆の保存に失敗しました。作者一覧を更新してください')
+                self.author_status_label.set_text('☆を保存できませんでした。作者一覧を更新し、保存先の空き容量と書き込み権限を確認してください')
         finally:
-            self.author_loading = False
+            self._set_author_loading(False)
             if not self.closed:
                 self._render_follow_list()
 
@@ -970,14 +1074,20 @@ class ManagedDownloadView:
         if (not self._valid(epoch) or self.author_loading or self.busy or
                 self.refreshing or self.looking_up):
             return False
-        self.author_loading = True
+        self._set_author_loading(True)
         issued_epoch = self.epoch
         self.follow_refresh_button.set_enabled(False)
+
         try:
-            authors = await self.services.followed_download_authors(owner=self._owner)
+            from ..request_policy import read_operation_owner
+            with read_operation_owner(lambda: self._valid(issued_epoch)
+                    and not getattr(self.services, 'closing', False),
+                    cancelled=lambda: JobCancelled('follow author view changed')):
+                authors = await self.services.followed_download_authors(owner=self._owner)
             if not self._valid(issued_epoch):
                 return False
             self.follow_authors = tuple(authors)
+            self._mirrored_favorite = None
             if self.follow_favorites_only and not self._favorites_known():
                 self.follow_favorites_only = False
             self.follow_shown = 48
@@ -989,7 +1099,7 @@ class ManagedDownloadView:
                 self.author_status_label.set_text('作者一覧を更新できませんでした。以前の選択は保持しています')
             return False
         finally:
-            self.author_loading = False
+            self._set_author_loading(False)
             if not self.closed:
                 self.follow_refresh_button.set_enabled(self.active)
                 if self.active:
@@ -1017,7 +1127,7 @@ class ManagedDownloadView:
         uid = self.author_targets[0].user_id
         issued_epoch, issued_revision = self.epoch, self.author_revision
         scan_id = self._legacy_scan_operations.setdefault(uid, uuid4().hex)
-        self.author_loading = True
+        self._set_author_loading(True)
         if self.author_scan_button is not None:
             self.author_scan_button.set_enabled(False)
         try:
@@ -1046,7 +1156,7 @@ class ManagedDownloadView:
                     '作者全件の確認が成立しませんでした。再実行できます')
             return False
         finally:
-            self.author_loading = False
+            self._set_author_loading(False)
             if not self.closed:
                 self._render_author_targets()
 
@@ -1056,7 +1166,7 @@ class ManagedDownloadView:
                 or self.refreshing
                 or self.services.managed_downloads is None or not self.author_targets):
             return False
-        self.author_loading = True
+        self._set_author_loading(True)
         issued_epoch = self.epoch
         issued_author_revision = self.author_revision
         self.author_fetch_button.set_enabled(False)
@@ -1088,10 +1198,10 @@ class ManagedDownloadView:
                     options['saved_snapshot'] = saved_snapshot
                 try:
                     results = await self.services.lookup_managed_author(author.user_id, **options)
-                except Exception:
-                    if self._valid(issued_epoch):
-                        self.author_status_label.set_text(
-                            f'作者 {author.user_id} の差分を取得できません。IDと接続状態を確認してください')
+                except Exception as error:
+                    if self._valid(issued_epoch) and issued_author_revision == self.author_revision:
+                        self.author_status_label.set_text(_refusal_or(
+                            error, f'作者 {author.user_id} の差分を取得できません。IDと接続状態を確認してください'))
                     return False
                 if not self._valid(issued_epoch) or issued_author_revision != self.author_revision:
                     return False
@@ -1106,8 +1216,8 @@ class ManagedDownloadView:
                     if work.get('legacy_failed'):
                         old_failures.add(work['id'])
                     rehydrate = (classification in (Difference.RESTORED, Difference.MISSING)
-                                 and work.get('legacy_diff_source') is True
-                                 and not work.get('expected_receipt_sha256'))
+                                 and (work.get('legacy_diff_source') is True
+                                      or bool(work.get('expected_receipt_sha256'))))
                     if classification not in (Difference.NEW, Difference.UPDATED) and not rehydrate:
                         deferred += 1
                         continue
@@ -1164,8 +1274,7 @@ class ManagedDownloadView:
                 date = work.get('update_date', '')
                 next_intent = (ManagedAuthorIntent(
                     record, origin, date, work.get('expected_receipt_sha256'),
-                    'updated' if classification is Difference.UPDATED and
-                                 work.get('expected_receipt_sha256') else 'new',
+                    'updated' if work.get('expected_receipt_sha256') else 'new',
                     work.get('expected_relative_receipt'))
                     if type(date) is str else None)
                 # Preserve the previously accepted operation for an identical
@@ -1173,10 +1282,9 @@ class ManagedDownloadView:
                 # The latter prevents a failed v1 intent being replayed as v2.
                 if self._available_author_intents.get(record.work_id) != next_intent:
                     self._operations.pop(record.work_id, None)
-                self._direct_records[record.work_id] = record
+                self._author_records[record.work_id] = record
                 self.selected[record.work_id] = record
-                if next_intent is not None:
-                    self._available_author_intents[record.work_id] = next_intent
+                self._available_author_intents[record.work_id] = next_intent
             if added or updated or restored or missing:
                 self._bump_selection()
             self.author_diff_rows = tuple(classified)
@@ -1198,12 +1306,14 @@ class ManagedDownloadView:
                    if classified_total > len(classified) else '')
                 + '保存は「キューへ追加」で開始します')
             return True
-        except Exception:
-            if self._valid(issued_epoch):
-                self.author_status_label.set_text('作者差分の取得に失敗しました。保存済みデータは変更していません')
+        except Exception as error:
+            if self._valid(issued_epoch) and issued_author_revision == self.author_revision:
+                self.author_status_label.set_text(_refusal_or(
+                    error, DETAIL_UNCONFIRMED if isinstance(error, ArtworkDetailUnconfirmed) else
+                    '作者差分の取得に失敗しました。保存済みデータは変更していません'))
             return False
         finally:
-            self.author_loading = False
+            self._set_author_loading(False)
             if not self.closed:
                 self.author_add_button.set_enabled(self.active)
                 self.author_fetch_button.set_enabled(self.active and bool(self.author_targets))
@@ -1212,9 +1322,13 @@ class ManagedDownloadView:
 
     async def lookup_work_id(self, epoch=None):
         """GET metadata off-loop; never let late responses replace another view."""
-        if (not self._valid(epoch) or self.looking_up or self.refreshing or self.busy
-                or self.author_loading
-                or self.services.managed_downloads is None):
+        if not self._valid(epoch):
+            return False
+        if self._lookup_busy():
+            self.notice.set_text("処理中です。完了してから作品IDを確認してください。")
+            return False
+        if self.services.managed_downloads is None:
+            self.notice.set_text("管理ダウンロードは未設定です。専用保存先を指定してください。")
             return False
         raw = self.direct_input.value
         work_id = str(raw) if type(raw) is str else ""
@@ -1223,7 +1337,7 @@ class ManagedDownloadView:
             return False
         self.looking_up = True
         issued_epoch, original_query = self.epoch, self.query
-        self.direct_button.set_enabled(False)
+        self._sync_direct_button()
         try:
             record = await self.services.lookup_managed_work_id(
                 work_id, owner=self._owner, publish=False)
@@ -1243,15 +1357,19 @@ class ManagedDownloadView:
             self.render()
             self.notice.set_text("作品を確認しました。チェックを付けてキューへ追加してください")
             return True
-        except Exception:
+        except Exception as error:
             if (self._valid(issued_epoch) and self.query == original_query
                     and str(self.direct_input.value) == work_id):
-                self.notice.set_text("作品情報を取得できませんでした。ID・対応形式・認証を確認してください")
+                self.notice.set_text(_refusal_or(error,
+                                     DETAIL_UNCONFIRMED if isinstance(error, ArtworkDetailUnconfirmed) else
+                                     "作品が見つかりません、または閲覧できません。削除または非公開の可能性があります。"
+                                     if isinstance(error, (ArtworkNotFound, ArtworkUnavailable)) and
+                                     not isinstance(error, ArtworkUnsupported) else
+                                     "作品情報を取得できませんでした。ID・対応形式・認証を確認してください"))
             return False
         finally:
             self.looking_up = False
-            if not self.closed:
-                self.direct_button.set_enabled(self.active)
+            self._sync_direct_button()
 
     async def _submit_event(self, event):
         if (self._valid() and _browser_event(event, epoch=self.epoch,
@@ -1298,6 +1416,7 @@ class ManagedDownloadView:
         self.busy = True
         issued_epoch = self.epoch
         self._render_targets()
+        self._render_author_targets()
         accepted = []
         failed = False
         try:
@@ -1313,22 +1432,25 @@ class ManagedDownloadView:
                 self._operations.pop(work_id, None)
         finally:
             accepted_author = tuple(work_id for work_id in accepted
-                                    if work_id in self._available_author_intents)
+                                    if work_id in self._author_records)
             for work_id in accepted:
                 self.selected.pop(work_id, None)
+                self._independent_selection.pop(work_id, None)
                 self._available_author_intents.pop(work_id, None)
+                self._author_records.pop(work_id, None)
                 self._direct_records.pop(work_id, None)
             if accepted_author:
-                forget = getattr(self.services, 'forget_accepted_managed_author_batch', None)
-                if callable(forget):
-                    forget(self._owner, accepted_author)
+                self._forget_author_works(accepted_author)
+                self._load_cached()
             if accepted:
                 self._bump_selection()
             self.busy = False
             self._release_owner_if_done()
             if not self.closed:
+                self._prune_author_works()
                 if self.active:
                     self.render()
+                    self._render_author_targets()
                 else:
                     self._render_pending = True
                 if self._valid(issued_epoch):
@@ -1342,6 +1464,8 @@ class ManagedDownloadView:
         if self.active != bool(active):
             self.epoch += 1
         self.active = bool(active)
+        if not self.active and self.refreshing:
+            self.cancel_bookmark_refresh()
         if not self.active and self.unfollowed_view is not None:self.unfollowed_view.hide()
         if self.author_media_view is not None:
             self.author_media_view.set_active(self.active and self.target_mode == 'author')
@@ -1354,7 +1478,6 @@ class ManagedDownloadView:
             self.render()
         self._render_targets()
         self.refresh_button.set_enabled(self.active and not self.busy and not self.author_loading and not self._refresh_stopping)
-        self.direct_button.set_enabled(self.active and not self.looking_up)
         self.author_add_button.set_enabled(self.active and not self.author_loading)
         self.author_fetch_button.set_enabled(self.active and bool(self.author_targets) and not self.author_loading)
         self.follow_refresh_button.set_enabled(self.active and not self.author_loading)
@@ -1370,6 +1493,8 @@ class ManagedDownloadView:
         if not self.closed:
             self.cancel_bookmark_refresh()
             self.closed = True
+            self.estimate.close()
+            self.details.close()
             if self.unfollowed_view is not None:self.unfollowed_view.close()
             if self.author_media_view is not None:
                 self.author_media_view.close()

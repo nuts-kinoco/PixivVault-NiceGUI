@@ -1,35 +1,38 @@
-"""Durable fail-closed managed GET gate, not yet wired into product readers.
+"""Durable fail-closed managed GET gate.
 
-Every remote GET entrance must explicitly use request(). Only 401, 403, 429,
-and a revision are persisted, never URL, Cookie, response or personal IDs.
-The storage cannot be cleared by this module: reauthentication and an explicit
-unblock workflow require a separate owner-reviewed implementation.
+Persist a status and revision, plus a comparison digest when the account
+behind a durable denial is known. Never persist the raw UID or credential.
 """
 
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 import errno
+from hashlib import sha256
 import os
 from pathlib import Path
 import sqlite3
 import stat
 from threading import Condition, RLock, local
-from time import sleep
+from time import monotonic, sleep
+import time
 from urllib.error import HTTPError
 from weakref import WeakValueDictionary
 
 from .gate_refusal_state import gate_refusal_scope, pending_refusal_check, record_gate_refusal
 from .owned_https import STOP_STATUSES
 from .pixiv_read_client import HTTPStatusRejected, PixivReadError, ResponseRejected
+from .retry_after import _SHAFT, observe_retry_after, retry_owner, retry_remaining, record_retry
+from . import home_verification
 
 
 _APP_ID = 0x50564E53
 _VERSION = 1
 _RECOVERABLE_VERSION = 2
+_ACCOUNT_VERSION = 3
 _GATE_SCHEMA = (
     "CREATE TABLE gate (id INTEGER PRIMARY KEY CHECK(id=1),"
     " blocked INTEGER NOT NULL CHECK(blocked IN (0,1)),"
@@ -42,6 +45,20 @@ _STOP_TURN_LOCAL = local()
 _SERIAL_STOP_ENTRIES = 0
 _DISPLAY_STOP_ACTIVE = False
 _RESOURCE_AUTHORITY = ContextVar('gate_resource_authority', default=None)
+_STOP_ACCOUNT = ContextVar('stop_account_tag', default=None)
+
+
+def _account_tag(uid):
+    return None if uid is None else sha256(b'pixivvault-stop-v1\0' + str(uid).encode('ascii')).digest()
+
+
+@contextmanager
+def _stop_account(tag):
+    token = _STOP_ACCOUNT.set(tag)
+    try:
+        yield
+    finally:
+        _STOP_ACCOUNT.reset(token)
 
 
 if os.name == 'nt':
@@ -251,6 +268,9 @@ class ManagedNetworkStopped(PixivReadError):
 
 
 class ManagedNetworkGateStorageError(PixivReadError):
+    # A rejected GET is evidence about this request, not a committed STOP.
+    observed_http_stop: int | None = None
+
     def __init__(self, message: str = "managed gate state unavailable", *, authority: str | None = None):
         record_gate_refusal(authority or _RESOURCE_AUTHORITY.get())
         self.authority = authority
@@ -263,6 +283,24 @@ class ManagedNetworkGateBusy(ManagedNetworkGateStorageError):
     """A local lock is contended; the durable STOP state is still unknown."""
 
     _known_stop: ManagedNetworkStopped | None = None
+
+    def __init__(self, message="managed gate state unavailable", *, authority=None, lock_contended=False):
+        super().__init__(message, authority=authority)
+        self._lock_contended = lock_contended
+
+
+class RetryAfterPending(PixivReadError):
+    """A timed refusal before dispatch, independent of the durable STOP."""
+
+    message = 'HTTP 429 Retry-After pending'
+
+    def __init__(self, remaining):
+        super().__init__()
+        self.remaining = remaining
+
+
+def _retry_clocks():
+    return time.time(), monotonic()
 
 
 @contextmanager
@@ -325,7 +363,7 @@ def _run_gate_cleanup(action, message, *, primary=None, authority=None, rechecka
 def _trip_before_admission(trip, stopped):
     """Retry transient transfer contention only before any teardown failure."""
     from .request_policy import known_stop_transfer
-    with known_stop_transfer():
+    with known_stop_transfer(), _stop_account(getattr(stopped, 'account_tag', _STOP_ACCOUNT.get())):
         return _trip_before_admission_guarded(trip, stopped)
 
 
@@ -350,7 +388,13 @@ def _http_gate_rejection(error: HTTPError):
     status = error.code
     primary = HTTPStatusRejected(status) if type(status) is int and 100 <= status <= 599 else ResponseRejected()
     _carry_gate_cleanup(error, primary)
-    _run_gate_cleanup(error.close, 'managed GET response close failed', primary=primary, recheckable=False)
+    try:
+        if status == 429:
+            observe_retry_after(error.headers)
+    except ManagedNetworkGateStorageError as failure:
+        _attach_gate_cleanup(primary, failure)
+    finally:
+        _run_gate_cleanup(error.close, 'managed GET response close failed', primary=primary, recheckable=False)
     return primary
 
 
@@ -450,7 +494,10 @@ def _bounded_thread_lock(*, wait_for_cdn=True):
     A fatal HTTP result remains serialized and durable before a later request
     can enter. Temporary contention never clears or changes the stored latch.
     """
-    from .request_policy import explicit_gate_is_waiting, serial_get_checkpoint, serial_get_is_waiting
+    from .request_policy import (
+        LOCAL_READ_GATE_WAIT_SECONDS, explicit_gate_is_waiting, local_read_gate_is_waiting,
+        save_gate_is_waiting, serial_get_checkpoint, serial_get_is_waiting,
+    )
 
     with _serial_stop_turn() if wait_for_cdn else nullcontext():
         with pending_refusal_check():
@@ -461,10 +508,24 @@ def _bounded_thread_lock(*, wait_for_cdn=True):
             if (drained and serial_get_is_waiting()) or (wait_for_cdn and explicit_gate_is_waiting()):
                 while not _THREAD_LOCK.acquire(timeout=.05):
                     serial_get_checkpoint()
+            elif wait_for_cdn and save_gate_is_waiting():
+                end = monotonic() + timeout
+                while not _THREAD_LOCK.acquire(timeout=max(0, min(.05, end - monotonic()))):
+                    serial_get_checkpoint()
+                    if monotonic() >= end:
+                        raise ManagedNetworkGateBusy("managed gate thread lock unavailable", lock_contended=True)
+            elif wait_for_cdn and local_read_gate_is_waiting():
+                # Wait for an ordinary peer in this process before taking
+                # the original OS lock/STOP path. Do not retry a request.
+                end = monotonic() + LOCAL_READ_GATE_WAIT_SECONDS
+                while not _THREAD_LOCK.acquire(timeout=max(0, min(.05, end - monotonic()))):
+                    serial_get_checkpoint()
+                    if monotonic() >= end:
+                        raise ManagedNetworkGateBusy("managed gate thread lock unavailable", lock_contended=True)
             elif not _THREAD_LOCK.acquire(timeout=timeout):
-                raise ManagedNetworkGateBusy("managed gate thread lock unavailable")
+                raise ManagedNetworkGateBusy("managed gate thread lock unavailable", lock_contended=True)
         with _gate_cleanup(_THREAD_LOCK.release, 'managed gate thread lock release failed', recheckable=False):
-            if wait_for_cdn and explicit_gate_is_waiting():
+            if wait_for_cdn and (explicit_gate_is_waiting() or local_read_gate_is_waiting()):
                 serial_get_checkpoint()
             yield
 
@@ -474,6 +535,7 @@ class NetworkStopState:
     blocked: bool
     status_code: int | None
     revision: int
+    account_tag: bytes | None = field(default=None, repr=False)
 
 
 def _reject_links(path: Path) -> None:
@@ -552,9 +614,11 @@ def _configure_gate_connection(conn):
 
 def _verify_gate_schema(conn):
     objects = conn.execute("SELECT type,name,tbl_name,sql FROM sqlite_master LIMIT 2").fetchall()
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    schema = _GATE_SCHEMA if version != _ACCOUNT_VERSION else _GATE_SCHEMA[:-1] + ', account_tag BLOB)'
     if (conn.execute("PRAGMA application_id").fetchone()[0] != _APP_ID
-            or conn.execute("PRAGMA user_version").fetchone()[0] not in (_VERSION, _RECOVERABLE_VERSION)
-            or objects != [("table", "gate", "gate", _GATE_SCHEMA)]):
+            or version not in (_VERSION, _RECOVERABLE_VERSION, _ACCOUNT_VERSION)
+            or objects != [("table", "gate", "gate", schema)]):
         raise ManagedNetworkGateStorageError("unmanaged gate database")
 
 
@@ -584,17 +648,21 @@ class ManagedNetworkStopGate:
 
     _prioritize_terminal_stop = False
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, bind_account=False):
         self.path = Path(path)
+        # Only the Native and shared recovery owners opt in. Legacy media
+        # roots must remain readable by the strict v1 history inspector.
+        self._bind_account = bind_account
         if not self.path.is_absolute():
             raise ManagedNetworkGateStorageError("absolute gate path required")
         self.lock_path = self.path.with_name(self.path.name + ".lock")
         self._database_identity: tuple[int, int] | None = None
         self._lock_identity: tuple[int, int] | None = None
         # A live gate cannot roll back an observed revision or forget a
-        # terminal STOP. Only a newer recovery-format revision can advance 401.
+        # STOP. Only a newer recovery-format revision can advance it.
         self._observed_stop_status: int | None = None
         self._observed_revision = 0
+        self._observed_account_tag = None
         # Writers own the existing gate lock. The observer reads an immutable
         # snapshot of this memory-only proof, never SQL on the writable VFS.
         self._acquisition_sql = _AcquisitionSqlProof()
@@ -633,7 +701,7 @@ class ManagedNetworkStopGate:
                     record_gate_refusal()
                     if _lock_open_contended(error):
                         raise _carry_gate_cleanup(error, ManagedNetworkGateBusy(
-                            "managed gate lock shared by another process")) from None
+                            "managed gate lock shared by another process", lock_contended=True)) from None
                     raise _carry_gate_cleanup(error, ManagedNetworkGateStorageError(
                         "managed gate lock unavailable")) from None
                 except ValueError as error:
@@ -655,7 +723,7 @@ class ManagedNetworkStopGate:
                         except OSError as error:
                             record_gate_refusal()
                             if _byte_lock_contended(error):
-                                raise ManagedNetworkGateBusy("managed gate lock busy") from None
+                                raise ManagedNetworkGateBusy("managed gate lock busy", lock_contended=True) from None
                             raise
                         cleanup.enter_context(_gate_cleanup(
                             lambda: _set_stop_byte_lock(lock_file, lock=False), 'managed gate unlock failed',
@@ -718,30 +786,47 @@ class ManagedNetworkStopGate:
         # Never ignore an extra row: a corrupt history is not evidence that
         # the ordinary id=1 row still gives safe permission for another GET.
         # LIMIT 2 bounds work even if someone injected millions of rows.
-        rows = conn.execute("SELECT id,blocked,status,revision FROM gate LIMIT 2").fetchall()
+        version = conn.execute('PRAGMA user_version').fetchone()[0]
+        column = 'account_tag' if version == _ACCOUNT_VERSION else 'NULL'
+        rows = conn.execute(f"SELECT id,blocked,status,revision,{column} FROM gate LIMIT 2").fetchall()
         if len(rows) != 1 or type(rows[0][0]) is not int or rows[0][0] != 1:
             raise ManagedNetworkGateStorageError("invalid managed gate state")
-        _, blocked, status, revision = rows[0]
-        recoverable = conn.execute('PRAGMA user_version').fetchone()[0] == _RECOVERABLE_VERSION
+        _, blocked, status, revision, tag = rows[0]
+        recoverable = version in (_RECOVERABLE_VERSION, _ACCOUNT_VERSION)
         if (type(blocked) is not int or blocked not in (0, 1)
                 or type(revision) is not int or revision < 0
                 or (blocked == 0 and status is not None)
                 or (blocked == 1 and status not in STOP_STATUSES)
-                or (recoverable and (revision < 2 or revision % 2 != blocked))
+                or (recoverable and (revision < (1 if version == _ACCOUNT_VERSION else 2)
+                                     or revision % 2 != blocked))
+                or (version == _ACCOUNT_VERSION and revision == 1 and tag is None)
+                or (tag is not None and (status not in (403, 429) or type(tag) is not bytes or len(tag) != 32))
+                or (revision == observed_revision and tag != self._observed_account_tag)
                 or (not recoverable and revision != blocked)
                 or revision < observed_revision):
             raise ManagedNetworkGateStorageError("invalid managed gate state")
         if (observed_stop is not None and status != observed_stop
-                and not (observed_stop == 401 and recoverable and revision > observed_revision)):
+                and not (recoverable and revision > observed_revision)):
             raise ManagedNetworkGateStorageError("observed managed stop state changed")
-        return NetworkStopState(bool(blocked), status, revision)
+        return NetworkStopState(bool(blocked), status, revision, tag)
 
     def _read_locked(self, conn) -> NetworkStopState:
         with self._acquisition_sql_check(_AcquisitionSqlCheck.STATE):
             state = self._read_state(conn, self._observed_stop_status)
         self._observed_stop_status = state.status_code
         self._observed_revision = state.revision
+        self._observed_account_tag = state.account_tag
         return state
+
+    def _record_retry_locked(self, delay, clocks):
+        with _gate_storage_io('Retry-After record unavailable'):
+            record_retry(self.path, _SHAFT.get(), delay, clocks)
+
+    def _require_retry_elapsed(self):
+        with _gate_storage_io('Retry-After record unavailable'):
+            left = retry_remaining(self.path, _SHAFT.get(), _retry_clocks())
+        if left > 0:
+            raise RetryAfterPending(left)
 
     def _require_open_locked(self):
         with self._connection_locked() as conn:
@@ -749,7 +834,9 @@ class ManagedNetworkStopGate:
             if state.blocked:
                 stopped = ManagedNetworkStopped(state.status_code)
                 stopped.gate_revision = state.revision
+                stopped.account_tag = state.account_tag
                 raise stopped
+            self._require_retry_elapsed()
         # Recover an actual acquisition refusal only after the same R/W SQL
         # path completed, closed its connection and admitted the request.
         generation, failed_check = self._acquisition_sql.stamp
@@ -779,24 +866,38 @@ class ManagedNetworkStopGate:
         with self._exclusive():
             return self._snapshot_locked()
 
-    def _advance_401_locked(self, status):
-        """Change a confirmed 401 while owning the same lock used for sends."""
+    def _advance_stop_locked(self, status):
+        """Commit a manual confirmation outcome under the ordinary send lock."""
         if status not in (None, 403, 429):
-            raise ValueError('unsupported 401 recovery transition')
+            raise ValueError('unsupported recovery transition')
         with self._connection_locked() as conn:
-            if self._read_locked(conn).status_code != 401:
-                raise ManagedNetworkGateStorageError('expected a 401 stop')
-            self._write_401_transition(conn, status)
+            state = self._read_locked(conn)
+            if not state.blocked:
+                raise ManagedNetworkGateStorageError('expected a recorded stop')
+            if state.status_code == status:
+                return state
+            self._write_stop_transition(conn, status, state)
             return self._read_locked(conn)
 
-    @staticmethod
-    def _write_401_transition(conn, status):
+    def _write_stop_transition(self, conn, status, state):
+        # A second denial during confirmation must not reassign the original
+        # stop to the candidate. Upgrade legacy rows only on a real transition.
+        tag = None
+        if status in (403, 429) and self._bind_account:
+            tag = state.account_tag if state.status_code in (403, 429) else _STOP_ACCOUNT.get()
         conn.execute("BEGIN IMMEDIATE")
-        conn.execute(f"PRAGMA user_version={_RECOVERABLE_VERSION}")
-        conn.execute(
-            "UPDATE gate SET blocked=?,status=?,revision=revision+? WHERE id=1",
-            (int(status is not None), status, 1 if status is None else 2),
-        )
+        version = conn.execute('PRAGMA user_version').fetchone()[0]
+        if tag is not None and version != _ACCOUNT_VERSION:
+            conn.execute('ALTER TABLE gate ADD COLUMN account_tag BLOB')
+            conn.execute(f"PRAGMA user_version={_ACCOUNT_VERSION}")
+            version = _ACCOUNT_VERSION
+        if version == _ACCOUNT_VERSION:
+            conn.execute('UPDATE gate SET account_tag=? WHERE id=1', (tag,))
+        elif state.blocked:
+            conn.execute(f"PRAGMA user_version={_RECOVERABLE_VERSION}")
+        step = 2 if state.blocked and status is not None else 1
+        conn.execute("UPDATE gate SET blocked=?,status=?,revision=revision+? WHERE id=1",
+                     (int(status is not None), status, step))
         conn.commit()
 
     def _trip_locked(self, status_code: int) -> NetworkStopState:
@@ -804,17 +905,10 @@ class ManagedNetworkStopGate:
         try:
             with self._connection_locked() as conn:
                 state = self._read_locked(conn)
-                if not state.blocked:
+                if not state.blocked or (self._prioritize_terminal_stop and state.status_code == 401
+                                         and status_code in (403, 429)):
                     record_gate_refusal()
-                    conn.execute(
-                        "UPDATE gate SET blocked=1,status=?,revision=revision+1 WHERE id=1",
-                        (status_code,),
-                    )
-                    conn.commit()
-                    state = self._read_locked(conn)
-                elif self._prioritize_terminal_stop and state.status_code == 401 and status_code in (403, 429):
-                    record_gate_refusal()
-                    self._write_401_transition(conn, status_code)
+                    self._write_stop_transition(conn, status_code, state)
                     state = self._read_locked(conn)
                 completed = state
         except ManagedNetworkGateStorageError as error:
@@ -833,20 +927,25 @@ class ManagedNetworkStopGate:
     @contextmanager
     def request(self, *, after_stop=None):
         """Fence a synchronous GET, persisting fatal HTTP status before release."""
-        with self._exclusive():
+        home_verification.require_open(confirmation=True)
+        with self._exclusive(), retry_owner(self):
+            home_verification.require_open(confirmation=True)
             self._require_open_locked()
             try:
                 yield
             except HTTPStatusRejected as error:
                 from .request_policy import durable_stop_status, record_request_rate_stop
-                record_request_rate_stop(error.status_code, cleanup_failed=bool(getattr(error, 'gate_cleanup_errors', ())))
-                if durable_stop_status(error.status_code):
+                record_request_rate_stop(error.status_code,
+                                         cleanup_failed=bool(getattr(error, 'gate_cleanup_errors', ())),
+                                         error=error)
+                if durable_stop_status(error.status_code, error=error):
                     try:
                         self._trip_locked(error.status_code)
                     except ManagedNetworkGateStorageError as storage_error:
                         if getattr(storage_error, 'completed_stop', None) is None:
                             # An uncommitted STOP remains a failure. The shared
                             # in-flight fence and outer local latch still apply.
+                            storage_error.observed_http_stop = error.status_code
                             _carry_gate_cleanup(error, storage_error)
                             raise
                         _attach_gate_cleanup(error, storage_error)

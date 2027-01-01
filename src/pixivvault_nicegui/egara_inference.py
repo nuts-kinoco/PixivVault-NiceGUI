@@ -11,13 +11,14 @@ module, the UI or the ordinary saved-vector reader never loads the ONNX model.
 """
 from __future__ import annotations
 
-import io
-from hashlib import sha256
+from functools import lru_cache
+from hashlib import file_digest, sha256
 import math
 from pathlib import Path
 from threading import RLock
 
 from .managed_downloads import _safe_path, MAX_PAGE_BYTES, MAX_PIXELS
+from .image_budget import DimensionLimit, open_bounded_image
 from .image_original import MAX_ORIGINAL_BYTES
 from .gpu_arbiter import cuda_memory_pressure, DEFAULT_GPU_ARBITER, GpuInferenceStopped, check_gpu_stop, cuda_available
 
@@ -28,9 +29,7 @@ COMPOSITION = 'composition'
 BACKBONE = 'layer_norm_48'
 PREFIX_TOKENS = 5
 SIDE = 512
-# Managed receipts cap image bytes at 20 MiB, while an explicitly admitted
-# legacy folder/ZIP original (including BMP->PNG) can be up to 24 MiB.
-# Only the inference input cap is widened: managed storage is not weakened.
+# Accept the limits of both managed receipts and legacy folder/ZIP originals.
 MAX_INFERENCE_IMAGE_BYTES = max(MAX_PAGE_BYTES, MAX_ORIGINAL_BYTES)
 PROVIDER_NAMES = {'cuda': 'CUDAExecutionProvider', 'cpu': 'CPUExecutionProvider'}
 DEFAULT_GPU_MEM_LIMIT_BYTES = 8 * 1024**3
@@ -39,6 +38,51 @@ DEFAULT_GPU_MEM_LIMIT_BYTES = 8 * 1024**3
 CUDA_OPTIONS = {'use_tf32': '0', 'gpu_mem_limit': str(DEFAULT_GPU_MEM_LIMIT_BYTES),
                 'arena_extend_strategy': 'kSameAsRequested',
                 'do_copy_in_default_stream': '1'}
+
+
+def _default_identity(path):
+    _safe_path(path, file=True)
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@lru_cache(maxsize=1)
+def _default_digest(path, identity):
+    # Avoid re-reading 1.3 GB on each profile validation and settings refresh.
+    # EgaraInference independently verifies the bytes again before use.
+    with path.open('rb') as stream:
+        return file_digest(stream, 'sha256').hexdigest()
+
+
+def default_model_candidate() -> Path | None:
+    """Reserve the read-only path at startup. This does not approve the model."""
+    from .native_startup import _application_folder
+    from .test_owner_runtime import require_inside
+
+    path = _application_folder() / 'models' / 'egara_bb.onnx'
+    try:
+        require_inside(path)
+        identity = _default_identity(path)
+        if not 0 < identity[2] <= 2 * 1024**3:
+            return None
+        return path
+    except (OSError, ValueError):
+        return None
+
+
+def default_model_path() -> Path | None:
+    path = default_model_candidate()
+    if path is None:
+        return None
+    try:
+        identity = _default_identity(path)
+        if not 0 < identity[2] <= 2 * 1024**3:
+            return None
+        if _default_digest(path, identity) == EGARA_BB_SHA256 and _default_identity(path) == identity:
+            return path
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 class EgaraInferenceError(RuntimeError):
@@ -67,11 +111,10 @@ def preprocess(data: bytes):
     import numpy as np
     from PIL import Image, UnidentifiedImageError
     try:
-        with Image.open(io.BytesIO(data)) as image:
+        with open_bounded_image(data, max_pixels=MAX_PIXELS) as image:
             width, height = image.size
-            if not width or not height or width * height > MAX_PIXELS:
-                raise EgaraInvalidImage('解析画像の画素数が上限を超えています。')
-            image = image.convert('RGB')
+            if image.mode != 'RGB':
+                image = image.convert('RGB')
             scale = SIDE / max(width, height)
             new_width = max(16, round(int(width * scale) / 16) * 16)
             new_height = max(16, round(int(height * scale) / 16) * 16)
@@ -79,9 +122,9 @@ def preprocess(data: bytes):
             mean = np.array([0.485, 0.456, 0.406], np.float32)
             std = np.array([0.229, 0.224, 0.225], np.float32)
             array = (np.asarray(image, np.float32) / 255.0 - mean) / std
-    except (OSError, ValueError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
-        if isinstance(exc, EgaraInvalidImage):
-            raise
+    except DimensionLimit:
+        raise EgaraInvalidImage('解析画像の画素数が上限を超えています。') from None
+    except (OSError, ValueError, UnidentifiedImageError, Image.DecompressionBombError):
         raise EgaraInvalidImage('解析画像を読み込めません。') from None
     return array.transpose(2, 0, 1)[None]
 

@@ -13,6 +13,7 @@ import copy
 from contextlib import ExitStack
 from collections import defaultdict
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -89,6 +90,39 @@ class LegacyZipExportError(ValueError):
 class LegacyZipAmbiguousError(JobFailure, LegacyZipExportError):
     def __init__(self):
         super().__init__('ambiguous legacy ZIP member', reason_code='zip_member_ambiguous')
+
+
+class LegacyZipCorruptError(JobFailure, LegacyZipExportError):
+    def __init__(self, exception_type=None):
+        super().__init__('existing ZIP invalid', reason_code='legacy_zip_corrupt')
+        self.exception_type = exception_type if exception_type == 'BadZipFile' else None
+        if self.exception_type:
+            logging.getLogger(__name__).warning('ZIP verification failed (%s)', self.exception_type)
+
+
+class LegacyZipReplaceError(JobFailure, LegacyZipExportError):
+    def __init__(self, error):
+        super().__init__('ZIP replacement failed', reason_code='legacy_zip_replace_failed')
+        allowed = (OSError, PermissionError, FileNotFoundError, FileExistsError,
+                   IsADirectoryError, NotADirectoryError, BlockingIOError, TimeoutError)
+        self.exception_type = type(error).__name__ if type(error) in allowed else 'OSError'
+        logging.getLogger(__name__).warning('ZIP replacement failed (%s)', self.exception_type)
+
+
+def _verify_previous_zip(path):
+    try:
+        with ZipFile(path, 'r') as previous:
+            if previous.testzip() is not None:
+                raise LegacyZipCorruptError()
+    except BadZipFile:
+        raise LegacyZipCorruptError('BadZipFile') from None
+
+
+def _replace_previous_zip(staging, destination):
+    try:
+        os.replace(staging, destination)
+    except OSError as error:
+        raise LegacyZipReplaceError(error) from None
 
 
 def legacy_filename(title: str, work_id: str, page_no: int, page_count: int,
@@ -527,9 +561,7 @@ class LegacyZipExporter:
                 if verified_zip_digest(previous_path) != replace_existing_sha256:
                     raise LegacyZipExportError('previous ZIP changed')
                 # Validate all bytes before changing even the archive name.
-                with ZipFile(previous_path, 'r') as previous:
-                    if previous.testzip() is not None:
-                        raise LegacyZipExportError('legacy ZIP verification failed')
+                _verify_previous_zip(previous_path)
                 destination = previous_path
 
             previous_infos = {}
@@ -616,13 +648,15 @@ class LegacyZipExporter:
                 else:
                     if verified_zip_digest(destination)!=replace_existing_sha256:
                         raise LegacyZipExportError('previous ZIP changed')
-                    os.replace(staging,destination)
+                    _replace_previous_zip(staging, destination)
                     _fsync_dir(staging.parent)
                 _fsync_dir(native_io_path(self.root))
             return logical_path(destination)
         except (LegacyZipExportError, ManagedDownloadError):
             raise
-        except (OSError, ValueError, BadZipFile, LargeZipFile, KeyError, RuntimeError, ZlibError):
+        except BadZipFile:
+            raise LegacyZipCorruptError('BadZipFile') from None
+        except (OSError, ValueError, LargeZipFile, KeyError, RuntimeError, ZlibError):
             raise LegacyZipExportError('legacy ZIP export failed') from None
         finally:
             if staging is not None and not retain_stage:

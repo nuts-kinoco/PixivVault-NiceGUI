@@ -21,6 +21,10 @@ from .request_policy import job_request_runner
 from .managed_downloads import _safe_path, _read_bounded
 
 
+OWNER_MARKER = 'extension-owner-v1'
+OWNER_CONTENT = b'PixivVault extension commands v1\n'
+
+
 class ExtensionApplication:
     def __init__(self, services, root):
         self.services = services
@@ -28,14 +32,14 @@ class ExtensionApplication:
         self._lock = RLock()
         self._children = {}
         _safe_path(self.root)
-        marker = self.root / 'extension-owner-v1'
+        marker = self.root / OWNER_MARKER
         if self.root.exists():
             _safe_path(marker, file=True)
-            if not marker.is_file() or marker.read_bytes() != b'PixivVault extension commands v1\n':
+            if not marker.is_file() or marker.read_bytes() != OWNER_CONTENT:
                 raise ValueError('unowned extension command root')
         else:
             self.root.mkdir()
-            with marker.open('xb') as stream:stream.write(b'PixivVault extension commands v1\n')
+            with marker.open('xb') as stream:stream.write(OWNER_CONTENT)
         self.path = self.root / 'bindings.sqlite3'
         _safe_path(self.path, file=True)
         if self.path.exists():
@@ -269,9 +273,9 @@ class ExtensionApplication:
             is_novel = self._auto_is_novel(job,command,context)
         if command.kind=='author':
             candidates=s.author_media_preview(command.target_id,new_only=command.new_only)
-            eligible=[c for c in candidates if c.eligible]
+            eligible=[c for c in candidates if c.eligible and not getattr(c,'unavailable',False)]
             from .author_download import Difference
-            if any(c.difference==Difference.UNKNOWN for c in candidates):
+            if any(c.difference==Difference.UNKNOWN and not getattr(c,'unavailable',False) for c in candidates):
                 raise RuntimeError('author inventory incomplete')
             for index,candidate in enumerate(eligible):
                 context.checkpoint()
@@ -331,7 +335,7 @@ class ExtensionApplication:
 
     def author_status(self, author_id):
         # Only verified local receipts; never fetch a remote total to answer status.
-        count=sum(row[1]['author_id']==author_id for row in self.services.managed_downloads.saved_receipts_with_dates())
+        count=sum(row[1]['author_id']==author_id for row in self.services._managed_read_dates())
         if self.services.novel_jobs is not None:
             count+=sum(json.loads(_read_bounded(self.services.novel_jobs.store.root / entry.relative_receipt,65536))['author_id']==author_id
                 for entry in self.services.novel_jobs.saved_entries())

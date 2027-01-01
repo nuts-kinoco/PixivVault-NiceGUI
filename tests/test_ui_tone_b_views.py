@@ -158,7 +158,7 @@ async def test_metadata_groups_primary_controls_and_compacts_ledger(client):
     with client:
         view = MetadataView(SimpleNamespace())
     try:
-        assert has_heading(view.root, 'メタデータ後埋め', 'pv-library-heading', 'pv-serif-heading')
+        assert has_heading(view.root, 'メタデータ補完', 'pv-library-heading', 'pv-serif-heading')
         toolbar = view.run_all_button.parent_slot.parent
         assert 'pv-toolbar' in toolbar.classes
         assert view.stop_button.parent_slot.parent is toolbar
@@ -166,7 +166,7 @@ async def test_metadata_groups_primary_controls_and_compacts_ledger(client):
         assert view.work_id.props['outlined'] and view.work_id.props['dense']
         for button in (view.inspect_button, view.ack_button, view.resume_interrupted_button,
                        view.resume_blocked_button, view.run_button):
-            assert button.props['flat'] and button.props['dense']
+            assert button.props['outline'] and button.props['dense']
     finally:
         view.close()
 
@@ -204,7 +204,7 @@ async def test_following_saved_rows_are_inside_a_closed_expansion(client, monkey
         assert expansion.props['label'] == '同期済みの作者一覧を見る'
         assert not expansion.value
         assert [e for e in view.root.descendants() if isinstance(e, ui.expansion)] == [expansion]
-        assert view.more_button.props['flat']
+        assert view.more_button.props['outline']
         assert [e for e in view.root.descendants() if e.props.get('role') == 'status'] == [view.status]
         assert view.status.text == '' and view.status.visible
         assert 'pv-tone-b-notice' in view.status.classes

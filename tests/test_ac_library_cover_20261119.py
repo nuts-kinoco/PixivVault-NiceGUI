@@ -313,7 +313,7 @@ def test_legacy_preview_disabled_or_stopped_never_calls_transport(tmp_path):
 
 
 def test_preview_uses_production_stop_gate_before_any_http(tmp_path):
-    from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkStopGate
+    from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkStopGate, ManagedNetworkStopped
     from pixivvault_nicegui.remote_media import LegacyNovelPreviewImages
     from test_managed_network_stop_transport import _client
     gate = ManagedNetworkStopGate(tmp_path / 'gate.sqlite')
@@ -326,8 +326,9 @@ def test_preview_uses_production_stop_gate_before_any_http(tmp_path):
     preview = LegacyNovelPreviewImages(reader, {'novel:101': 'https://i.pximg.net/synthetic/101.png'}, lambda: True)
     try:
         gate.trip(403)
-        with pytest.raises(RuntimeError):
+        with pytest.raises(ManagedNetworkStopped) as stopped:
             preview.get('novel:101', 0, 'thumb')
+        assert stopped.value.status_code == 403
         assert requests == []
     finally:
         preview.close()

@@ -37,19 +37,20 @@ def build_context_menu(entries, *, testid: str, item_type=ui.menu_item) -> tuple
     各項目は data-testid=<testid>-<key>。メニュー自体は data-testid=<testid>。
     """
     items: dict[str, ui.menu_item] = {}
-    with ui.context_menu().props(f'data-testid={testid}') as menu:
+    with ui.context_menu().props(f'data-testid={testid}').classes('pv-card-context-menu') as menu:
         for entry in entries:
             item = item_type(entry.label, on_click=entry.on_click if entry.href is None else None)
             item.props(f'data-testid={entry.testid or f"{testid}-{entry.key}"}')
             if entry.href is not None:
                 item.props(f'href="{entry.href}" target=_blank rel="noopener noreferrer"')
-            if entry.icon:
-                with item:
-                    ui.icon(entry.icon).classes('pv-menu-icon')
-            if not entry.enabled and entry.disabled_reason:
-                item.props['title'] = entry.disabled_reason
-                item.props['data-disabled-reason'] = entry.disabled_reason
-                with item:
+            with item:
+                if entry.icon:
+                    ui.icon(entry.icon).classes('pv-menu-icon').props('aria-hidden=true')
+                else:
+                    ui.element('span').classes('pv-menu-icon').props('aria-hidden=true')
+                if not entry.enabled and entry.disabled_reason:
+                    item.props['title'] = entry.disabled_reason
+                    item.props['data-disabled-reason'] = entry.disabled_reason
                     ui.tooltip(entry.disabled_reason)
             item.set_enabled(bool(entry.enabled))
             items[entry.key] = item

@@ -11,7 +11,9 @@ from dataclasses import dataclass
 import json
 from copy import deepcopy
 from dataclasses import replace
+from .acquisition_stop import stop_code
 from .learning_prefetch import peek_learning_image
+from .discovery_sidecars import BY_DIRECTORY
 from .learning_service import LearningService, notify_shadow, shadow_judgments
 from .legacy.database import normalize_tag
 from .bookmark_remote_adapter import RemoteBookmark, positive_id, thumbnail_url
@@ -46,6 +48,7 @@ class _Reader:
         self.reader = reader
         self.is_current = is_current
         self.stopped = False
+        self.acquisition_stop = None
     def __getattr__(self, name):
         target = getattr(self.reader, "search_recommendation_illusts" if name == "search_illusts" and hasattr(self.reader, "search_recommendation_illusts") else name)
         def checkpoint():
@@ -60,9 +63,13 @@ class _Reader:
             # The transport can translate a checkpoint error. Once stopped,
             # this reader must hand off even if a new view has since attached.
             try:
-                with lane_scope(lane), request_scope(checkpoint=checkpoint):
+                with lane_scope(lane), request_scope(checkpoint=checkpoint, wait_for_local_read_gate=True):
                     result = target(*args, **kwargs)
             except Exception as exc:
+                if stop_code(exc):
+                    # A failed source is skippable; a gate refusal is not.
+                    self.stopped = True
+                    self.acquisition_stop = exc
                 if self.stopped and not isinstance(exc, discovery_engine.DiscoveryAcquisitionStopped):
                     raise discovery_engine.DiscoveryAcquisitionStopped('discovery acquisition stopped') from exc
                 raise
@@ -73,7 +80,7 @@ class _Reader:
 
 class DiscoveryLearningService(LearningService):
     marker_name = '.pixivvault-managed-discovery.json'
-    def __init__(self, root, reader, *, following=None, saved_ids=(), seed_readonly_db=None, tagger=None, local_image=None, saved_works=None, image_token=None, local_saved_ids=None, shadow_observer=None):
+    def __init__(self, root, reader, *, following=None, saved_ids=(), seed_readonly_db=None, tagger=None, local_image=None, saved_works=None, image_token=None, local_saved_ids=None, shadow_observer=None, yield_when=None):
         super().__init__(root, (), shadow_observer=shadow_observer)
         if reader is None: raise ValueError('explicit discovery reader required')
         self._marker = {'format':'pixivvault-nicegui-managed-discovery-v1', 'database':'learning.sqlite3'}
@@ -84,7 +91,7 @@ class DiscoveryLearningService(LearningService):
             from .local_tag_view import LocalTagView
             self.local_tag_view = LocalTagView(tagger, local_image, saved_works,
                 local_saved_ids or (lambda: self.saved_ids() if callable(self.saved_ids) else self.saved_ids),
-                image_token=image_token)
+                image_token=image_token, yield_when=yield_when)
         self._seed_executor = self.local_tag_view._executor if self.local_tag_view else None
         self.following = following
         self.saved_ids = saved_ids
@@ -103,6 +110,13 @@ class DiscoveryLearningService(LearningService):
         self._initial_claims = []
         self._initial_finished = False
         self.initial_load_status = "idle"
+
+    def _validate_sidecar(self, entry):
+        spec = BY_DIRECTORY.get(entry.name)
+        if spec is None:
+            return False
+        spec.validate(entry)
+        return True
 
     def _database(self):
         db = super()._database()
@@ -125,13 +139,14 @@ class DiscoveryLearningService(LearningService):
                 self._legacy_history[candidate['work_id']]=candidate
                 self._metadata[candidate['work_id']]={'tags':candidate['tags'],'author_id':candidate['author_id'],
                     'author_name':candidate['author_name'],'source':candidate['source'],'thumbnail_url':candidate['thumbnail_url']}
-                try:self._record_for(candidate)
+                try:record=self._record_for(candidate)
                 except (ValueError,TypeError):pass
-                else:self._accept_metadata(candidate)
+                else:self._accept_metadata(candidate, copy=False, rebuild_artworks=False, record=record)
             rows = db.conn.execute('SELECT payload FROM managed_discovery_candidate ORDER BY rowid').fetchall()
             for row in rows:
                 candidate = json.loads(row[0])
-                self._accept_metadata(candidate)
+                self._accept_metadata(candidate, copy=False, rebuild_artworks=False)
+            self.artworks = tuple(artwork for _, artwork in self._candidate_media.values())
             self._loaded = True
         return db
 
@@ -259,17 +274,19 @@ class DiscoveryLearningService(LearningService):
         description=cls._description_for(candidate)
         return replace(work, description=description) if description is not None else work
 
-    def _accept_metadata(self, candidate):
-        record = self._record_for(candidate)
+    def _accept_metadata(self, candidate, *, copy=True, rebuild_artworks=True, record=None):
+        if record is None:
+            record = self._record_for(candidate)
         artwork = record.as_artwork()
         description = self._description_for(candidate)
         if description is not None:
             artwork = replace(artwork, description=description)
-        self._candidates[record.work_id] = deepcopy(candidate)
+        self._candidates[record.work_id] = deepcopy(candidate) if copy else candidate
         self._candidate_media[record.work_id] = (record, artwork)
         self._metadata[record.work_id] = {'tags':record.tags,'author_id':record.author_id,
                 'author_name':record.author_name,'source':candidate['source'], 'thumbnail_url':record.thumbnail}
-        self.artworks = tuple(artwork for _, artwork in self._candidate_media.values())
+        if rebuild_artworks:
+            self.artworks = tuple(artwork for _, artwork in self._candidate_media.values())
         for session in self._sessions.values():
             session.repository.artwork_metadata[record.work_id] = deepcopy(self._metadata[record.work_id])
 
@@ -307,6 +324,7 @@ class DiscoveryLearningService(LearningService):
         if not task.cancelled():task.exception()  # Observe eventual failure after a cancelled UI waiter.
 
     async def _initialize_worker(self,refresh_context_callback):
+        from .request_policy import read_operation_owner, ReadOperationCancelled
         self.initial_load_status='running'
         try:
             if not self._initial_current():
@@ -316,7 +334,11 @@ class DiscoveryLearningService(LearningService):
             await self.trend_snapshot()
             if not self._initial_current():
                 self.initial_load_status='stopped';return None
-            if refresh_context_callback is not None:await refresh_context_callback()
+            if refresh_context_callback is not None:
+                # The initial worker is shared with a separately authorized
+                # application startup; detach only when no live claim remains.
+                with read_operation_owner(self._initial_current):
+                    await refresh_context_callback()
             if not self._initial_current():
                 self.initial_load_status='stopped';return None
             result=await self.fetch_candidates(is_current=self._initial_current)
@@ -325,6 +347,9 @@ class DiscoveryLearningService(LearningService):
             self._initial_finished=True
             self.initial_load_status='failed' if result.nothing_and_failed else 'complete'
             return result
+        except ReadOperationCancelled:
+            self.initial_load_status='stopped'
+            return None
         except Exception:
             self._initial_finished=True
             self.initial_load_status='failed'
@@ -385,9 +410,9 @@ class DiscoveryLearningService(LearningService):
             ordered,frames=self._rank(db,
                 [c for wid,c in self._candidates.items() if wid not in excluded and c.get('author_id') not in hidden],
                 snapshot, saved)
-            records=tuple(self._record_for(c) for c in ordered)
-            all_records=tuple(self._record_for(c) for c in self._candidates.values())
-            return DiscoveryBatch(tuple(self._artwork_for(c) for c in ordered),records,frames,(),(),
+            records=tuple(self._candidate_media[c['work_id']][0] for c in ordered)
+            all_records=tuple(record for record, _ in self._candidate_media.values())
+            return DiscoveryBatch(tuple(self._candidate_media[c['work_id']][1] for c in ordered),records,frames,(),(),
                 {c['work_id']:self._description_for(c) for c in ordered}),all_records
         return await self._wait(self._submit(read))
 
@@ -399,6 +424,8 @@ class DiscoveryLearningService(LearningService):
         try:
             reader.require_identity()
         except discovery_engine.DiscoveryAcquisitionStopped:
+            if reader.acquisition_stop is not None:
+                raise reader.acquisition_stop from None
             return None
         following = self.following() if callable(self.following) else self.following
         saved = self.saved_ids() if callable(self.saved_ids) else self.saved_ids
@@ -414,25 +441,32 @@ class DiscoveryLearningService(LearningService):
         pending = [c for wid,c in self._candidates.items() if wid not in excluded and c.get('author_id') not in hidden_authors]
         result = discovery_engine.get_next_batch(n=30, sources=SOURCES,
                     exclude_ids=excluded | {c['work_id'] for c in pending}, db=facade, client=reader)
+        if reader.acquisition_stop is not None:
+            raise reader.acquisition_stop from None
         valid, rejected = [], False
         for candidate in result.items:
             if candidate.get('author_id') in hidden_authors: continue
-            try: self._record_for(candidate)
+            try: record = self._record_for(candidate)
             except (ValueError, TypeError): rejected = True; continue
-            valid.append(candidate)
+            valid.append((candidate, record))
         # Persist metadata before a UI can accept a judgment. Never create a works
         # row: acquiring/queuing an image is not proof of a managed saved receipt.
         with db._transaction() as conn:
-            for candidate in valid:
+            for candidate, _ in valid:
                 conn.execute('INSERT INTO managed_discovery_candidate VALUES (?,?) ON CONFLICT(work_id) DO NOTHING',
                     (candidate['work_id'], json.dumps(candidate,ensure_ascii=False,sort_keys=True)))
-        for candidate in valid:
-            if candidate['work_id'] not in self._candidates: self._accept_metadata(candidate)
+        accepted_any = False
+        for candidate, record in valid:
+            if candidate['work_id'] not in self._candidates:
+                self._accept_metadata(candidate, rebuild_artworks=False, record=record)
+                accepted_any = True
+        if accepted_any:
+            self.artworks = tuple(artwork for _, artwork in self._candidate_media.values())
         if getattr(result, 'cancelled', False):
             return None
-        unique = {c['work_id']:c for c in pending+valid}.values()
-        records = tuple(self._record_for(c) for c in unique)
-        return DiscoveryBatch(tuple(self._artwork_for(c) for c in unique), records, {},
+        unique = {c['work_id']:c for c in pending + [item for item, _ in valid]}.values()
+        records = tuple(self._candidate_media[c['work_id']][0] for c in unique)
+        return DiscoveryBatch(tuple(self._candidate_media[c['work_id']][1] for c in unique), records, {},
                      tuple(result.ok), tuple(result.failed) + (('invalid_metadata',) if rejected else ()),
                      {c['work_id']:self._description_for(c) for c in unique})
 
@@ -508,10 +542,18 @@ class DiscoveryLearningService(LearningService):
         return self._submit(self._trend_snapshot, snapshot).result()['rows']
 
     async def open_session(self):
-        if self.local_tag_view is not None:
-            self.refresh_saved_seeds()
-        snapshot = self.local_tag_view.snapshot() if self.local_tag_view else None
-        return await self._wait(self._submit(self._open_session, snapshot))
+        from .crash_evidence import record_startup_phase
+        record_startup_phase('learning_restore_begin')
+        try:
+            if self.local_tag_view is not None:
+                self.refresh_saved_seeds()
+            snapshot = self.local_tag_view.snapshot() if self.local_tag_view else None
+            result = await self._wait(self._submit(self._open_session, snapshot))
+        except BaseException:
+            record_startup_phase('learning_restore_interrupted')
+            raise
+        record_startup_phase('learning_restore_end')
+        return result
 
     def _open_session(self, local_snapshot=None):
         snapshot = super()._open_session()
@@ -524,7 +566,7 @@ class DiscoveryLearningService(LearningService):
             [c for wid,c in self._candidates.items() if wid not in snapshot.judged_ids and wid not in saved and wid not in hidden_works and c.get('author_id') not in hidden_authors],
             local_snapshot, saved)
         remainder = [c for c in self._candidates.values() if c['work_id'] in snapshot.judged_ids]
-        self.artworks = tuple(self._record_for(c).as_artwork() for c in ordered + remainder)
+        self.artworks = tuple(self._candidate_media[c['work_id']][1] for c in ordered + remainder)
         return snapshot
 
     def _review_snapshot(self, session_id):
@@ -578,7 +620,13 @@ class DiscoveryLearningService(LearningService):
             db=self._database()
             if work_id in self._candidates:return
             if work_id not in self._legacy_history:raise ValueError('unknown history work')
-            raw=self.reader.get_discovery_work(work_id)
+            reader = _Reader(self.reader, current)
+            try:
+                raw = reader.get_discovery_work(work_id)
+            except discovery_engine.DiscoveryAcquisitionStopped:
+                if reader.acquisition_stop is not None:
+                    raise reader.acquisition_stop from None
+                return
             if not current():
                 return
             if str(raw.get('id'))!=work_id:raise ValueError('history metadata identity mismatch')

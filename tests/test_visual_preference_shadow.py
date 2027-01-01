@@ -657,9 +657,9 @@ def test_resume_after_release_before_stopped_handler(kind, resume_before_release
     previous = DEFAULT_GPU_ARBITER.stop_scope
 
     @contextmanager
-    def stop_scope():
+    def stop_scope(**kwargs):
         try:
-            with previous():
+            with previous(**kwargs):
                 yield
         except GpuInferenceStopped:
             caught.set()

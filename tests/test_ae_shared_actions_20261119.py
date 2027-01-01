@@ -16,7 +16,7 @@ async def test_owned_cache_clear_reports_disk_count_empty_and_regeneration(tmp_p
     from pixivvault_nicegui.remote_media import RemoteBookmarkImages
     from pixivvault_nicegui.shared_image_cache import DiskThumbnailCache, SharedImageCache
     from pixivvault_nicegui.ui.preferences_view import PreferencesView
-    from test_viewer_review_20261129 import CountingClient, _record
+    from test_viewer_speed_cache_20261128 import CountingClient, _record
 
     image = BytesIO()
     Image.new('RGB', (2, 2)).save(image, format='PNG')
@@ -172,7 +172,7 @@ async def test_failed_retry_logs_accepted_not_completed(tmp_path):
             assert await view._retry_records((view.state.records[0],))
             rows=service.shared_log.snapshot()
             assert len(rows)==1
-            assert rows[0].message=='失敗リストの再投入: 受理1件・失敗0件。'
+            assert rows[0].message=='失敗リストの再投入: 受理1件・保存済み0件・失敗0件。'
             assert '完了' not in rows[0].message
             view.close()
     finally:
@@ -232,7 +232,7 @@ async def test_cancelled_retry_inflight_does_not_claim_zero_accepted(tmp_path):
             task.cancel()
             with pytest.raises(asyncio.CancelledError):await task
             messages=[e.message for e in service.shared_log.snapshot()]
-            assert messages==['失敗リストの再投入を中断しました（受理済み0件・受付結果未確認1件）。']
+            assert messages==['失敗リストの再投入を中断しました（受理済み0件・保存済み0件・受付結果未確認1件）。']
             release.set()
             await asyncio.gather(*tuple(view._pending_accepts),return_exceptions=True)
             assert len(service.shared_log.snapshot())==1

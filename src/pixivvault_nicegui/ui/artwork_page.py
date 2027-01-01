@@ -106,6 +106,10 @@ class PageButton(_ViewerControl, ui.button):
     pass
 
 
+class PageTooltip(_ViewerControl, ui.tooltip):
+    pass
+
+
 class PageRow(_ViewerControl, ui.row):
     pass
 

@@ -12,10 +12,10 @@ from types import SimpleNamespace
 import pytest
 
 from d6_api_tls_fixture import BODY, CDN, write_cookie
-from pixivvault_nicegui import owned_https, pixiv_read_client as reads
+from pixivvault_nicegui import managed_network_stop_gate, owned_https, pixiv_read_client as reads
 from pixivvault_nicegui.cookie_expiry_refresh import CookieExpiryCoordinator
 from pixivvault_nicegui.managed_network_stop_gate import (
-    ManagedNetworkGateStorageError, ManagedNetworkStopGate, ManagedNetworkStopped,
+    ManagedNetworkGateStorageError, ManagedNetworkStopGate, ManagedNetworkStopped, RetryAfterPending,
 )
 from pixivvault_nicegui.managed_network_stop_shared_scope import SharedGetOutcomeUncertain
 from pixivvault_nicegui.managed_network_stop_shared_transport import create_shared_profile_reader
@@ -35,8 +35,8 @@ def dual_reader(root, monkeypatch, *, policy):
     admissions = []
     begin = shared.gate._begin_inflight
 
-    def record():
-        proof = begin()
+    def record(*args, **kwargs):
+        proof = begin(*args, **kwargs)
         admissions.append(proof)
         return proof
 
@@ -46,6 +46,8 @@ def dual_reader(root, monkeypatch, *, policy):
         waits = []
         if policy:
             clock = [monotonic()]
+            # The persisted deadline and the retry policy must advance together.
+            monkeypatch.setattr(managed_network_stop_gate, "_retry_clocks", lambda: (clock[0], clock[0]))
 
             def advance(delay):
                 waits.append(delay)
@@ -106,9 +108,17 @@ def test_reused_eof_gets_only_one_fresh_attempt(
                     assert "通信を止めています。アクセスが制限されました。" in retry_status_text(records)
                     assert "試行上限" not in retry_status_text(records)
         if status == 429:
-            with pytest.raises(ManagedNetworkStopped):
+            if policy:
+                # The temporary wait is checked before the durable STOP on a new GET.
+                with pytest.raises(RetryAfterPending) as pending:
+                    get(client)
+                assert pending.value.remaining == pytest.approx(3)
+                assert len(wire.requests) == 3 and not waits
+                client._retry_policy.sleep(3)
+            with pytest.raises(ManagedNetworkStopped) as stopped:
                 get(client)
-            assert len(wire.requests) == 3
+            assert stopped.value.status_code == 429
+            assert len(wire.requests) == len(admissions) == 3
 
 
 @pytest.mark.parametrize("warm", [False, True], ids=["fresh", "pooled"])
@@ -325,10 +335,17 @@ def test_normal_fatal_status_policy_with_reused_socket(tmp_path, wire, monkeypat
     with dual_reader(tmp_path, monkeypatch, policy=True) as (client, local, shared, admissions, waits):
         assert get(client) == BODY
         replies = iter([(status, "identity", b""), (200, "identity", BODY)])
-        wire.on_request = lambda: next(replies)
+        sent_at = []
+
+        def reply():
+            sent_at.append(client._retry_policy.clock())
+            return next(replies)
+
+        wire.on_request = reply
         if status == 429:
             assert get(client, seconds=10) == BODY
             assert [row[0] for row in wire.requests] == [0, 0, 1]
+            assert sent_at[1] - sent_at[0] >= 3
             assert sum(waits) == pytest.approx(3, abs=.06)
             assert not shared.inflight_path.exists()
         else:

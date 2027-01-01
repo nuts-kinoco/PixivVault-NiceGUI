@@ -36,11 +36,24 @@ def test_disabled_automation_hides_stale_next_times():
 
 def test_quality_is_a_separate_badge():
     s=source('duplicate_view.py')
-    assert "ui.badge(quality)" in s
+    assert "ui.badge(quality, color=None)" in s
     assert "bytes · {quality}" not in s
 
 def test_selection_buttons_use_outline():
-    assert 'outline dense data-testid=bookmark-download' in source('bookmark_view.py')
+    from nicegui import Client, ui
+    from pixivvault_nicegui.bookmark_state import BookmarkState
+    from pixivvault_nicegui.ui.bookmark_view import BookmarkView
+
+    client = Client(ui.page('/_bookmark_selection_outline'))
+    try:
+        with client:
+            view = BookmarkView(BookmarkState())
+            view.render()
+            button = view.download_button
+            assert button.props['outline'] and not button.enabled
+            assert 'pv-btn-secondary' in button.classes
+    finally:
+        client.delete()
     assert 'outline data-testid=queue-select-mode' in source('job_views.py')
 
 async def test_learning_metadata_refreshes_and_clears(tmp_path, monkeypatch):

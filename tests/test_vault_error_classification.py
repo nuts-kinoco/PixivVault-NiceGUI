@@ -1,16 +1,18 @@
-import sys
-from pathlib import Path
 import pytest
 import pixivvault_nicegui.external_vault as m
 from pixivvault_nicegui.ui.premium_gate_view import vault_unlock_error_message
 
 @pytest.mark.parametrize('failure,code',[(PermissionError(),'vault-permission-denied'),(OSError(),'vault-io-error'),(FileNotFoundError(),'invalid-generation'),(ValueError(),'invalid-generation')])
-def test_load_classification(monkeypatch,failure,code):
-    v=m.ExternalVaultService.__new__(m.ExternalVaultService); v.root=Path('synthetic'); v._pointer=lambda:'a'*32
+def test_load_classification(tmp_path,monkeypatch,failure,code):
+    v=m.ExternalVaultService(tmp_path/'synthetic',crypto=object())
+    monkeypatch.setattr(v,'_pointer',lambda:'a'*32)
     monkeypatch.setattr(m,'_safe_path',lambda *a,**k:None)
     def reject(*a,**k): raise failure
     monkeypatch.setattr(m,'_read_bounded',reject)
-    with pytest.raises(m.VaultError) as e: v._load()
+    try:
+        with pytest.raises(m.VaultError) as e: v._load()
+    finally:
+        v.close()
     assert e.value.code==code
     assert vault_unlock_error_message(code)
     if isinstance(failure,PermissionError) or type(failure) is OSError: assert code not in m.VAULT_INTEGRITY_ERRORS

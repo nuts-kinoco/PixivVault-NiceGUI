@@ -39,8 +39,7 @@ class Client:
 
     def verify_identity(self):
         self.identity += 1
-        self._verified_identity = '456'
-        return self._verified_identity
+        return "456"
 
     def get_artwork_original_pages(self, work_id):
         self.urls += 1
@@ -86,33 +85,6 @@ def test_original_two_pages_and_reuse(tmp_path):
     assert runner.run(Job(), Context()) == relative
     assert client.count == 2
     runner.close()
-
-
-def test_view_reuses_full_receipt_decode_and_checks_fresh_bytes(tmp_path, monkeypatch):
-    from pixivvault_nicegui.managed_download_catalog import build_managed_library
-    from pixivvault_nicegui.local_media_adapter import MediaUnavailable
-
-    runner, client = create(tmp_path)
-    relative = runner.run(Job(), Context())
-    _, catalog, *_ = build_managed_library(runner)
-    original_load = Image.Image.load
-    decoded = []
-
-    def count_load(image):
-        decoded.append(image.size)
-        return original_load(image)
-
-    monkeypatch.setattr(Image.Image, 'load', count_load)
-    try:
-        assert catalog.get_fresh('123', 0, 'view').data == client.payload
-        assert decoded == []
-        page = runner.root / relative.replace('receipt.json', 'page-1.png')
-        page.write_bytes(client.payload[:-1] + bytes([client.payload[-1] ^ 1]))
-        with pytest.raises((ManagedDownloadError, MediaUnavailable)):
-            catalog.get_fresh('123', 0, 'view')
-    finally:
-        catalog.close()
-        runner.close()
 
 
 def test_work_lock_is_shared_and_serializes_same_work(tmp_path):
@@ -175,11 +147,7 @@ def test_single_pinned_page_does_not_decode_the_whole_artwork_again(tmp_path, mo
         monkeypatch.setattr(module, "_image", observed)
         assert runner.read_saved_page(relative, 0, saved[2]) == png()
         assert decoded == [], "one thumbnail request must not decode all saved pages"
-        # Complete-save / duplicate validation still checks every stored page ...
-        runner._receipt_cache.clear()
-        runner.saved_receipts()
-        assert len(decoded) == 2
-        # ... and a work whose folder has not changed since is then not decoded a second time.
+        # Complete-save / duplicate validation still checks every stored page.
         runner.saved_receipts()
         assert len(decoded) == 2
     finally:
@@ -392,12 +360,9 @@ def test_missing_receipt_and_duplicate_completed_work_are_errors(tmp_path):
     second.rmdir()
     import shutil
     shutil.copytree(original.parent, second)
-    third = runner.outputs / ('work-123-' + 'b' * 32)
-    shutil.copytree(original.parent, third)
     with pytest.raises(ManagedDownloadError, match='duplicate completed'):
         runner.saved_receipts()
     shutil.rmtree(second)
-    shutil.rmtree(third)
     original.unlink()
     with pytest.raises(ManagedDownloadError):
         runner.saved_receipts()

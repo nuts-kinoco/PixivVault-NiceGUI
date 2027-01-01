@@ -6,8 +6,11 @@ start a thread until explicitly asked. Page numbers are 1-based.
 """
 from __future__ import annotations
 
+import logging
 import math
+import os
 from threading import Event, RLock, Thread, current_thread
+from time import monotonic
 from typing import Callable
 
 from .egara_inference import EgaraInferenceError, EgaraInvalidImage
@@ -15,6 +18,10 @@ from .gpu_arbiter import DEFAULT_GPU_ARBITER, GpuInferenceStopped
 from .local_tag_view import _gpu_stop_generation
 from .local_media_adapter import MediaAmbiguous, MediaMissing, MediaUnavailable
 
+
+_LOG = logging.getLogger(__name__)
+_IDLE_RELEASE_RETRY_SECONDS = 1.0
+_YIELD_POLL_SECONDS = 0.25
 
 _ERROR_CODES = frozenset(('analysis_error', 'iterator_error', 'invalid_page',
                           'model_error', 'invalid_image', 'missing_input'))
@@ -40,7 +47,8 @@ class SimilarityWorker:
     """
 
     def __init__(self, page_iterator: Callable, analyze_page: Callable, *, idle_seconds=60,
-                 auto: Callable[[], bool] | None = None):
+                 auto: Callable[[], bool] | None = None,
+                 yield_when: Callable[[], bool] | None = None):
         if not callable(page_iterator) or not callable(analyze_page):
             raise TypeError('page iterator and analyzer must be callable')
         if (type(idle_seconds) not in (int, float) or not math.isfinite(idle_seconds)
@@ -53,9 +61,14 @@ class SimilarityWorker:
         # 走査が終わったら wake()/resume() まで待つ（元の「自動実行 OFF」＝勝手に動かない）。
         if auto is not None and not callable(auto):
             raise TypeError('auto must be callable')
+        if yield_when is not None and not callable(yield_when):
+            raise TypeError('yield_when must be callable')
         self._auto = auto
+        self._yield_when = yield_when
         self._lock = RLock()
         self._signal = Event()
+        self._yield_wake = Event()
+        self._gpu_cancel = Event()
         self._thread: Thread | None = None
         self._started = False
         self._stop_requested = False
@@ -105,12 +118,16 @@ class SimilarityWorker:
             if not self._stop_requested and self._phase not in ('stopped', 'failed'):
                 self._signal.set()
 
+    def notify_yield_changed(self) -> None:
+        self._yield_wake.set()
+
     def pause(self) -> None:
         with self._lock:
             if not self._stop_requested and self._phase in ('running', 'idle'):
                 self._phase = 'paused'
                 self._generation += 1
                 self._signal.set()
+                self._yield_wake.set()
 
     def resume(self) -> None:
         with self._lock:
@@ -139,8 +156,10 @@ class SimilarityWorker:
             if thread is current_thread():
                 raise RuntimeError('worker cannot join itself')
             self._stop_requested = True
+            DEFAULT_GPU_ARBITER.cancel(self._gpu_cancel)
             self._generation += 1
             self._signal.set()
+            self._yield_wake.set()
             if thread is None:
                 self._phase = 'stopped'
                 return
@@ -178,12 +197,17 @@ class SimilarityWorker:
 
     def _scan_once(self, generation: int) -> None:
         with self._lock:
+            if self._stop_requested:
+                return
+            # A shared GPU release can set this event too. Resume needs a
+            # fresh scope, while stop must wake the exact pending acquisition.
+            self._gpu_cancel = Event()
             gpu_generation = self._resume_scan_generation
             self._resume_scan_generation = None
         if gpu_generation is None:
             gpu_generation = _gpu_stop_generation(DEFAULT_GPU_ARBITER)
         try:
-            with DEFAULT_GPU_ARBITER.stop_scope():
+            with DEFAULT_GPU_ARBITER.stop_scope(cancel=self._gpu_cancel):
                 if gpu_generation is None or gpu_generation != _gpu_stop_generation(DEFAULT_GPU_ARBITER):
                     raise GpuInferenceStopped()
                 self._scan_pages(generation)
@@ -197,12 +221,54 @@ class SimilarityWorker:
                     else:
                         self.pause()
 
+    def _should_yield(self) -> bool:
+        if self._yield_when is None:
+            return False
+        try:
+            return bool(self._yield_when())
+        except Exception:
+            return False
+
+    def _try_release_idle(self, warned: bool) -> tuple[bool, bool]:
+        try:
+            return DEFAULT_GPU_ARBITER.release_idle(), warned
+        except ExceptionGroup:
+            if not warned:
+                _LOG.warning('Similarity GPU idle release did not complete')
+                warned = True
+            return False, warned
+
+    def _wait_while_yielding(self, generation: int) -> bool:
+        release_at = None
+        released = False
+        warned = False
+        while self._is_current(generation):
+            DEFAULT_GPU_ARBITER.check_scope()
+            self._yield_wake.clear()
+            if not self._should_yield():
+                return True
+            now = monotonic()
+            if release_at is None:
+                release_at = now + self._idle_seconds
+            if not released and now >= release_at:
+                released, warned = self._try_release_idle(warned)
+                if not released:
+                    release_at = monotonic() + _IDLE_RELEASE_RETRY_SECONDS
+            wait_seconds = (_YIELD_POLL_SECONDS if released else
+                            min(_YIELD_POLL_SECONDS, max(0.0, release_at - monotonic())))
+            self._yield_wake.wait(wait_seconds)
+        return False
+
     def _scan_pages(self, generation: int) -> None:
         pages = None
         cancelled = False
         try:
+            if not self._wait_while_yielding(generation):
+                return
             pages = self._page_iterator()
             for entry in pages:
+                if not self._wait_while_yielding(generation):
+                    return
                 DEFAULT_GPU_ARBITER.check_scope()
                 if not self._is_current(generation):
                     return
@@ -287,7 +353,30 @@ class SimilarityWorker:
         except Exception:
             return False
 
+    def _wait_while_idle(self, timeout=None) -> None:
+        # No worker lock, GPU lease, or pinned iterator is held here. If
+        # another engine is using the GPU, retry release without rescanning.
+        deadline = None if timeout is None else monotonic() + timeout
+        warned = False
+        while not self._signal.is_set():
+            released, warned = self._try_release_idle(warned)
+            remaining = None if deadline is None else max(0, deadline - monotonic())
+            if released or remaining == 0:
+                self._signal.wait(remaining)
+                return
+            self._signal.wait(_IDLE_RELEASE_RETRY_SECONDS if remaining is None else
+                              min(_IDLE_RELEASE_RETRY_SECONDS, remaining))
+
     def _run(self) -> None:
+        if os.name == 'nt':
+            try:
+                import ctypes
+                kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+                kernel.GetCurrentThread.restype = ctypes.c_void_p
+                kernel.SetThreadPriority.argtypes = (ctypes.c_void_p, ctypes.c_int)
+                kernel.SetThreadPriority(kernel.GetCurrentThread(), -1)
+            except (OSError, AttributeError):
+                pass
         try:
             while True:
                 with self._lock:
@@ -302,7 +391,7 @@ class SimilarityWorker:
                         self._signal.clear()
                         can_scan = True
                 if not can_scan:
-                    self._signal.wait()
+                    self._wait_while_idle()
                     continue
 
                 self._scan_once(generation)
@@ -316,7 +405,7 @@ class SimilarityWorker:
                     signaled = self._signal.is_set()
                 if signaled:
                     continue
-                self._signal.wait(self._idle_seconds if self._timed_rescan() else None)
+                self._wait_while_idle(self._idle_seconds if self._timed_rescan() else None)
         finally:
             with self._lock:
                 self._phase = 'stopped'

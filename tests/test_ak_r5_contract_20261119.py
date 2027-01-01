@@ -75,8 +75,8 @@ async def test_control_and_invalidated_treatment_are_identical(tmp_path, monkeyp
     template = tmp_path / 'identical-initial-db'
     initial = DiscoveryLearningService(template, FakeReader(), following=())
     try:
-        seed_candidates(initial, [candidate(0, tags=('different',)), candidate(1, tags=('cat',)),
-                                  candidate(2, tags=('other',))])
+        seed_candidates(initial, [candidate(0, tags=('different',)), candidate(1, tags=('other',)),
+                                  candidate(2, tags=('cat',))])
 
         def seed_api():
             db = initial._database()
@@ -164,8 +164,10 @@ async def test_control_and_invalidated_treatment_are_identical(tmp_path, monkeyp
             local = service.local_tag_view
             if enabled:
                 await until(lambda: view._trend_snapshot['local_seed_rows'] and
-                            work_ids(view.state.artworks)[0] == '1001')
+                            work_ids(view.state.artworks) == ('1000', '1002', '1001'))
                 assert local.current_tags('1') == ('cat',)
+            else:
+                assert work_ids(view.state.artworks) == CANDIDATES
 
             ranking = SimpleNamespace(services=SimpleNamespace(
                 local_tag_view=local, preferred_ranking_tags=service.preferred_tags,

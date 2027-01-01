@@ -59,6 +59,30 @@ class PremiumRequestBudget:
             account=self.account(slot);events=state['events'].get(account,[])
             limit=events[0]+self.borrow_window if len(events)>=self.borrow_limit else 0
             return max(state['cooldowns'].get(account,0),limit)
+    def check_probe(self, uid, slot, *, fetch):
+        """Check both budgets before payout, whose eventual account ID is unknown."""
+        with self._lock:
+            state = self._load()
+            now = self.vault.clock()
+            self._trim(state, now)
+            payouts = state['events'].get('payout:'+str(uid), [])
+            if len(payouts) >= self.payout_limit:
+                from .premium_diagnostic import local_refusal
+                local_refusal('payout-limit')
+                raise VaultError('payout-limit')
+            accounts = {self.account(slot)}
+            if fetch:
+                # A payout may return a different account. Refuse before it
+                # is sent if any known possible owner is already limited.
+                accounts.add('account:unknown')
+                accounts.update(key for key in state['events'].keys() | state['cooldowns'].keys()
+                                if key.startswith('account:'))
+            if any(state['cooldowns'].get(account, 0)>now or
+                   len(state['events'].get(account, []))>=self.borrow_limit for account in accounts):
+                from .premium_diagnostic import local_refusal
+                local_refusal('account-cooldown')
+                raise VaultError('account-cooldown')
+
     def reserve(self,kind,owner):
         self.vault._require_premium()
         with self._lock:
@@ -72,7 +96,11 @@ class PremiumRequestBudget:
             else:raise VaultError('premium-budget-unavailable')
             events=state['events'].setdefault(name,[])
             until=max(state['cooldowns'].get(name,0),events[0]+window if len(events)>=limit else 0)
-            if until>now:raise PremiumRequestLimit('payout-limit' if kind=='payout' else 'account-cooldown',until)
+            if until>now:
+                code='payout-limit' if kind=='payout' else 'account-cooldown'
+                from .premium_diagnostic import local_refusal
+                local_refusal(code)
+                raise PremiumRequestLimit(code,until)
             events.append(now)
             if kind=='borrow':state['last_at']=now
             self._save(state)

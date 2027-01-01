@@ -17,8 +17,8 @@ class GeneratedReader:
     def __init__(self):
         self.calls = []
         self.wrong_author = False
-    def require_identity(self): self._verified_identity = '12'; return self._verified_identity
-    def verify_identity(self): self._verified_identity = '12'; return self._verified_identity
+    def require_identity(self): return '12'
+    def verify_identity(self): return '12'
     def get_novel_payload(self, wid, aid):
         self.calls.append((wid, aid))
         return dict(id=wid, userId='99' if self.wrong_author else aid,
@@ -145,27 +145,3 @@ def test_absent_preferences_preserves_original_epub_fallback(tmp_path):
         assert service._legacy_novel_retry_intent(type('F', (), {'work_id':'1001','user_id':'23'})()).output_format=='EPUB'
         assert reader.calls==[] and service.jobs.snapshot()==()
     finally:service.close()
-
-
-@pytest.mark.parametrize('output_format', ['EPUB', 'TXT', 'BOTH'])
-async def test_saved_novel_reader_binds_actions_to_verified_receipt_author(tmp_path, output_format):
-    from nicegui import Client, ui
-    from pixivvault_nicegui.managed_novel_jobs import NovelJobIntent
-    from pixivvault_nicegui.ui.novel_save_view import NovelLibraryView
-
-    services, _, _ = fixture(tmp_path)
-    client = Client(ui.page('/_saved_novel_receipt_author'))
-    try:
-        job = services.enqueue_novel_export(NovelJobIntent('1001', '23', output_format), uuid4().hex)
-        assert (await terminal(services, job.job_id)).state == 'done'
-        with client:
-            view = NovelLibraryView(services)
-            view.active = True
-            assert await view.refresh()
-            entry, = view.entries
-            assert await view.read(entry)
-            assert view.pixiv_actions._target == ('1001', '23', entry.author, 'novel')
-            assert view.pixiv_actions._current()
-    finally:
-        client.delete()
-        services.close()

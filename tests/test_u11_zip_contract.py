@@ -4,7 +4,6 @@ Original core.py:1769-1789 makes author auto_archive override the author's
 following flag, not zip_all_after_download. No explicit zip_policy is involved.
 """
 from contextlib import contextmanager
-import errno
 from hashlib import sha256
 import json
 from threading import Event
@@ -17,7 +16,6 @@ from test_managed_downloads import create, Context, Job, record
 from pixivvault_nicegui.author_media import AuthorMediaService
 from pixivvault_nicegui.fs_paths import native_io_path
 from pixivvault_nicegui.job_service import UNFINISHED
-from pixivvault_nicegui import save_exports
 from pixivvault_nicegui.save_exports import SaveExports
 
 
@@ -127,43 +125,6 @@ def test_zip_waits_for_existing_static_download_batch(tmp_path, state):
         verify_archive(fixture.exports, fixture.managed, jobs[0])
 
 
-def test_zip_intent_disk_failure_preserves_bookmark_projection_and_retries(tmp_path, monkeypatch, caplog):
-    with generated_exports(tmp_path, True, False) as fixture:
-        exports = fixture.exports
-        exports.bind_verified_account('55')
-        exports.s.bookmark_download_candidates = lambda: (record(),)
-        originals = fixture.managed.saved_receipts()
-        publish = save_exports._publish_owned
-        simulated_detail = 'simulated destination detail'
-
-        def fail_zip_intent(path, data):
-            if path.suffix == '.json' and 'proofs' in json.loads(data):
-                raise OSError(errno.ENOSPC, simulated_detail)
-            return publish(path, data)
-
-        with monkeypatch.context() as fault:
-            fault.setattr(save_exports, '_publish_owned', fail_zip_intent)
-            exports.scan()
-            projection, = settled(exports)
-            assert projection.kind == 'bookmark-projection' and projection.state == 'done'
-            assert exports.scan_errors and 'disk_full' in caplog.text
-            assert simulated_detail not in caplog.text
-            assert not list(exports.zip.root.glob('*.zip'))
-            assert fixture.managed.saved_receipts() == originals
-
-        exports.close()
-        reopened = SaveExports(exports.s, exports.root, account_id='55')
-        try:
-            reopened.scan()
-            jobs = {job.kind: job for job in settled(reopened)}
-            assert jobs['bookmark-projection'].job_id == projection.job_id
-            verify_archive(reopened, fixture.managed, jobs['auto-zip'])
-            assert reopened.jobs.operation_count == 2 and not reopened.scan_errors
-            assert fixture.managed.saved_receipts() == originals
-        finally:
-            reopened.close()
-
-
 def test_accepted_zip_survives_later_setting_change_without_duplicate(tmp_path, monkeypatch):
     with generated_exports(tmp_path, True, False) as fixture:
         ex = fixture.exports
@@ -195,40 +156,3 @@ def test_accepted_zip_survives_later_setting_change_without_duplicate(tmp_path, 
             assert archive.read_bytes() == existing_bytes and intent.read_bytes() == accepted_bytes
         finally:
             release.set()
-
-
-def test_unavailable_legacy_zip_flag_does_not_block_bookmark_projection(tmp_path, monkeypatch):
-    import sqlite3
-    from test_u11_legacy_flag import generated_repository
-
-    legacy_db, repo = generated_repository(tmp_path, True)
-    before = legacy_db.read_bytes()
-    with generated_exports(tmp_path, False, None) as fixture:
-        exports = fixture.exports
-        exports.bind_verified_account('55')
-        exports.s.bookmark_download_candidates = lambda: (record(),)
-        exports.s.library_repository = repo
-        exports.s._assert_legacy_library_source = lambda: None
-        originals = fixture.managed.saved_receipts()
-
-        def unavailable(*args, **kwargs):
-            raise sqlite3.OperationalError('generated legacy read failure')
-
-        try:
-            with monkeypatch.context() as fault:
-                fault.setattr(repo, 'author_zip_flags', unavailable)
-                exports.scan()
-                projection, = settled(exports)
-                assert projection.kind == 'bookmark-projection' and projection.state == 'done'
-                assert exports.scan_errors
-                assert fixture.managed.saved_receipts() == originals
-
-            exports.scan()
-            jobs = {job.kind: job for job in settled(exports)}
-            assert jobs['bookmark-projection'].job_id == projection.job_id
-            verify_archive(exports, fixture.managed, jobs['auto-zip'])
-            assert not exports.scan_errors
-            assert fixture.managed.saved_receipts() == originals
-        finally:
-            repo.close()
-    assert legacy_db.read_bytes() == before

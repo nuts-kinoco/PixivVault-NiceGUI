@@ -2,7 +2,20 @@
 
 
 def main():
+    import multiprocessing
     import sys
+
+    # A frozen build re-enters this entry point for every multiprocessing
+    # child (the native window process). Answer that handshake before any
+    # argument parsing, or the child exits and the window never opens.
+    multiprocessing.freeze_support()
+
+    # Dispatch the lightweight frozen worker before diagnostics or bootstrap.
+    from .native_startup_progress import WORKER_FLAG
+    if sys.argv[1:2] == [WORKER_FLAG]:
+        from .native_startup_progress import worker_main
+        return worker_main(sys.argv[2:])
+
     # The frozen application is also the owned codec executable. Never enter
     # the GUI/bootstrap path for a malformed internal worker invocation.
     if '--internal-ugoira-codec' in sys.argv[1:]:

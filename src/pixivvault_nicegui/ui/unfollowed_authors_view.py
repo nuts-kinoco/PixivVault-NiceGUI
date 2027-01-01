@@ -5,13 +5,14 @@ from io import BytesIO
 import logging
 from threading import Event, Lock
 from time import monotonic
-from PIL import Image
+from uuid import uuid4
 from nicegui import ui
 
+from ..image_budget import open_bounded_image
 from .view_lifetime import register_view_cleanup
-from .image_failure import loading_image
 from .management_dialog import managed_dialog
-from ..pixiv_read_client import ReadDeadlineExceeded, read_display_image
+from .network_stop_message import is_network_stop, network_stop_message
+from ..pixiv_read_client import HTTPStatusRejected, IMAGE_LIMIT, ReadDeadlineExceeded, read_display_image
 from ..unfollowed_authors import (
     UnfollowedAuthorFetchError,
     UnfollowedAuthorsCancelled,
@@ -34,32 +35,96 @@ _STAGE_LABELS = {
 
 def _failure_notice(category, stage, error_type, status_code):
     stage_label = _STAGE_LABELS.get(stage, '処理中')
-    detail = f'{error_type} {status_code}' if status_code is not None else error_type
     if category == 'stopped':
-        return f'取得停止中のため取得できませんでした（{stage_label}・{detail}）。停止状態を確認してから再度操作してください。'
+        return f'取得停止中のため取得できませんでした（{stage_label}）。「取得停止の確認・回復」が使える場合は、状態を確認してください。'
     if category == 'gate_busy':
-        return f'他の通信の完了待ちが上限に達し取得できませんでした（{stage_label}・{detail}）。しばらく待ってから再度操作してください。'
+        return f'他の通信の完了待ちが上限に達し取得できませんでした（{stage_label}）。しばらく待ってから再度操作してください。'
     if category == 'gate_storage':
-        return f'取得停止の状態を確認できず取得できませんでした（{stage_label}・{detail}）。'
+        return f'取得停止の状態を確認できず取得できませんでした（{stage_label}）。「取得停止の確認・回復」で状態を確認してください。'
     if category == 'auth':
-        return f'認証を確認できないため取得できませんでした（{stage_label}・{detail}）。Cookieの設定を確認してください。'
+        return f'認証を確認できないため取得できませんでした（{stage_label}）。Cookieの設定を確認してください。'
     if category == 'limit':
-        return f'取得件数の上限に達したため取得できませんでした（{stage_label}・{detail}）。条件を見直してください。'
+        return f'取得件数の上限に達したため取得できませんでした（{stage_label}）。条件を見直してください。'
     if category == 'timeout':
-        return f'進捗のない時間が上限に達したため取得を中断しました（{stage_label}・{detail}）。'
+        return f'進捗のない時間が上限に達したため取得を中断しました（{stage_label}）。'
     if category == 'cancelled':
-        return f'取得を中断しました（{stage_label}・{detail}）。'
-    return f'全件を取得できませんでした（{stage_label}・{detail}）。接続・利用枠を確認してから再度操作してください。'
+        return f'取得を中断しました（{stage_label}）。'
+    return f'全件を取得できませんでした（{stage_label}）。接続・利用枠を確認してから再度操作してください。'
+
+
+def _row_image(testid):
+    # Up to 100 images arrive together. QImg's per-image transitions force
+    # repeated layouts and can starve the NiceGUI heartbeat on this dialog.
+    return ui.image().props(f'tag=img alt="" data-testid={testid}').style('object-fit:cover')
 
 
 def _thumbnail(reader,url):
     raw=read_display_image(reader,url)
-    if type(raw) is not bytes or not 0<len(raw)<=24*1024*1024:raise ValueError()
-    with Image.open(BytesIO(raw)) as opened:
-        if opened.width*opened.height>28_000_000:raise ValueError()
+    if type(raw) is not bytes or not 0<len(raw)<=IMAGE_LIMIT:raise ValueError()
+    with open_bounded_image(raw) as opened:
         opened.thumbnail((180,180));image=opened.convert('RGB')
     out=BytesIO();image.save(out,format='JPEG',quality=80)
     return 'data:image/jpeg;base64,'+base64.b64encode(out.getvalue()).decode('ascii')
+
+
+class _UnfollowedActions(PixivActionButtons):
+    """Only an explicit confirmation of this row may start a new follow."""
+
+    def __init__(self, services, *, prefix):
+        self._pending_follow = None
+        super().__init__(services, prefix=prefix)
+        with ui.row().classes('pv-tone-b-author-follow items-center no-wrap gap-1') as controls:
+            self.follow.move(controls)
+            self.confirm = ui.button('確定', color=None)
+            self.cancel = ui.button('やめる', color=None)
+            for button, name in ((self.confirm, 'confirm'), (self.cancel, 'cancel')):
+                button.props(f'flat dense no-caps data-testid={prefix}-follow-{name}')
+                button.set_visibility(False)
+                button.on('click', self._finish_confirmation, js_handler=f"""event => {{
+                    const button = document.getElementById('{button.html_id}');
+                    if (button) emit(button.dataset.actionToken);
+                }}""")
+
+    def _dismiss_confirmation(self):
+        self._pending_follow = None
+        self.confirm.set_visibility(False)
+        self.cancel.set_visibility(False)
+        self.follow.set_visibility(True)
+        self._message('')
+
+    def refresh(self):
+        super().refresh()
+        if (not self._closed and self._pending_follow is not None
+                and self._pending_follow is not self._selections.get('follow')):
+            self._dismiss_confirmation()
+
+    async def click(self, kind, token):
+        self.refresh()
+        selection = self._selections.get(kind)
+        if kind != 'follow' or selection is None or selection.action != 'follow':
+            return await super().click(kind, token)
+        if (token != selection.token or not self.follow.enabled or self._pending_follow is not None
+                or not self._visible(selection.epoch)):
+            return False
+        self._pending_follow = selection
+        self.follow.set_visibility(False)
+        # A delayed click from a cancelled prompt cannot confirm a later one.
+        prompt = uuid4().hex
+        for button in (self.confirm, self.cancel):
+            button.props['data-action-token'] = prompt
+            button.set_visibility(True)
+        self._message('「確定」でpixivへフォローします')
+        return False
+
+    async def _finish_confirmation(self, event):
+        self.refresh()
+        selection = self._pending_follow
+        if self._closed or selection is None or event.args != self.confirm.props['data-action-token']:
+            return False
+        self._dismiss_confirmation()
+        if event.sender is not self.confirm:
+            return False
+        return await super().click('follow', selection.token)
 
 
 class UnfollowedAuthorsView:
@@ -68,6 +133,7 @@ class UnfollowedAuthorsView:
         self.closed=False;self.visible=False;self.busy=False;self.epoch=0
         self.authors=();self.shown=50;self._cancel=Event();self._wakeup=None
         self._semaphore=asyncio.Semaphore(8)
+        self._images_stopped = Event()
         self._account=None;self._reader=None
         self.follow_actions=[]
         with managed_dialog().props('data-testid=unfollowed-dialog') as self.dialog:
@@ -151,6 +217,7 @@ class UnfollowedAuthorsView:
         if reader is None:
             self._set_notice('認証済みの読取接続が必要です。', error=True);return False
         self.epoch+=1;epoch=self.epoch
+        self._images_stopped = Event()
         self._cancel.set();cancel=Event();wakeup=asyncio.Event();self._cancel=cancel;self._wakeup=wakeup
         kinds=('illustration','novel') if self.kind.value=='both' else (self.kind.value,)
         rests=('show','hide') if self.visibility.value=='both' else (self.visibility.value,)
@@ -280,37 +347,62 @@ class UnfollowedAuthorsView:
             if worker.done():
                 finished(worker)
 
-    async def _render(self,epoch):
+    async def _render(self,epoch, start=0):
         reader,account=self._reader,self._account
-        self._clear_rows();targets=[]
+        targets=[]
         with self.rows:
-            for item in self.authors[:self.shown]:
+            for item in self.authors[start:self.shown]:
                 with ui.row().classes('pv-tone-b-author-row'):
-                    image=loading_image(awaiting_source=bool(item.thumbnail)).classes('pv-tone-b-thumb').props('data-testid=unfollowed-thumb')
-                    ui.label(f'{item.name} ({item.author_id})').classes('pv-tone-b-author-name')
+                    image = _row_image('unfollowed-thumb').classes('pv-tone-b-thumb')
+                    with ui.row().classes('pv-tone-b-author-name items-center no-wrap gap-2'):
+                        if item.profile_img_url:
+                            profile = _row_image('unfollowed-profile').classes('shrink-0').style('width:28px;height:28px')
+                            targets.append((item.profile_img_url, profile, None))
+                        ui.label(f'{item.name} ({item.author_id})')
                     ui.link('作者ページ',f'https://www.pixiv.net/users/{item.author_id}',new_tab=True).classes('pv-tone-b-author-link')
-                    binding=PixivActionButtons(self.services,prefix=f'unfollowed-{item.author_id}')
-                    binding.follow.classes('pv-tone-b-author-follow')
+                    binding=_UnfollowedActions(self.services,prefix=f'unfollowed-{item.author_id}')
                     binding.notice.classes('pv-tone-b-author-notice')
                     binding.bookmark.set_visibility(False)
                     binding.bind(None,item.author_id,author_name=item.name,
                         is_current=lambda:self._follow_current(epoch,reader,account))
                     self.follow_actions.append(binding)
-                    ui.label('代表: '+('小説' if item.kind=='novel' else '画像')).classes('pv-subtitle pv-tone-b-author-kind')
+                    ui.label(f'代表作: {item.work_title}').classes('pv-subtitle pv-tone-b-author-kind').style('overflow-wrap:anywhere')
                     status=ui.label('プレビューなし' if not item.thumbnail else '読込中').classes('pv-subtitle pv-tone-b-author-preview')
-                    if item.thumbnail:targets.append((item,image,status))
+                    if item.thumbnail:targets.append((item.thumbnail,image,status))
         self.more.set_visibility(self.shown<len(self.authors))
-        async def fill(item,image,status):
+        stopped = self._images_stopped
+
+        def load(url):
+            if stopped.is_set():
+                return None, None
+            try:
+                return _thumbnail(reader, url), None
+            except Exception as error:
+                if is_network_stop(error) or (
+                        isinstance(error, HTTPStatusRejected) and error.status_code in (401, 403, 429)):
+                    # Stop queued workers immediately, including later pages of this list.
+                    stopped.set()
+                    return None, network_stop_message(error)
+                return None, None
+
+        async def fill(url,image,status):
             async with self._semaphore:
-                try:
-                    if not self._current(epoch,reader,account):return
-                    data=await asyncio.to_thread(_thumbnail,reader,item.thumbnail)
-                    if not self._current(epoch,reader,account):return
-                    image.set_source(data);status.set_text('')
-                except Exception:
-                    if self._current(epoch,reader):
-                        image.classes(remove='pv-image-awaiting')
-                        status.set_text('プレビューを取得できません')
+                if not self._current(epoch, reader):
+                    return
+                data = notice = None
+                if not stopped.is_set() and self._current(epoch, reader, account):
+                    data, notice = await asyncio.to_thread(load, url)
+                if not self._current(epoch, reader):
+                    return
+                if notice:
+                    self._set_notice(notice, error=True)
+                if data and self._current(epoch, reader, account):
+                    image.set_source(data)
+                    if status is not None:status.set_text('')
+                elif status is None:
+                    image.set_visibility(False)
+                else:
+                    status.set_text('プレビューを取得できません')
         await asyncio.gather(*(fill(*target) for target in targets))
 
     async def show_more(self):
@@ -320,7 +412,8 @@ class UnfollowedAuthorsView:
         epoch=self.epoch
         self.busy=True
         try:
-            self.shown+=50;await self._render(epoch)
+            start = self.shown
+            self.shown+=50;await self._render(epoch, start)
         finally:
             if self.epoch==epoch:self.busy=False
 

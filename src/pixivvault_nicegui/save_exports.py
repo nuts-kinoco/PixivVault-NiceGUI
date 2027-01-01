@@ -11,7 +11,8 @@ from .legacy_zip_export import (LegacyZipExporter,author_zip_candidates,largest_
                                legacy_filename,_INVALID_FILENAME)
 from .managed_downloads import _safe_path,_write as _raw_write,_read_bounded as _raw_read,_json_unique,_fsync_dir
 from .job_service import JobService,UNFINISHED
-from .job_failure import job_failure_code, job_failure_text
+from .job_failure import job_failure_code, job_failure_text, TargetExistsConflict
+from .saved_media_guard import SavedMediaCheckpoint, require_verified_startup
 
 
 def _write(path,data):return _raw_write(native_io_path(path),data)
@@ -61,6 +62,26 @@ def notify_zip_problem(services,job,error,*,author_id=None):
 
 class _UnownedAuthorZip(ValueError):
     pass
+
+
+def _read_zip_mutation_note(path):
+    """Read-only owner validation, shared by recovery and portable snapshots."""
+    note=json.loads(_read_bounded(path,2_000_000),object_pairs_hook=_json_unique)
+    if (type(note) is not dict or set(note) not in ({'version','archive','before','after','receipts'},
+                                   {'version','archive','before','after','receipts','contents_changed'},
+                                   {'version','archive','before','after','receipts','contents_changed','publication'},
+                                   {'version','archive','previous_archive','before','after','receipts'})
+            or note.get('contents_changed',True) is not True or note['version']!=1 or type(note['archive']) is not str
+            or Path(note['archive']).name!=note['archive'] or not note['archive'].endswith('.zip')
+            or 'previous_archive' in note and (type(note['previous_archive']) is not str or Path(note['previous_archive']).name!=note['previous_archive'] or not note['previous_archive'].endswith('.zip'))
+            or any(type(note[k]) is not str or re.fullmatch(r'[a-f0-9]{64}',note[k]) is None for k in ('before','after'))
+            or type(note['receipts']) is not list or not note['receipts'] and 'publication' not in note
+            or 'publication' in note and (type(note['publication']) is not str
+                                          or re.fullmatch(r'[a-f0-9]{64}',note['publication']) is None
+                                          or note['publication']+'.export.json' in note['receipts'])
+            or any(type(name) is not str or re.fullmatch(r'[a-f0-9]{64}\.export\.json',name) is None for name in note['receipts'])):
+        raise ValueError('ZIP mutation journal rejected')
+    return note
 
 
 class SaveExports:
@@ -127,6 +148,7 @@ class SaveExports:
         return [row for row in rows if pages[row[1]['work_id']]]
 
     def _author_page_snapshot(self,aid):
+        require_verified_startup(self.s)
         snapshot=self.s.managed_downloads.catalog_snapshot()
         rows=sorted([(rel,row,sha) for rel,row,sha in snapshot.receipts
                      if row['author_id']==aid],key=lambda r:r[1]['work_id'])
@@ -141,6 +163,7 @@ class SaveExports:
                         and tuple(pages)==actual[wid] for wid,pages in value.items()))
 
     def _static_page_state(self,identity,*,validate_filter=True):
+        require_verified_startup(self.s)
         owner=self.s.managed_downloads;wid=identity['work_id']
         current=owner.verified_saved_receipt(wid)
         if (current is None or (current[0],current[2])!=(identity['relative'],identity['sha256'])
@@ -247,6 +270,9 @@ class SaveExports:
             self._reported_warnings[aid]=message
 
     def status_messages(self):
+        storage = getattr(self.s.managed_downloads, 'author_storage', None)
+        if storage is not None:
+            return tuple(storage.warnings.copy().values())
         return tuple(key+'：'+reason for key,reason in self.scan_errors.copy().items())+tuple('作者'+key+'：'+reason for key,reason in self.scan_warnings.copy().items())
 
     @contextmanager
@@ -476,6 +502,7 @@ class SaveExports:
                 and getattr(self._dependency_local,'batch',None) is value)
 
     def enqueue(self,kind,identity,*,dependencies=...):
+        require_verified_startup(self.s)
         identity=self._pin_page_selection(kind,identity)
         with self.lock:
             if kind=='auto-zip':
@@ -550,6 +577,9 @@ class SaveExports:
                 return job
 
     def scan(self):
+        require_verified_startup(self.s)
+        if getattr(self.s.managed_downloads, 'author_storage', None) is not None:
+            return
         self._cycle_errors={};self._cycle_warnings={}
         try:
             result=self._scan()
@@ -665,6 +695,9 @@ class SaveExports:
         return self._publication_completed(job)
 
     def scan_authors(self,author_id=None):
+        require_verified_startup(self.s)
+        if getattr(self.s.managed_downloads, 'author_storage', None) is not None:
+            return set()
         source=getattr(self.s.author_media,'completed_projection_sources',None)
         if source is None:return set()
         outcomes={}
@@ -732,6 +765,7 @@ class SaveExports:
             publish_bytes(path,packet(identity),verify)
 
     def enqueue_media(self,kind,wid,fmt,expected_author_id=None,*,dependencies=...):
+        require_verified_startup(self.s)
         from .bookmark_projection import snapshot
         account=self.account
         if not account:raise ValueError('bookmark account required')
@@ -745,6 +779,7 @@ class SaveExports:
         return self.enqueue('bookmark-projection',identity,dependencies=dependencies)
 
     def scan_media(self,*,dependencies=...):
+        require_verified_startup(self.s)
         if self.account is None:return
         if self._valid_dependencies(dependencies):return self._scan_media_batch(dependencies)
         pending=self._author_dependencies()
@@ -753,7 +788,14 @@ class SaveExports:
     def _scan_media_batch(self,batch):
         dependencies=batch.pending
         if dependencies is None:return
-        for row in getattr(self.s,'_remote_records',()):
+        complete = getattr(self.s, 'complete_bookmark_records', None)
+        if callable(complete):
+            records = complete()
+        else:
+            # Keep lightweight service adapters compatible with the same rule.
+            records = (() if getattr(self.s, 'bookmark_snapshot_is_partial', False)
+                       else getattr(self.s, '_remote_records', ()))
+        for row in records:
             with self._item('bookmark:'+row.remote_id):
                 if row.kind=='novel':self.remember_bookmark('novel',row.remote_id,row.author_id)
                 elif row.kind=='illustration' and row.illustration_type==2:self.remember_bookmark('ugoira',row.remote_id,row.author_id)
@@ -772,6 +814,8 @@ class SaveExports:
                     if self.s.ugoira.current(wid,fmt) is not None:self.enqueue_media(kind,wid,fmt,value['author_id'],dependencies=batch)
 
     def start(self):
+        if getattr(self.s.managed_downloads, 'author_storage', None) is not None:
+            return
         if self.thread is not None:return
         def loop():
             while not self.stop.is_set():
@@ -1015,21 +1059,7 @@ class SaveExports:
                 raise ValueError('ZIP mutation journal rejected')
             _safe_path(path,file=True)
             try:
-                note=json.loads(_read_bounded(path,2_000_000),object_pairs_hook=_json_unique)
-                if (type(note) is not dict or set(note) not in ({'version','archive','before','after','receipts'},
-                                               {'version','archive','before','after','receipts','contents_changed'},
-                                               {'version','archive','before','after','receipts','contents_changed','publication'},
-                                               {'version','archive','previous_archive','before','after','receipts'})
-                        or note.get('contents_changed',True) is not True or note['version']!=1 or type(note['archive']) is not str
-                        or Path(note['archive']).name!=note['archive'] or not note['archive'].endswith('.zip')
-                        or 'previous_archive' in note and (type(note['previous_archive']) is not str or Path(note['previous_archive']).name!=note['previous_archive'] or not note['previous_archive'].endswith('.zip'))
-                        or any(type(note[k]) is not str or re.fullmatch(r'[a-f0-9]{64}',note[k]) is None for k in ('before','after'))
-                        or type(note['receipts']) is not list or not note['receipts'] and 'publication' not in note
-                        or 'publication' in note and (type(note['publication']) is not str
-                                                      or re.fullmatch(r'[a-f0-9]{64}',note['publication']) is None
-                                                      or note['publication']+'.export.json' in note['receipts'])
-                        or any(type(name) is not str or re.fullmatch(r'[a-f0-9]{64}\.export\.json',name) is None for name in note['receipts'])):
-                    raise ValueError('ZIP mutation journal rejected')
+                note=_read_zip_mutation_note(path)
             except (ValueError, UnicodeDecodeError, TypeError):
                 path.unlink();_fsync_dir(path.parent)
                 continue
@@ -1207,9 +1237,10 @@ class SaveExports:
         return True
 
     def run(self,job,context):
+        require_verified_startup(self.s)
         from .job_service import JobCancelled
         self._io_operation='verify_export_intent'
-        try:return self._run(job,context)
+        try:return self._run(job,SavedMediaCheckpoint(self.s,context))
         except JobCancelled:raise
         except Exception as error:
             record_io_failure(native_io_path(self.root),job,error,self._io_operation)
@@ -1312,8 +1343,13 @@ class SaveExports:
                 self._io_operation='projection_target_mkdir'
                 _safe_path(target.parent);target.parent.mkdir(parents=True,exist_ok=True)
                 if target.exists():
-                    self._owned_bytes(target,expected)
-                    if not os.path.samefile(body,target):raise ValueError('projection collision')
+                    try:self._owned_bytes(target,expected)
+                    except PermissionError:
+                        raise TargetExistsConflict('projection collision') from None
+                    except ValueError as error:
+                        if str(error)=='projection bytes changed':raise TargetExistsConflict('projection collision') from None
+                        raise
+                    if not os.path.samefile(body,target):raise TargetExistsConflict('projection collision')
                 else:
                     self._io_operation='projection_hardlink'
                     os.link(body,target)

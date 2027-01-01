@@ -269,12 +269,13 @@ def test_b_same_size_same_time_rewrite_is_caught_when_the_bytes_are_read_and_aft
         writer.close()
 
 
-def test_b_a_reopened_store_verifies_in_full_again(tmp_path):
+def test_b_a_reopened_store_still_catches_a_silent_change(tmp_path, monkeypatch):
+    from pixivvault_nicegui import managed_downloads as downloads
     from pixivvault_nicegui.managed_downloads import ManagedPixivDownloads
     writer = writer_with_works(tmp_path, 1)
     client, resolver = writer.client, writer.resolve_record
     first = writer.catalog_snapshot()
-    relative, receipt, _ = first.receipts[0]
+    relative, receipt, digest = first.receipts[0]
     page = (writer.root / relative).parent / receipt['files'][0]['name']
     stat = page.stat()
     writer.close()
@@ -284,6 +285,12 @@ def test_b_a_reopened_store_verifies_in_full_again(tmp_path):
     os.utime(page, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     reopened = ManagedPixivDownloads(tmp_path / 'managed', client, resolve_record=resolver)
     try:
+        # A reopened store reuses its startup receipts (decision 2026-12-25; the
+        # original app never re-reads contents). The change is still caught
+        # before the bytes are shown, and by the periodic full re-verification.
+        with pytest.raises(ManagedDownloadError):
+            reopened.read_saved_page(relative, 0, digest)
+        monkeypatch.setattr(downloads, '_RECEIPT_RECHECK_SECONDS', 0.0)
         with pytest.raises(ManagedDownloadError):
             reopened.catalog_snapshot()
     finally:

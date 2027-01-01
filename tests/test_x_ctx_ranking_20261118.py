@@ -307,15 +307,18 @@ async def test_bookmark_and_queue_disabled_without_their_services(tmp_path, monk
 
 @pytest.mark.asyncio
 async def test_queue_item_uses_existing_explicit_save_with_stable_operation(tmp_path, monkeypatch):
+    from pixivvault_nicegui.explicit_queue import QueueAdmission
+
     monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
     services, _ = make(tmp_path)
     accepted = []
 
-    async def save(work_id, operation=None, *, is_current=None):
-        accepted.append((work_id, operation, is_current()))
-        return object()
+    async def queue(work_id, operation, *, is_current, explicit_retry_id=None):
+        accepted.append((work_id, operation, is_current(), explicit_retry_id))
+        return QueueAdmission(NS(job_id='opaque-job', state='queued'), len(accepted) == 1, operation)
+
     services.managed_downloads = NS(close=lambda: None)
-    services.save_explicit_work = save
+    services.queue_explicit_work = queue
     client = Client(ui.page('/_x_ctx_rank_queue'))
     try:
         with client:
@@ -325,14 +328,184 @@ async def test_queue_item_uses_existing_explicit_save_with_stable_operation(tmp_
             item = by_key(view.gallery.cards['123'], '123', 'queue')
             assert item['enabled']
             await card_click(view, '123', item['key'])
+            assert view.action_status.text == 'ダウンロードキューへ積みました。'
             await card_click(view, '123', item['key'])
             assert [a[0] for a in accepted] == ['123', '123'] and accepted[0][1] == accepted[1][1]
-            assert accepted[0][2] is True
-            assert view.action_status.text == 'ダウンロードキューへ積みました。'
+            assert accepted[0][2] is accepted[1][2] is True
+            assert accepted[0][3] is None and accepted[1][3] not in (None, accepted[0][1])
+            assert view.action_status.text == '既存のキュー項目を使用します。新規追加はありません。'
             view.close()
     finally:
         client.delete()
         services.close()
+
+
+@pytest.mark.parametrize(('change', 'expected'), [
+    ('non-target-rerender', True),
+    ('same-query-reload', True),
+    ('selection-retargeted', False),
+    ('conditions-changed', False),
+    ('route-changed', False),
+    ('view-closed', False),
+])
+def test_pending_queue_pins_logical_ranking_scope_not_render_objects(change, expected):
+    from dataclasses import replace
+
+    from pixivvault_nicegui.ranking_source import RankingItem, RankingPage, RankingQuery
+
+    current_query = RankingQuery()
+    raw = NS(work_id='1', remote_id='1', author_id='2', kind='illustration', visibility='public',
+             created_at='', x_restrict=0, illustration_type=0, page_count=1, page_count_known=True)
+    card = NS(work_id='1', author_id='2')
+    source = NS(reader=object(), vault=None)
+    view = object.__new__(RankingView)
+    view.closed = False
+    view.services = NS(ranking_source=source)
+    view.gallery = NS(_card_artworks={'1': card}, _unavailable_works=set())
+    view.query = lambda: current_query
+    view.page = page = RankingPage(current_query, 1, (RankingItem(raw, rank=1),), False, '')
+    allowed = view._queue_selection_current(card)
+    assert allowed()
+
+    if change == 'non-target-rerender':
+        view.gallery._card_artworks = {'1': NS(**vars(card))}
+    elif change == 'same-query-reload':
+        view.page = replace(page, items=(RankingItem(NS(**vars(raw)), rank=7),))
+        view.gallery._card_artworks = {'1': NS(**vars(card))}
+    elif change == 'selection-retargeted':
+        updated = NS(**{**vars(raw), 'x_restrict': 1})
+        view.page = replace(page, items=(RankingItem(updated, rank=1),))
+    elif change == 'conditions-changed':
+        current_query = RankingQuery(mode='weekly')
+        view.page = replace(page, query=current_query)
+    elif change == 'route-changed':
+        view.page = replace(page, route='borrowed')
+    else:
+        view.closed = True
+    assert allowed() is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['default', 'retry_txt', 'no_writer', 'changed_author',
+                                  'managed_stop', 'process_stop', 'change_format', 'pending',
+                                  'replay_during_stop'])
+async def test_novel_card_queues_only_the_selected_novel(tmp_path, monkeypatch, mode):
+    from pixivvault_nicegui.managed_novel_jobs import PinnedNovelSource
+    from test_managed_download_services import terminal
+
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    reader = Reader()
+    reader.close = lambda: None
+    reader.get_novel_ranking = lambda **kwargs: [dict(
+        id='123', user_id='98', title='小説', user_name='作者', rank=1,
+        bookmark_count=10, tag_a=[], url='https://i.pximg.net/cover.jpg',
+        restrict='0', x_restrict='0', ai_type='1')]
+    reads = []
+
+    def payload(wid, aid):
+        reads.append((wid, aid))
+        if mode == 'retry_txt' and len(reads) == 1:
+            raise OSError('fixture failure')
+        return dict(id=wid, userId=aid, userName='作者', title='小説', content='本文')
+
+    reader.get_novel_payload = payload
+    options = {} if mode == 'no_writer' else dict(
+        novel_fixture_root=tmp_path / 'novels', novel_fixture_source=PinnedNovelSource(reader, {}))
+    services = ApplicationServices(live_client=reader, pixiv_download_root=tmp_path / 'managed',
+                                   preferences_root=tmp_path / 'prefs', **options)
+    if mode == 'retry_txt':
+        services.preferences.update({'novel_save_format': 'txt'},
+                                    expected_revision=services.preferences.snapshot().revision)
+    services.ranking_source = RankingSource(reader)
+    services.acquire_ranking_images = lambda records: Pin(records)
+    client = Client(ui.page('/_ranking_novel_queue_' + mode))
+    try:
+        with client, closing(RankingView(services)) as view:
+            view.content.set_value('novel')
+            view.set_active(True)
+            await view.load()
+            work_id = 'novel:123'
+            link = by_key(view.gallery.cards[work_id], work_id, 'pixiv')
+            assert link['enabled'] and link['href'] == 'https://www.pixiv.net/novel/show.php?id=123'
+            enabled = by_key(view.gallery.cards[work_id], work_id, 'queue')['enabled']
+            if mode == 'no_writer':
+                assert not enabled
+                await card_click(view, work_id, 'queue')
+                assert not services.static_jobs.snapshot() and not reads
+                return
+            assert enabled
+            if mode in ('managed_stop', 'process_stop'):
+                from pixivvault_nicegui.acquisition_stop import RemoteRateStopped
+                from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkStopGate, ManagedNetworkStopped
+                from pixivvault_nicegui.managed_novel_jobs import NovelJobIntent
+                from pixivvault_nicegui.ui.network_stop_message import PROCESS_RATE_STOP_MESSAGE, FORBIDDEN_NOTICE
+
+                if mode == 'managed_stop':
+                    gate = ManagedNetworkStopGate(tmp_path / 'stop' / 'gate.sqlite3')
+                    gate.trip(403)
+                    monkeypatch.setattr(services, 'managed_network_stop', gate)
+                    expected, message = ManagedNetworkStopped, FORBIDDEN_NOTICE
+                else:
+                    monkeypatch.setattr(services, '_request_retry', NS(_rate_stopped=True))
+                    expected, message = RemoteRateStopped, PROCESS_RATE_STOP_MESSAGE
+                await card_click(view, work_id, 'queue')
+                assert view.action_status.text == message
+                with pytest.raises(expected):
+                    services.enqueue_novel_export(NovelJobIntent('123', '98'), 'direct')
+                assert not services.novel_jobs.jobs.accepted_operations() and not reads
+                return
+            if mode == 'pending':
+                def fail_activation(*args):
+                    raise OSError('fixture publication failure')
+                monkeypatch.setattr(services.novel_jobs, '_activate', fail_activation)
+            if mode == 'changed_author':
+                from dataclasses import replace
+                item, = view.page.items
+                changed = replace(item, record=replace(item.record, author_id='99'))
+                view.page = replace(view.page, items=(changed,))
+                await card_click(view, work_id, 'queue')
+                assert not services.jobs.snapshot() and not reads
+                return
+            await card_click(view, work_id, 'queue')
+            assert view.action_status.text == 'ダウンロードキューへ積みました。'
+            job, = services.novel_jobs.jobs.snapshot()
+            fmt = 'TXT' if mode == 'retry_txt' else 'EPUB'
+            assert (job.kind, job.target_id) == ('novel-export', '123:' + fmt)
+            if mode == 'pending':
+                jobs = services.novel_jobs.jobs
+                await asyncio.to_thread(terminal, jobs, job.job_id, 'error')
+                assert services.novel_jobs._journal['jobs'][job.job_id]['pending']
+                operation, = jobs.operation_ids(job.job_id)
+                await card_click(view, work_id, 'queue')
+                assert view.action_status.text == '既存のキュー項目は失敗または停止済みです。キューを確認してください。'
+                assert view._card_actions()._save_operations[work_id] == operation
+                assert jobs.operation_count == 1 and reads == [('123', '98')]
+                return
+            if mode == 'retry_txt':
+                await asyncio.to_thread(terminal, services.novel_jobs.jobs, job.job_id, 'error')
+                await card_click(view, work_id, 'queue')
+                job, failed = services.novel_jobs.jobs.snapshot()
+                assert failed.state == 'error'
+            await asyncio.to_thread(terminal, services.novel_jobs.jobs, job.job_id)
+            assert services.novel_jobs.current('123', fmt).author_id == '98'
+            if mode == 'default':
+                from pixivvault_nicegui.ui.job_views import QueueView
+                with closing(QueueView(services)) as queue:
+                    assert job.job_id in queue.rows
+            if mode == 'change_format':
+                services.preferences.update({'novel_save_format': 'txt'},
+                                            expected_revision=services.preferences.snapshot().revision)
+            if mode == 'replay_during_stop':
+                monkeypatch.setattr(services, '_request_retry', NS(_rate_stopped=True))
+            await card_click(view, work_id, 'queue')
+            assert view.action_status.text == '既存のキュー項目を使用します。新規追加はありません。'
+            count = 2 if mode == 'retry_txt' else 1
+            assert len(services.novel_jobs.jobs.snapshot()) == count
+            assert reads == [('123', '98')] * count
+            assert not services.static_jobs.snapshot()
+    finally:
+        client.delete()
+        await asyncio.to_thread(services.close)
 
 
 @pytest.mark.asyncio

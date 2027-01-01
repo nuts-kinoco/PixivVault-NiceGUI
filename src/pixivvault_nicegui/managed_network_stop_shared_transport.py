@@ -21,6 +21,8 @@ from .managed_network_stop_gate import (
     _http_gate_rejection,
     _run_gate_cleanup,
     _serial_stop_turn,
+    _STOP_ACCOUNT,
+    _stop_account,
     _report_stop_authority,
     _trip_before_admission,
 )
@@ -29,28 +31,45 @@ from .managed_network_stop_profile_scope import (
     _require_native_stop_owner,
 )
 from .managed_network_stop_transport import ManagedNetworkStopTransport, _GatedReadTransport
-from .pixiv_read_client import HTTPStatusRejected
-from .request_policy import durable_stop_status, serial_get_checkpoint
+from .pixiv_read_client import HTTPStatusRejected, _STARTUP_AUTH_OWNER
+from .request_policy import (
+    durable_stop_status, freeze_read_deadline, serial_get_checkpoint, single_work_403_was_allowed,
+)
 
 
 def _dispatch_dual_stop(local_gate, shared_gate, transport,
-                        request, timeout, limit, deadline, *, before_send=None):
+                        request, timeout, limit, deadline, *, before_send=None,
+                        normal_read=False):
     if request.get_method() != "GET" or request.data is not None:
         raise ValueError("managed network transport accepts GET only")
-    fatal_status = None
+    from .native_get_drain import owns_shared_get
+    with owns_shared_get():
+        return _dispatch_owned_dual_stop(local_gate, shared_gate, transport,
+                                         request, timeout, limit, deadline, before_send, normal_read)
+
+
+
+def _dispatch_owned_dual_stop(local_gate, shared_gate, transport,
+                              request, timeout, limit, deadline, before_send, normal_read):
+    from .managed_network_stop_shared_scope import (
+        ManagedUserNetworkStopGate, SharedGetOutcomeUncertain,
+    )
+    shared_request = (shared_gate._plain_read_request if normal_read
+                      and type(shared_gate) is ManagedUserNetworkStopGate else shared_gate.request)
+    rejected_response = None
     try:
         with _report_stop_authority('local'), local_gate.request():
             try:
-                with _report_stop_authority('shared'), shared_gate.request():
+                with _report_stop_authority('shared'), shared_request():
                     try:
                         if before_send is not None:
                             before_send(local_gate._observed_revision, shared_gate._observed_revision)
                         serial_get_checkpoint(deadline)
-                        return transport(request, timeout, limit, deadline)
+                        return transport(request, timeout, limit, freeze_read_deadline(deadline))
                     except HTTPError as error:
                         rejected = _http_gate_rejection(error)
-                        if isinstance(rejected, HTTPStatusRejected) and durable_stop_status(rejected.status_code):
-                            fatal_status = rejected.status_code
+                        if isinstance(rejected, HTTPStatusRejected):
+                            rejected_response = rejected
                         raise rejected from None
                     except ManagedNetworkStopped as stopped:
                         # A raw injected transport can raise Stopped itself.
@@ -59,22 +78,23 @@ def _dispatch_dual_stop(local_gate, shared_gate, transport,
                         if stopped.status_code not in STOP_STATUSES:
                             raise ManagedNetworkGateStorageError(
                                 "invalid raw managed stop status") from None
-                        fatal_status = stopped.status_code
-                        raise _carry_gate_cleanup(stopped, HTTPStatusRejected(fatal_status)) from None
+                        rejected_response = _carry_gate_cleanup(stopped, HTTPStatusRejected(stopped.status_code))
+                        raise rejected_response from None
                     except HTTPStatusRejected as error:
-                        if durable_stop_status(error.status_code):
-                            fatal_status = error.status_code
+                        rejected_response = error
                         raise
             except ManagedNetworkGateStorageError as error:
-                if fatal_status is not None:
+                if (rejected_response is not None and not isinstance(error, SharedGetOutcomeUncertain)
+                        and durable_stop_status(rejected_response.status_code, error=rejected_response)):
                     # Shared commit can fail *after* receiving 401/403/429.
                     # The outer local gate still owns its lock: persist the
                     # fatal status here before releasing it. Never turn this
                     # storage fault into a seemingly successful STOP.
-                    _trip_local_after_shared_failure(local_gate, fatal_status, error)
+                    _trip_local_after_shared_failure(local_gate, rejected_response.status_code, error)
                 raise
     except HTTPStatusRejected as error:
-        if durable_stop_status(error.status_code):
+        if (durable_stop_status(error.status_code, error=error)
+                and not single_work_403_was_allowed(error)):
             stopped = ManagedNetworkStopped(error.status_code, authority='both')
             stopped.observed_response = True
             raise _carry_gate_cleanup(error, stopped) from None
@@ -101,7 +121,7 @@ def transfer_current_local_stop(local_gate, shared_gate, *, expected_revision=No
         state = local_gate._snapshot_locked()
         if not state.blocked or (expected_revision is not None and state.revision != expected_revision):
             return False
-        with _report_stop_authority('shared'):
+        with _report_stop_authority('shared'), _stop_account(state.account_tag):
             shared_gate.trip(state.status_code)
         return True
 
@@ -113,7 +133,7 @@ def _transfer_known_stop(local_gate, shared_gate, stopped):
 
 
 def _transfer_known_stop_guarded(local_gate, shared_gate, stopped):
-    if stopped.status_code == 401 and hasattr(stopped, 'gate_revision'):
+    if hasattr(stopped, 'gate_revision'):
         try:
             if stopped.authority == 'local':
                 copied = transfer_current_local_stop(
@@ -121,10 +141,15 @@ def _transfer_known_stop_guarded(local_gate, shared_gate, stopped):
             else:
                 with local_gate._exclusive(), shared_gate._exclusive():
                     state = shared_gate._snapshot_locked()
-                    copied = state.status_code == 401 and state.revision == stopped.gate_revision
+                    # The shared refusal still blocks this request. Copy an
+                    # attributed denial only to the same known account, or
+                    # this profile could not clear it after the owner did.
+                    if state.account_tag is not None and _STOP_ACCOUNT.get() != state.account_tag:
+                        return
+                    copied = state.status_code == stopped.status_code and state.revision == stopped.gate_revision
                     if copied:
-                        with _report_stop_authority('local'):
-                            local_gate._trip_locked(401)
+                        with _report_stop_authority('local'), _stop_account(state.account_tag):
+                            local_gate._trip_locked(stopped.status_code)
         except ManagedNetworkGateStorageError as error:
             _attach_gate_cleanup(stopped, error)
         else:
@@ -225,9 +250,13 @@ class SharedProfileStopTransport(_ProfileBoundTransport):
     def __call__(self, request, timeout: float, limit: int,
                  deadline: float) -> bytes:
         with _serial_stop_turn(), self._admission_owner_checks():
+            owner = _STARTUP_AUTH_OWNER.get()
+            # The header's original draft route did not grant recoverable
+            # plain-read intent; preserve that boundary on the borrowed reader.
             return _dispatch_dual_stop(self.gate, self.shared_gate, self.transport,
                                        request, timeout, limit, deadline,
-                                       before_send=self._require_generation)
+                                       before_send=self._require_generation,
+                                       normal_read=owner is None or owner[1] is not self)
 
 
 class _DraftAuthSharedTransport(_GatedReadTransport):

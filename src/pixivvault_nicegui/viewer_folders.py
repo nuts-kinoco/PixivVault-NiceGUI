@@ -38,6 +38,9 @@ def _work_folder(services, art, source):
     legacy_root = getattr(services, 'library_image_root', None)
     owner = getattr(services, 'managed_downloads', None)
     if owner is not None:
+        storage = getattr(owner, 'author_storage', None)
+        if storage and storage.can_open(source):
+            return source.parent
         managed_root = logical_path(owner.root)
         if source.is_relative_to(managed_root) and source.parent != managed_root:
             return source.parent if native_io_path(source.parent).is_dir() else None

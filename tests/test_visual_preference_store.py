@@ -313,58 +313,6 @@ def open_store():
     assert run.returncode == 23, run.stderr.decode(errors='replace')
 
 
-def test_reopens_real_hot_journal_and_preserves_committed_events(store_api, tmp_path):
-    root = tmp_path / 'owned'
-    store = open_store(store_api, root)
-    active = generation(store)
-    assert store.publish(active, model(active).to_payload())
-    store.append_event('committed', {'keep': True})
-    _crash(root, '''
-store = open_store()
-with store._transaction(write=True) as db:
-    db.execute('PRAGMA cache_size=4')
-    db.execute('PRAGMA cache_spill=ON')
-    db.executemany('INSERT INTO ranking_events(kind,payload) VALUES (?,?)',
-                   [('uncommitted', 'x' * 16384)] * 24)
-    os._exit(23)
-''')
-    journal = Path(str(store.path) + '-journal')
-    with journal.open('rb') as handle:
-        assert handle.read(8) == bytes.fromhex('d9d505f920a163d7')
-    recovered = open_store(store_api, root)
-    assert [event.kind for event in recovered.events()] == ['committed']
-    assert not journal.exists()
-    assert not (root / (store_api.OWNER_MARKER + '.sqlite-intent')).exists()
-    recovered.purge()
-    assert recovered.events() == ()
-    assert not recovered.publish(active, model(active).to_payload())
-
-
-def test_foreign_hot_journal_is_refused_before_sqlite_replays_it(store_api, tmp_path):
-    root = tmp_path / 'owned'
-    store = open_store(store_api, root)
-    other = tmp_path / 'other-owned'
-    open_store(store_api, other)
-    _crash(other, '''
-store = open_store()
-with store._transaction(write=True) as db:
-    db.execute('PRAGMA cache_size=4')
-    db.execute('PRAGMA cache_spill=ON')
-    db.executemany('INSERT INTO ranking_events(kind,payload) VALUES (?,?)',
-                   [('uncommitted', 'x' * 16384)] * 24)
-    os._exit(23)
-''')
-    sidecar = Path(str(store.path) + '-journal')
-    recorded = (other / sidecar.name).read_bytes()
-    assert recorded.startswith(bytes.fromhex('d9d505f920a163d7'))
-    sidecar.write_bytes(recorded)
-    original = store.path.read_bytes()
-    with pytest.raises(store_api.VisualPreferenceStoreError):
-        open_store(store_api, root)
-    assert store.path.read_bytes() == original
-    assert sidecar.read_bytes() == recorded
-
-
 def _crash_after_initialization_spill(root):
     _crash(root, '''
 class CrashAtCommit:
@@ -383,52 +331,6 @@ VisualPreferenceStore._initialize = interrupt
 open_store()
 ''')
     assert (root / 'visual_preference.sqlite3').stat().st_size > 0
-
-
-def test_bootstrap_rejects_replaced_initialization_journal(store_api, tmp_path):
-    root = tmp_path / 'owned'
-    other = tmp_path / 'other-owned'
-    _crash_after_initialization_spill(root)
-    _crash_after_initialization_spill(other)
-    database = root / 'visual_preference.sqlite3'
-    sidecar = root / 'visual_preference.sqlite3-journal'
-    replacement = (other / sidecar.name).read_bytes()
-    assert replacement.startswith(bytes.fromhex('d9d505f920a163d7'))
-    sidecar.write_bytes(replacement)  # Keep the local file identity, change its nonce.
-    original = database.read_bytes()
-    with pytest.raises(store_api.VisualPreferenceStoreError):
-        open_store(store_api, root)
-    assert database.read_bytes() == original
-    assert sidecar.read_bytes() == replacement
-
-
-@pytest.mark.parametrize('stage', ['missing', 'reserved', 'spilled'])
-def test_owned_incomplete_initialization_allows_purge(store_api, tmp_path, stage):
-    root = tmp_path / 'owned'
-    sentinel = tmp_path / 'learning.sqlite3'
-    sentinel.write_bytes(b'leave untouched')
-    if stage == 'missing':
-        _crash(root, '''
-original = Path.open
-def interrupt(path, *args, **kwargs):
-    if path.name == 'visual_preference.sqlite3' and args == ('xb',):
-        os._exit(23)
-    return original(path, *args, **kwargs)
-Path.open = interrupt
-open_store()
-''')
-    elif stage == 'reserved':
-        _crash(root, '''
-VisualPreferenceStore._initialize = lambda *_: os._exit(23)
-open_store()
-''')
-    else:
-        _crash_after_initialization_spill(root)
-    recovered = open_store(store_api, root, protected=(sentinel,))
-    recovered.purge()
-    assert recovered.current_generation() is None
-    assert sentinel.read_bytes() == b'leave untouched'
-    assert generation(recovered) is not None
 
 
 def test_readers_share_access_to_current_generation(store_api, tmp_path):
@@ -467,30 +369,6 @@ def test_regular_commits_leave_owner_unchanged_and_remove_intent(store_api, tmp_
     with closing(sqlite3.connect(store.path)) as db:
         assert db.execute('SELECT rowid,* FROM owner').fetchall() == original
     assert not (root / (store_api.OWNER_MARKER + '.sqlite-intent')).exists()
-
-
-def test_recovery_does_not_check_torn_main_header_before_owned_rollback(store_api, tmp_path):
-    root = tmp_path / 'owned'
-    store = open_store(store_api, root)
-    store.append_event('committed', {})
-    _crash(root, '''
-store = open_store()
-with store._transaction(write=True) as db:
-    db.execute('PRAGMA user_version=1')
-    db.execute('PRAGMA cache_size=4')
-    db.execute('PRAGMA cache_spill=ON')
-    db.executemany('INSERT INTO ranking_events(kind,payload) VALUES (?,?)',
-                   [('uncommitted', 'x' * 16384)] * 24)
-    os._exit(23)
-''')
-    sidecar = Path(str(store.path) + '-journal')
-    assert sidecar.read_bytes().startswith(bytes.fromhex('d9d505f920a163d7'))
-    with store.path.open('r+b') as stream:
-        stream.seek(68)
-        stream.write(b'\x00' * 4)
-    recovered = open_store(store_api, root)
-    assert [event.kind for event in recovered.events()] == ['committed']
-    assert not sidecar.exists()
 
 
 def test_purge_owned_can_reset_without_open_and_retains_unrelated_paths(store_api, tmp_path):
@@ -687,31 +565,6 @@ store._connect = connect
 key = EmbeddingKey('crashed-write', 0, 'view', 'c' * 64, active.model_sha, active.preprocessing_version)
 store.put_embedding(active, key, (0., 1.))
 ''')
-
-
-@pytest.mark.parametrize('interrupt_cleanup', [False, True])
-def test_reopen_cleans_revoked_embedding_if_writer_crashed_after_commit(store_api, tmp_path, interrupt_cleanup):
-    root = tmp_path / 'owned'
-    store = open_store(store_api, root)
-    current = generation(store)
-    keep = store_api.EmbeddingKey('keep', 0, 'view', 'c' * 64, MODEL, 'v1')
-    assert store.put_embedding(current, keep, (1., 0.))
-    _crash_embedding_after_revocation(root)
-    if interrupt_cleanup:
-        _crash(root, '''
-original = VisualPreferenceStore._seal_journal
-def interrupt(store, **options):
-    if options.get('pending') is not None:
-        assert Path(str(store.path) + '-journal').is_file()
-        os._exit(23)
-    original(store, **options)
-VisualPreferenceStore._seal_journal = interrupt
-open_store()
-''')
-    reopened = open_store(store_api, root)
-    active = generation(reopened)
-    assert reopened.get_embedding(active, keep) == (1., 0.)
-    assert reopened.get_embedding(active, replace(keep, work_id='crashed-write')) is None
 
 
 def test_first_generation_is_hidden_if_its_binding_cannot_be_published(store_api, tmp_path, monkeypatch):

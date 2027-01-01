@@ -1,6 +1,7 @@
 """Synthetic checks for managed bookmark download UI boundaries."""
 
 import asyncio
+from threading import Event
 from types import SimpleNamespace
 
 from nicegui import Client, ui
@@ -8,6 +9,11 @@ import pytest
 
 from pixivvault_nicegui.bookmark_remote_adapter import RemoteBookmark
 from pixivvault_nicegui.ui.managed_download_view import ManagedDownloadView
+from pixivvault_nicegui.managed_network_stop_gate import (
+    ManagedNetworkGateBusy, ManagedNetworkGateStorageError, ManagedNetworkStopped,
+)
+from pixivvault_nicegui.acquisition_stop import RemoteRateStopped
+from pixivvault_nicegui.pixiv_read_client import HTTPStatusRejected
 
 
 def record(index, illustration_type=0, kind="illustration"):
@@ -39,6 +45,112 @@ class FakeServices:
         if item not in self.candidates:
             raise ValueError("candidate changed")
         self.accepted.append((item, operation_id))
+
+
+@pytest.mark.asyncio
+async def test_d3_estimate_tracks_latest_selection_without_fetching():
+    services = FakeServices([record(1), record(2)])
+    entered, release = Event(), Event()
+    client = Client(ui.page('/_managed_d3_estimate'))
+    try:
+        with client:
+            view = ManagedDownloadView(services)
+            view.set_target_mode('bookmark')
+            def labels():
+                section = next((element for element in view.root.descendants()
+                                if element.props.get('data-testid') == 'download-estimate'), None)
+                return ([] if section is None else
+                        [element.text for element in section.descendants()
+                         if isinstance(element, ui.label) and element.visible])
+
+            assert '実行前の見積り' in labels()
+            calculate = view.estimate.estimator.calculate
+
+            def delayed(selection, sources):
+                if len(selection.works) == 2:
+                    entered.set()
+                    assert release.wait(2)
+                return calculate(selection, sources)
+
+            view.estimate.estimator.calculate = delayed
+            view.select('1', True)
+            view.select('2', True)
+            assert await asyncio.to_thread(entered.wait, 2)
+            view.select('1', False)
+            assert '見積りを更新中…' in labels()
+            release.set()
+            async with asyncio.timeout(2):
+                while '保存状態未確認 1 件' not in labels():
+                    await asyncio.sleep(0.01)
+            assert '新規の目安 不明（実行時に確定）' in labels()
+            assert '必要な容量の目安 不明（実行時に確定）' in labels()
+            assert not any('通信回数' in label for label in labels())
+            assert not services.accepted
+            view.close()
+    finally:
+        release.set()
+        client.delete()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('error, expected', [
+    (ManagedNetworkStopped(403), '選択したCookieの認証を確認'),
+    (RemoteRateStopped(), '再起動が必要'),
+    (ManagedNetworkGateStorageError(), '取得停止の記録を確認できません'),
+])
+async def test_refresh_stop_keeps_current_view_without_suggesting_update(error, expected):
+    services = FakeServices([])
+    calls = []
+    async def stopped_refresh():
+        calls.append(1)
+        raise error
+    services.refresh_bookmark_cache = stopped_refresh
+    client = Client(ui.page('/_d4_managed_refresh_stop'))
+    try:
+        with client:
+            view = ManagedDownloadView(services)
+            assert not await view.refresh_bookmarks()
+            assert expected in view.notice.text
+            assert '更新してください' not in view.notice.text
+            assert len(calls) == 1 and not view.records
+    finally:
+        client.delete()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('error, expected', [
+    (ManagedNetworkStopped(403), '選択したCookieの認証を確認'),
+    (ManagedNetworkStopped(429), '取得停止中です（アクセス制限）'),
+    (RemoteRateStopped(), '再起動が必要'),
+    (ManagedNetworkGateStorageError(), '取得停止の記録を確認できません'),
+    (ManagedNetworkGateBusy(), '少し待って'),
+    (HTTPStatusRejected(403, single_work_denied=True), 'IDと接続状態を確認してください'),
+    (HTTPStatusRejected(429), 'IDと接続状態を確認してください'),
+    (RuntimeError('private detail'), 'IDと接続状態を確認してください'),
+])
+async def test_author_add_refusal_preserves_selection(error, expected):
+    services = FakeServices([])
+    calls = []
+
+    def lookup(user_id):
+        calls.append(user_id)
+        raise error
+
+    services.live_client = SimpleNamespace(get_author_artworks=lookup)
+    client = Client(ui.page('/_managed_author_refusal'))
+    try:
+        with client:
+            view = ManagedDownloadView(services)
+            view.author_input.value = '123'
+            await view._author_add_event(SimpleNamespace(args={'epoch': str(view.epoch)}))
+            assert calls == ['123'] and not view.author_targets and not services.accepted
+            assert view.author_add_button.enabled and not view.author_loading
+            assert expected in view.author_status_label.text
+            assert 'private detail' not in view.author_status_label.text
+            assert ('IDと接続状態' in view.author_status_label.text) == ('IDと接続状態' in expected)
+            view.close()
+    finally:
+        client.delete()
 
 
 @pytest.mark.asyncio

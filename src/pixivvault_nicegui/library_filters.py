@@ -34,11 +34,12 @@ class LibraryFilters:
     exclude_ai: bool = False
     unread_only: bool = False
     unfetched_only: bool = False
+    include_ai_tags: bool = False
 
     def __post_init__(self) -> None:
         if type(self.bookmark_min) is not int or self.bookmark_min < 0:
             raise ValueError("bookmark_min must be non-negative")
-        if any(type(v) is not bool for v in (self.include_r18,self.exclude_ai,self.unread_only,self.unfetched_only)):
+        if any(type(v) is not bool for v in (self.include_r18,self.exclude_ai,self.unread_only,self.unfetched_only,self.include_ai_tags)):
             raise ValueError("filter switches must be boolean")
         if any(not isinstance(v,str) for v in (self.date_from,self.date_to)):
             raise ValueError("date bounds must be strings")
@@ -56,6 +57,12 @@ class LibraryFilters:
         object.__setattr__(self, "exclude", excluded)
 
     def matches(self, tags) -> bool:
+        # No tag predicate: normalization cannot change acceptance. Other
+        # artwork filters (author, dates, unread, etc.) still run normally.
+        # Keep legacy handling for malformed/non-DTO inputs (and iterators).
+        if (not self.include and not self.exclude
+                and type(tags) in (tuple, list) and all(type(tag) is str for tag in tags)):
+            return True
         actual = _normalize_tags(tags)
         if self.include:
             if self.mode == "and" and not self.include.issubset(actual):
@@ -65,7 +72,7 @@ class LibraryFilters:
         return not bool(self.exclude & actual)
 
 
-    def matches_artwork(self, artwork, *, author_id=None, downloaded=None, apply_unread=True) -> bool:
+    def matches_artwork(self, artwork, *, author_id=None, downloaded=None, apply_unread=True, ai_tags=()) -> bool:
         """Original library_tab._matches semantics, including unknown fallbacks.
 
         Dates compare only the first ten characters. Missing bookmark count
@@ -73,7 +80,8 @@ class LibraryFilters:
         unknown in the DTO and has the same permissive filter fallback as Flet.
         Unfetched applies only to bookmarks (downloaded is explicitly supplied).
         """
-        if not self.matches(artwork.tags): return False
+        tags = (*artwork.tags, *ai_tags) if self.include_ai_tags else artwork.tags
+        if not self.matches(tags): return False
         identity=artwork.author_id if author_id is None else author_id
         if self.authors and identity not in self.authors: return False
         created=(artwork.create_date or '')[:10]

@@ -1,7 +1,7 @@
 """「ダウンロード」タブ: 元の統合ダウンロード画面（Flet 版 unified_download_tab.py）の復元。
 
-構成（元と同じ）: 見出し＋補助文 / 左カラム（モード切替・絞り込み・道具行・作者表・50 人ページ送り）/
-右カラム（この回の対象・☆の自動監視・実行行）/ 下の進捗帯。
+構成: 見出し＋補助文 / 一覧（モード切替・絞り込み・道具行・作者表・50 人ページ送り）/
+開閉式の右パネル（この回の対象・☆の自動監視・実行行）/ 下の進捗帯。
 実行は `services.start_batch_run`（BatchRunEngine）へ渡す。一時停止・停止・再開もエンジンへ。
 判断は `unified_download_state` の純関数に任せ、この画面は描くだけにする。
 
@@ -25,12 +25,15 @@ from .view_lifetime import register_view_cleanup
 from ..account_scope import AccountMismatch, AccountScope, observed_account
 from ..following_sync import subscribe_owner_on_loop
 from .. import unified_download_state as U
-from .management_dialog import focus_after_dialog, managed_dialog
+from .management_dialog import bind_menu_open_focus, focus_after_dialog, managed_dialog
+from .action_controls import danger_button, dialog_actions, dialog_card, secondary_button
+from ..download_estimate import EstimateSelection
+from .download_estimate import DownloadEstimatePanel
 
 PAGE_SIZE = 50
 BODY_MIN_H = 240            # 元 BODY_MIN_H: 左右カラムがこれを下回ったら詳細を自動で閉じる
 SUMMARY_BAND_H = 56         # 140 - 84
-BAND_CLOSED_H, BAND_OPEN_H = 84, 140
+BAND_CLOSED_H, BAND_OPEN_H = 68, 124
 LEFT_W, RIGHT_W = 776, 460
 TYPE_CYCLE = ("illust", "novel", "both")
 TYPE_LABELS = {"illust": "イラスト・漫画", "novel": "小説", "both": "両方"}
@@ -40,25 +43,68 @@ NEED_TARGET = "左の一覧で作者を選ぶと押せます"
 _AUTHOR_ID = re.compile(r"[1-9][0-9]{0,19}\Z")
 
 CSS = """
-.pv-ud { width:1246px; max-width:100%; margin:0 auto; flex:1 1 0; min-height:0; display:flex; flex-direction:column; gap:8px; box-sizing:border-box; padding:0; overflow:auto; }
+.pv-ud { width:100%; min-width:0; flex:1 1 0; min-height:0; display:flex; flex-direction:column; gap:2px; box-sizing:border-box; padding:0; overflow:auto; }
 .pv-ud * { box-sizing:border-box; }
-.pv-ud-header { flex:0 0 46px; height:46px; padding:0 4px; display:flex; flex-direction:row; align-items:center; gap:12px; flex-wrap:nowrap; }
-.pv-ud-title { font-size:19px; color:var(--pv-text); line-height:27px; }
+.pv-ud-header { width:100%; flex:0 0 auto; min-height:34px; padding:0 4px; display:flex; flex-direction:row; align-items:center; justify-content:space-between; gap:6px 12px; flex-wrap:nowrap; }
+.pv-ud-header-left { display:flex; flex-direction:row; align-items:center; gap:10px; flex:0 1 auto; min-width:0; flex-wrap:wrap; }
+.pv-ud-header-right { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.pv-ud-header-right .pv-ud-tbtn { padding-inline:6px; min-width:32px; justify-content:center; }
+.pv-ud-panel-toggle { display:inline-flex; align-items:center; gap:4px; height:32px; padding:0 10px; border:1px solid var(--pv-primary); border-radius:8px; background:var(--pv-surface); color:var(--pv-primary); font:inherit; font-size:13px; white-space:nowrap; cursor:pointer; }
+.pv-ud-panel-toggle[aria-expanded=true] { background:var(--pv-accent-tint); }
+.pv-ud-panel-toggle .q-icon { font-size:18px; }
+.pv-ud-title { font-size:19px; color:var(--pv-text); line-height:27px; white-space:nowrap; }
 .pv-ud-sub { font-size:11px; color:var(--pv-muted); }
 .pv-ud-body { flex:1 1 0; min-height:288px; display:flex; flex-direction:row; gap:10px; width:100%; }
-.pv-ud-left { flex:0 1 776px; min-width:0; min-height:0; display:flex; flex-direction:column; gap:10px; padding:16px; background:var(--pv-surface); border:1px solid var(--pv-border); border-radius:12px; }
-.pv-ud-right { flex:0 1 460px; min-width:0; min-height:0; display:flex; flex-direction:column; gap:12px; }
-.pv-ud-pane { flex:1 1 0; min-height:0; display:flex; flex-direction:column; gap:8px; }
-.pv-ud-moderow { display:flex; flex-direction:row; gap:4px; flex:0 0 42px; height:42px; }
-.pv-ud-mode { flex:1 1 0; height:42px; border:0; border-radius:8px; background:var(--pv-raised); color:var(--pv-text); font:inherit; font-size:14px; font-weight:500; cursor:pointer; }
+.pv-ud-left { flex:1 1 776px; min-width:0; min-height:0; display:flex; flex-direction:column; gap:2px; padding:2px 6px; background:var(--pv-surface); border:1px solid var(--pv-border); border-radius:12px; }
+.pv-ud-right { flex:0 1 460px; min-width:0; min-height:0; display:flex; flex-direction:column; gap:6px; overflow-y:auto; }
+.pv-ud-right > .pv-ud-card { flex:0 0 auto; padding:8px 12px; gap:4px; }
+.pv-ud-right > .pv-ud-target-card { flex:1 0 98px; }
+.pv-ud-pane { flex:1 1 0; min-height:0; display:flex; flex-direction:column; gap:2px; }
+.pv-ud-moderow { display:flex; flex-direction:row; gap:4px; flex:0 0 34px; height:34px; }
+.pv-ud-header .pv-ud-moderow { flex:0 0 auto; height:34px; display:grid; grid-template-columns:1fr 1fr; gap:4px; }
+.pv-ud-mode { flex:1 1 0; height:34px; border:0; border-radius:8px; background:var(--pv-raised); color:var(--pv-text); font:inherit; font-size:14px; font-weight:500; cursor:pointer; }
+.pv-ud-header .pv-ud-mode { flex:none; padding:0 14px; white-space:nowrap; height:34px; }
 .pv-ud-mode[data-selected=true] { background:#0096FA; color:#0b0b10; }
 .pv-ud-mode[disabled] { cursor:default; }
-.pv-ud-search { width:300px; flex:0 0 42px; }
-.pv-ud-search .q-field__control { height:42px; background:var(--pv-surface); }
+.pv-ud-searchrow { display:flex; align-items:center; gap:2px 8px; flex:0 0 auto; flex-wrap:wrap; }
+.pv-ud-search { width:300px; max-width:100%; flex:0 1 300px; min-width:0; }
+.pv-ud-search :is(.q-field__control, .q-field__marginal) { height:34px; min-height:34px; }
+.pv-ud-search .q-field__control { background:var(--pv-surface); }
 .pv-ud-search .q-field__native, .pv-ud-search .q-field__label { font-size:16px; }
+.pv-ud-search.q-field--dense.q-field--labeled .q-field__native { line-height:17px; padding-block:16px 1px; }
+.pv-ud-search.q-field--float .q-field__label { top:7px; min-height:18px; line-height:18px; }
+.pv-ud-search .q-field__focusable-action { min-inline-size:28px; min-block-size:28px; }
+.pv-ud-searchrow .pv-ud-note { margin-left:auto; }
+@media (max-width:960px) {
+  .pv-ud-header { flex-wrap:wrap; }
+  .pv-ud-header-left { flex:1 1 100%; }
+  .pv-ud-header .pv-ud-moderow { flex:1 1 auto; }
+}
 .pv-ud-idrow { display:flex; flex-direction:row; align-items:center; gap:8px; padding:8px; border-radius:8px; background:rgba(0,150,250,.10); flex:0 0 auto; }
 .pv-ud-idrow span { font-size:12px; color:var(--pv-text); flex:1 1 auto; }
-.pv-ud-tools { display:flex; flex-direction:row; align-items:center; gap:4px; flex:0 0 32px; height:32px; }
+.pv-ud-tools { display:flex; align-items:center; gap:4px; flex:1 1 100%; flex-wrap:wrap; min-height:32px; }
+.pv-ud .pv-ud-tools .pv-ud-tbtn { padding-inline:8px; }
+@media (max-width:720px) {
+  .pv-ud .pv-ud-header { gap:3px 8px; }
+  .pv-ud-header-left { flex:1 1 auto; }
+  .pv-ud-header .pv-ud-moderow { flex:0 0 auto; }
+  .pv-ud-header .pv-ud-mode { padding-inline:8px; }
+  .pv-ud-header-right { margin-left:auto; }
+  .pv-ud .pv-ud-searchrow .pv-ud-tools { flex:1 1 100%; }
+  .pv-ud-right > .pv-ud-target-card { flex:0 0 auto; }
+}
+@media (min-width:1024px) {
+  .pv-ud[data-panel=false] .pv-ud-search { flex:1 1 224px; max-width:360px; }
+  .pv-ud[data-panel=false] .pv-ud-tools { flex:1 1 auto; }
+}
+@media (min-width:1024px) and (max-width:1151px) {
+  .pv-ud[data-panel=false] .pv-ud-tools .pv-ud-tbtn { gap:4px; padding-inline:4px; }
+  .pv-ud[data-panel=false] .pv-ud-tools .pv-ud-sortbtn { padding-inline:4px; }
+}
+@media (min-width:721px) and (max-width:1023px) {
+  .pv-ud[data-panel=true] .pv-ud-body { flex-direction:column; flex:0 0 auto; }
+  .pv-ud[data-panel=true] :is(.pv-ud-left,.pv-ud-right) { flex:0 0 360px; }
+}
 .pv-ud-tbtn { display:inline-flex; align-items:center; gap:8px; height:32px; padding:0 14px; border:0; border-radius:16px; background:transparent; color:var(--pv-primary); font:inherit; font-size:14px; cursor:pointer; white-space:nowrap; }
 .pv-ud-tbtn .q-icon { font-size:18px; color:var(--pv-muted); }
 .pv-ud-tbtn[data-on=true] .q-icon { color:var(--pv-download-accent-text); }
@@ -72,9 +118,12 @@ CSS = """
 .pv-ud-ibtn[data-on=true] { color:var(--pv-download-accent-text); }
 .pv-ud-ibtn:disabled { opacity:.4; cursor:default; }
 .pv-ud-note { display:flex; flex-direction:row; align-items:center; gap:2px; flex:0 0 auto; font-size:11px; line-height:17px; color:var(--pv-muted); min-height:17px; }
+.pv-ud-table { flex:1 1 0; min-height:0; display:flex; flex-direction:column; gap:0; }
 .pv-ud-thead { display:flex; flex-direction:row; align-items:center; gap:8px; padding:4px 8px; border-bottom:1px solid var(--pv-border); flex:0 0 auto; font-size:11px; color:var(--pv-muted); }
+.pv-ud-thead .pv-ud-star { height:16px; }
 .pv-ud-list { flex:1 1 0; min-height:0; overflow-y:auto; display:flex; flex-direction:column; gap:4px; }
 .pv-ud-row { display:flex; flex-direction:row; align-items:center; gap:8px; height:34px; flex:0 0 34px; padding:0 8px; border-bottom:1px solid var(--pv-border); cursor:pointer; }
+.pv-ud-list .pv-ud-row.pv-focus-ring:focus-visible { outline:var(--pv-focus-ring-outline); outline-offset:-2px; box-shadow:none; }
 .pv-ud-check { position:relative; flex:0 0 16px; width:16px; height:16px; border-radius:4px; background:var(--pv-raised); border:1px solid var(--pv-muted); display:flex; align-items:center; justify-content:center; color:#0b0b10; }
 .pv-ud-check .q-icon { font-size:12px; }
 .pv-ud-check[data-state=all], .pv-ud-check[data-state=partial], .pv-ud-row[data-picked=true] .pv-ud-check { background:#0096FA; border-color:#0096FA; }
@@ -114,15 +163,16 @@ CSS = """
 .pv-ud-sq { flex:0 0 44px; width:44px; height:44px; border-radius:8px; border:1px solid var(--pv-border); background:var(--pv-raised); color:var(--pv-text); display:inline-flex; align-items:center; justify-content:center; cursor:pointer; padding:0; }
 .pv-ud-sq .q-icon { font-size:18px; }
 .pv-ud-sq:disabled { cursor:default; }
-.pv-ud-type { background:#0096FA; border-color:#0096FA; color:#0b0b10; transition:background-color .12s; }
-.pv-ud-type[data-dim=true] { background:var(--pv-raised); color:var(--pv-text); }
+.pv-ud-type { background:var(--pv-raised); border-color:var(--pv-download-accent-text); color:var(--pv-download-accent-text); transition:background-color .12s, border-color .12s; }
+.pv-ud-type:hover { background:var(--pv-accent-tint); }
+.pv-ud-type[data-dim=true] { background:var(--pv-surface); border-color:var(--pv-border); color:var(--pv-text); }
 .pv-ud-run-wrap { flex:1 1 0; min-width:0; height:44px; }
 .pv-ud-run { width:100%; height:44px; border-radius:8px; border:1px solid var(--pv-border); background:#0096FA; color:#0b0b10; font:inherit; font-size:14px; display:inline-flex; align-items:center; justify-content:center; gap:8px; cursor:pointer; padding:0; }
 .pv-ud-run .q-icon { font-size:18px; }
 .pv-ud-run:disabled { background:var(--pv-surface); color:var(--pv-muted); opacity:1 !important; cursor:default; }
-.pv-ud-band { flex:0 0 84px; height:84px; width:100%; padding:0; display:flex; flex-direction:column; gap:0; overflow:hidden; background:var(--pv-surface); border:1px solid var(--pv-border); border-radius:12px; }
+.pv-ud-band { flex:0 0 68px; height:68px; width:100%; padding:0; display:flex; flex-direction:column; gap:0; overflow:hidden; background:var(--pv-surface); border:1px solid var(--pv-border); border-radius:12px; }
 .pv-ud-band[data-open=true] { border-color:#0096FA; }
-.pv-ud-band-main { flex:1 1 0; min-height:0; padding:10px; display:flex; flex-direction:column; gap:6px; }
+.pv-ud-band-main { flex:1 1 0; min-height:0; padding:6px 10px; display:flex; flex-direction:column; gap:3px; justify-content:center; }
 .pv-ud-sumband { flex:0 0 56px; height:56px; padding:0 16px; display:flex; flex-direction:row; align-items:center; gap:8px; background:var(--pv-raised); }
 .pv-ud-sumband .cap { font-size:11.5px; color:var(--pv-muted); white-space:nowrap; }
 .pv-ud-sumbox { flex:1 1 0; min-width:0; height:32px; display:flex; flex-direction:row; align-items:center; gap:6px; padding:0 8px; background:var(--pv-surface); border:1px solid var(--pv-border); border-radius:8px; }
@@ -137,15 +187,16 @@ CSS = """
 .pv-ud-bmrow .pv-ud-mode { height:36px; flex:1 1 0; }
 .pv-ud-hr { height:1px; background:var(--pv-border); flex:0 0 1px; }
 .pv-ud-band-top { display:flex; flex-direction:row; align-items:center; gap:8px; min-height:19px; }
-.pv-ud-band-status { font-size:13px; font-weight:700; color:var(--pv-text); line-height:19px; flex:1 1 auto; }
+.pv-ud-band-status { font-size:13px; font-weight:700; color:var(--pv-text); line-height:19px; flex:1 1 auto; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .pv-ud-bar { height:6px; flex:0 0 6px; border-radius:3px; background:var(--pv-raised); overflow:hidden; }
-.pv-ud-bar > div { height:100%; background:#0096FA; }
+.pv-ud-bar > div { height:100%; background:var(--pv-download-accent-text); }
 .pv-ud-bar[data-mode=indeterminate] > div { width:30% !important; animation:pv-ud-slide 1.2s linear infinite; }
+.pv-ud-bar[data-mode=indeterminate][data-paused=true] > div { animation-play-state:paused; }
 @keyframes pv-ud-slide { from { margin-left:-30%; } to { margin-left:100%; } }
 .pv-ud-band-hint { display:flex; flex-direction:row; align-items:center; gap:4px; font-size:11px; color:var(--pv-muted); }
 .pv-ud-band-hint .sum { flex:1 1 auto; font-size:11px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .pv-ud-band-hint .q-icon { font-size:13px; }
-.pv-ud-textbtn { border:0; background:transparent; color:var(--pv-primary); font:inherit; font-size:12px; cursor:pointer; padding:2px 8px; border-radius:12px; }
+.pv-ud-textbtn { min-height:28px; border:0; background:transparent; color:var(--pv-primary); font:inherit; font-size:12px; cursor:pointer; padding:2px 8px; border-radius:12px; }
 """
 
 
@@ -169,10 +220,11 @@ def _is_author_id(value) -> bool:
 class UnifiedDownloadView:
     """元の統合ダウンロード画面。実行はエンジンへ、細かい確認は詳細ダイアログの既存画面へ。"""
 
-    def __init__(self, services, *, navigate=None, legacy_factory=None):
+    def __init__(self, services, *, navigate=None, legacy_factory=None, on_open_preferences=None):
         self.services = services
         self.navigate = navigate
         self.legacy_factory = legacy_factory
+        self.on_open_preferences = on_open_preferences
         self.client = ui.context.client
         self.active = True
         self.closed = False
@@ -182,6 +234,7 @@ class UnifiedDownloadView:
         self._details_opener = None
         self.mode = "followed"
         self.authors: list[dict] = []
+        self._band_author = None
         self.work_counts: dict[str, int] = {}
         self.targets: list[dict] = []
         self.query = ""
@@ -192,16 +245,17 @@ class UnifiedDownloadView:
         self.target_type = "both"
         self.progress = U.RunProgress(())
         self.run_state = "idle"          # idle|running|paused|stopping（エンジンの state を写す）
-        self.band_state = "idle"         # 帯の見出し: idle|running|paused|stopping|done|stopped|failed
+        self.band_state = "idle"
         self.band_error = ""
         self.run_target_ids: list[str] = []
         self.run_started = None
         self.notice_text = ""
         self.resumable = None
+        self._discard_dialog = None
         self._events: queue.SimpleQueue = queue.SimpleQueue()
         self._reload_task = None
         self.band_open = False
-        self.band_height = 84
+        self.band_height = BAND_CLOSED_H
         self.body_h = 0
         self.run_ended = None
         self.starting = False
@@ -213,15 +267,21 @@ class UnifiedDownloadView:
         self._read_bookmark_layout()
         self._mirrored: set[str] = set()
         self._counts_at = float("-inf")
+        self._counts_revision = 0
+        self._counts_failed_revision = None
+        self._counts_lock = asyncio.Lock()
+        self._counts_task = None
         self._unsubscribe = None
         self._unsubscribe_following = None
         self._rows: dict[str, dict] = {}
         self._empty_author_row = None
         self._loaded = False
         self._author_load_error = False
-        self._author_loading = False
+        self._author_loading = self._starting()
+        self._last_rate_stopped = bool(getattr(getattr(self.services, '_request_retry', None), '_rate_stopped', False))
         self.engine_error = ""
-        self._provision_engine()
+        if not self._starting():
+            self._provision_engine()
         ui.add_css(CSS)
         self._build()
         self._subscribe()
@@ -233,6 +293,15 @@ class UnifiedDownloadView:
         self._first_load = ui.timer(0.05, self.reload, once=True)
 
     # ------------------------------------------------------------------ engine wiring
+    def _starting(self):
+        startup = getattr(self.services, "media_startup", None)
+        return startup is not None and not startup.ready
+
+    def finish_startup(self):
+        self._provision_engine()
+        self.render_all()
+        self._schedule_reload(force_counts=True)
+
     def _provision_engine(self):
         """実行台帳とエンジンを開く（開くだけ。実行も通信もしない）。無ければ実行ボタンを塞ぐ。"""
         services = self.services
@@ -277,6 +346,8 @@ class UnifiedDownloadView:
         self.progress.kind = run.kind
         self.progress.state = run.state
         self.progress.done = sum(1 for row in rows if row.state in ("done", "failed", "skipped"))
+        self.progress.failed_authors = {row.author_id for row in rows if row.state == 'failed'}
+        self.progress.author_errors = {row.author_id: row.error_code for row in rows if row.state == 'failed'}
         self.progress.current = next((row.author_id for row in rows if row.state in ("listing", "downloading")), None)
 
     def refresh_resumable(self):
@@ -294,21 +365,50 @@ class UnifiedDownloadView:
     # ------------------------------------------------------------------ building
     def _build(self):
         with ui.column().classes("pv-ud w-full gap-0").props(
-                "data-testid=unified-download-view data-active=true data-mode=followed") as self.root:
+                "data-testid=unified-download-view data-active=true data-mode=followed data-panel=false") as self.root:
             with ui.element("div").classes("pv-ud-header").props("data-testid=unified-header"):
-                ui.label("ダウンロード").classes("pv-ud-title")
-                ui.label("作者を選ぶか、IDを入れて実行します").classes("pv-ud-sub")
-                ui.element("div").classes("pv-ud-grow")
-                self.details_button = ui.element("button").classes("pv-ud-tbtn pv-focus-ring").props(
-                    "type=button data-testid=unified-details-open")
-                self.details_button.props["aria-label"] = "作品単位で選ぶ（詳細）"
-                self.details_button.props["title"] = "作品単位の確認・IDから作品を確認・作者個別設定・未フォロー作者を確認"
-                with self.details_button:
-                    ui.icon("tune")
-                self.details_button.on("click", lambda _e: self.open_details())
+                with ui.element("div").classes("pv-ud-header-left"):
+                    ui.label("ダウンロード").classes("pv-ud-title")
+                    ui.label("作者を選ぶか、IDを入れて実行します").classes("pv-ud-sub")
+                with ui.element("div").classes("pv-ud-moderow"):
+                    self.mode_buttons = {}
+                    for key, label in (("followed", "フォロー中の作者"), ("bookmark", "マイブックマーク")):
+                        selected = "true" if key == self.mode else "false"
+                        button = ui.element("button").classes("pv-ud-mode pv-focus-ring").props(
+                            f"type=button data-testid=unified-mode-{key} data-selected={selected} aria-pressed={selected}")
+                        with button:
+                            ui.label(label)
+                        button.on("click", lambda _e, key=key: self.set_mode(key))
+                        self.mode_buttons[key] = button
+                with ui.element("div").classes("pv-ud-header-right"):
+                    self.settings_button = secondary_button(
+                        "設定を開く", self.on_open_preferences, outline=True, testid="unified-open-settings")
+                    ui.label("作品単位で選ぶ →").classes("pv-ud-sub")
+                    self.details_button = ui.element("button").classes("pv-ud-tbtn pv-focus-ring").props(
+                        "type=button data-testid=unified-details-open")
+                    self.details_button.props["aria-label"] = "作品単位で選ぶ（詳細）"
+                    self.details_button.props["title"] = "作品単位の確認・IDから作品を確認・作者個別設定・未フォロー作者を確認"
+                    with self.details_button:
+                        ui.icon("tune")
+                    self.details_button.on("click", lambda _e: self.open_details())
+                    self.panel_toggle = ui.element("button").classes("pv-ud-panel-toggle pv-focus-ring").props(
+                        "type=button data-testid=unified-panel-toggle aria-expanded=false title=対象と実行パネルの開閉")
+                    with self.panel_toggle:
+                        self.panel_label = ui.label("対象 0 人・実行").props("role=status aria-atomic=true")
+                        self.panel_icon = ui.icon("chevron_right").props("aria-hidden=true")
+                    self.panel_toggle.props["aria-labelledby"] = self.panel_label.html_id
+                    self.panel_toggle.on("click", lambda: self._show_panel(not self.right.visible))
             with ui.element("div").classes("pv-ud-body").props("data-testid=unified-body"):
                 self._build_left()
                 self._build_right()
+            self.panel_toggle.props["aria-controls"] = self.right.html_id
+            self.right.set_visibility(False)
+            self.root.on("keydown.escape", lambda: self._show_panel(False), js_handler="""e => {
+                if (!e.defaultPrevented && e.currentTarget.dataset.panel === 'true'
+                    && !document.querySelector('.q-menu, .q-dialog')) {
+                    e.preventDefault(); e.stopPropagation(); emit();
+                }
+            }""")
             self._build_band()
             # The body can scroll below the viewport. Measure the available
             # space so opening and closing the progress summary keeps its threshold.
@@ -324,21 +424,37 @@ class UnifiedDownloadView:
                 }}""")
         self._build_details_dialog()
 
+    def _show_panel(self, opened):
+        if self.closed or not self.active or opened == self.right.visible:
+            return
+        value = "true" if opened else "false"
+        self.root.props["data-panel"] = value
+        self.panel_toggle.props["aria-expanded"] = value
+        self.panel_icon.props["name"] = "expand_less" if opened else "chevron_right"
+        self.right.set_visibility(opened)
+        target = self.panel_close if opened else self.panel_toggle
+        self.client.run_javascript(f"requestAnimationFrame(() => document.getElementById('{target.html_id}')?.focus())")
+
     def _build_left(self):
         with ui.element("div").classes("pv-ud-left").props("data-testid=unified-left") as self.left:
-            with ui.element("div").classes("pv-ud-moderow"):
-                self.mode_buttons = {}
-                for key, label in (("followed", "フォロー中の作者"), ("bookmark", "マイブックマーク")):
-                    button = ui.element("button").classes("pv-ud-mode pv-focus-ring").props(
-                        f"type=button data-testid=unified-mode-{key} data-selected={'true' if key == 'followed' else 'false'}")
-                    with button:
-                        ui.label(label)
-                    button.on("click", lambda _e, key=key: self.set_mode(key))
-                    self.mode_buttons[key] = button
             with ui.element("div").classes("pv-ud-pane").props("data-testid=unified-followed-pane") as self.followed_pane:
-                self.search_input = ui.input(label="絞り込み（数字はID指定）").props(
-                    "outlined dense clearable debounce=200 data-testid=unified-search").classes("pv-ud-search")
-                self.search_input.on_value_change(lambda e: self.set_query(e.value))
+                with ui.element("div").classes("pv-ud-searchrow"):
+                    self.search_input = ui.input(label="絞り込み（数字はID指定）").props(
+                        "outlined dense clearable debounce=200 data-testid=unified-search").classes("pv-ud-search")
+                    self.search_input.on_value_change(lambda e: self.set_query(e.value))
+                    with ui.element("div").classes("pv-ud-note"):
+                        self.count_label = ui.label("0 / 0 人").props("data-testid=unified-count")
+                        self.prev_button = ui.element("button").classes("pv-ud-ibtn pv-focus-ring").props(
+                            "type=button data-testid=unified-page-prev title=前の50人 aria-label=前の50人")
+                        with self.prev_button:
+                            ui.icon("arrow_back_ios_new")
+                        self.prev_button.on("click", lambda _e: self.go_page(-1))
+                        self.next_button = ui.element("button").classes("pv-ud-ibtn pv-focus-ring").props(
+                            "type=button data-testid=unified-page-next title=次の50人 aria-label=次の50人")
+                        with self.next_button:
+                            ui.icon("arrow_forward_ios")
+                        self.next_button.on("click", lambda _e: self.go_page(1))
+                    self._build_tools()
                 with ui.element("div").classes("pv-ud-idrow").props("data-testid=unified-id-row") as self.id_row:
                     self.id_row_text = ui.element("span")
                     self.id_row_button = ui.element("button").classes("pv-ud-textbtn pv-focus-ring").props(
@@ -347,34 +463,22 @@ class UnifiedDownloadView:
                         ui.label("対象に積む")
                     self.id_row_button.on("click", lambda _e: self.pick_from_id())
                 self.id_row.set_visibility(False)
-                self._build_tools()
-                with ui.element("div").classes("pv-ud-note"):
-                    self.count_label = ui.label("0 / 0 人").props("data-testid=unified-count")
-                    self.prev_button = ui.element("button").classes("pv-ud-ibtn pv-focus-ring").props(
-                        "type=button data-testid=unified-page-prev title=前の50人")
-                    with self.prev_button:
-                        ui.icon("arrow_back_ios_new")
-                    self.prev_button.on("click", lambda _e: self.go_page(-1))
-                    self.next_button = ui.element("button").classes("pv-ud-ibtn pv-focus-ring").props(
-                        "type=button data-testid=unified-page-next title=次の50人")
-                    with self.next_button:
-                        ui.icon("arrow_forward_ios")
-                    self.next_button.on("click", lambda _e: self.go_page(1))
-                with ui.element("div").classes("pv-ud-thead").props("data-testid=unified-thead") as self.thead:
-                    self.header_check = ui.element("div").classes("pv-ud-check pv-hit28").props(
-                        "data-testid=unified-header-check data-state=empty role=checkbox tabindex=0 aria-checked=false aria-label=表示中の作者をまとめて選ぶ")
-                    self.header_check.style("cursor:pointer")
-                    self.header_check.on("click", lambda _e: self.toggle_header_check())
-                    for key in ("space", "enter"):
-                        self.header_check.on(f"keydown.{key}.prevent.stop", lambda _e: self.toggle_header_check())
-                    with self.header_check:
-                        self.header_check_icon = ui.icon("check")
-                    ui.element("div").classes("pv-ud-star")
-                    ui.label("作者名").classes("pv-ud-c-name")
-                    ui.label("ID").classes("pv-ud-c-id")
-                    ui.label("保存済み").classes("pv-ud-c-count")
-                    ui.label("最後に取得した日").classes("pv-ud-c-last")
-                self.author_list = ui.element("div").classes("pv-ud-list").props("data-testid=unified-author-list")
+                with ui.element("div").classes("pv-ud-table"):
+                    with ui.element("div").classes("pv-ud-thead").props("data-testid=unified-thead") as self.thead:
+                        self.header_check = ui.element("div").classes("pv-ud-check pv-hit28").props(
+                            "data-testid=unified-header-check data-state=empty role=checkbox tabindex=0 aria-checked=false aria-label=表示中の作者をまとめて選ぶ")
+                        self.header_check.style("cursor:pointer")
+                        self.header_check.on("click", lambda _e: self.toggle_header_check())
+                        for key in ("space", "enter"):
+                            self.header_check.on(f"keydown.{key}.prevent.stop", lambda _e: self.toggle_header_check())
+                        with self.header_check:
+                            self.header_check_icon = ui.icon("check")
+                        ui.element("div").classes("pv-ud-star")
+                        ui.label("作者名").classes("pv-ud-c-name")
+                        ui.label("ID").classes("pv-ud-c-id")
+                        ui.label("保存済み").classes("pv-ud-c-count")
+                        ui.label("最後に取得した日").classes("pv-ud-c-last")
+                    self.author_list = ui.element("div").classes("pv-ud-list").props("data-testid=unified-author-list")
             with ui.element("div").classes("pv-ud-bm").props("data-testid=unified-bookmark-pane") as self.bookmark_pane:
                 self._build_bookmark_pane()
             self.bookmark_pane.set_visibility(False)
@@ -383,7 +487,7 @@ class UnifiedDownloadView:
         """マイブックマーク面（元 bookmark_pane）: 含めるブックマーク / 保存方式 / 未フォロー作者を確認。"""
         with ui.element("div").classes("pv-ud-bmbox"):
             ui.label("対象の選び方はありません").classes("pv-ud-sub")
-            ui.label("小説・うごイラのブックマークは対象外です").classes("pv-ud-sub")
+            self.bm_scope = ui.label().classes("pv-ud-sub").props("data-testid=unified-bm-scope")
             ui.label("含めるブックマーク").classes("cap")
             with ui.column().classes("gap-0"):
                 self.bm_checks = {}
@@ -440,7 +544,7 @@ class UnifiedDownloadView:
             with self.sort_button:
                 self.sort_label = ui.label(U.SORT_LABELS[self.sort_key])
                 ui.icon("arrow_drop_down")
-                with ui.menu().props("data-testid=unified-sort-menu") as self.sort_menu:
+                with bind_menu_open_focus(ui.menu()).props("data-testid=unified-sort-menu") as self.sort_menu:
                     self.sort_items = {}
                     for key, label in U.SORT_LABELS.items():
                         item = ui.menu_item(label, on_click=lambda _e=None, key=key: self.set_sort(key)).props(
@@ -469,11 +573,15 @@ class UnifiedDownloadView:
         return button
 
     def _build_right(self):
-        with ui.element("div").classes("pv-ud-right").props("data-testid=unified-right"):
-            with ui.element("div").classes("pv-ud-card").props("data-testid=unified-target-card"):
+        with ui.element("div").classes("pv-ud-right").props(
+                "data-testid=unified-right role=region aria-label=対象と実行") as self.right:
+            with ui.element("div").classes("pv-ud-card pv-ud-target-card").props("data-testid=unified-target-card"):
                 with ui.element("div").classes("pv-ud-cardhead"):
                     ui.label("この回の対象").classes("a")
                     self.target_count = ui.label("0 人").classes("b").props("data-testid=unified-target-count")
+                    ui.element("div").classes("pv-ud-grow")
+                    self.panel_close = self._icon_button("close", "unified-panel-close", "対象と実行を閉じる",
+                                                         lambda: self._show_panel(False))
                 self.chips = ui.element("div").classes("pv-ud-chips").props("data-testid=unified-targets")
                 with self.chips:
                     self.targets_empty = ui.label("左の一覧でチェックすると、ここに積まれます").classes("pv-ud-empty").props(
@@ -493,6 +601,7 @@ class UnifiedDownloadView:
                 ui.element("div").classes("pv-ud-grow")
                 self.favorite_add_button = self._tool_button("playlist_add", "☆を対象にする",
                                                              "unified-favorite-add", self.add_favorites_to_targets)
+            self.estimate = DownloadEstimatePanel(self.services)
             with ui.element("div").classes("pv-ud-runrow").props("data-testid=unified-runrow"):
                 self.type_button = ui.element("button").classes("pv-ud-sq pv-focus-ring pv-ud-type").props(
                     "type=button data-testid=unified-type data-dim=false")
@@ -549,7 +658,7 @@ class UnifiedDownloadView:
                     "type=button data-testid=unified-discard")
                 with self.discard_button:
                     ui.label("破棄")
-                self.discard_button.on("click", lambda _e: self.discard_interrupted())
+                self.discard_button.on("click", lambda _e: self._confirm_discard_interrupted())
             self.bar = ui.element("div").classes("pv-ud-bar").props("data-testid=unified-bar data-mode=hidden")
             with self.bar:
                 self.bar_fill = ui.element("div")
@@ -587,7 +696,8 @@ class UnifiedDownloadView:
                     self.legacy = self.legacy_factory()
                 else:
                     from .managed_download_view import ManagedDownloadView
-                    self.legacy = ManagedDownloadView(self.services)
+                    self.legacy = ManagedDownloadView(
+                        self.services, on_open_preferences=self.on_open_preferences)
         return self.legacy
 
     @property
@@ -600,7 +710,7 @@ class UnifiedDownloadView:
         return views.get("illustration") if isinstance(views, dict) else legacy
 
     def open_details(self, mode=None):
-        if self.closed:
+        if self.closed or self._starting():
             return False
         self._ensure_legacy()
         self._details_opener = self.bookmark_open_button if mode == "bookmark" else self.details_button
@@ -627,7 +737,7 @@ class UnifiedDownloadView:
         self._details_hidden()
         opener = self._details_opener or self.details_button
         if not self.closed and self.active and opener is not None:
-            focus_after_dialog(self.client, f'#{opener.html_id}')
+            focus_after_dialog(self.client, f'#{opener.html_id}', dialog=self.dialog)
 
     def _set_legacy_active(self):
         if self.legacy is not None:
@@ -648,7 +758,8 @@ class UnifiedDownloadView:
                 return AuthorTarget(uid, str(name or uid)[:256], origin,
                                     is_favorite=None if not known else bool(favourite),
                                     follow_order=known.get("follow_order") if isinstance(known.get("follow_order"), int)
-                                    and known.get("follow_order") >= 0 else None)
+                                    and known.get("follow_order") >= 0 else None,
+                                    account_id=known.get("account_id"))
             desired = {t["user_id"]: t for t in self.targets if _is_author_id(t["user_id"])}
             existing = tuple(managed.author_targets)
             # 詳細の中で自分で足した作者は残す。この画面が前に渡して、いまは外れた作者だけを外す。
@@ -656,33 +767,42 @@ class UnifiedDownloadView:
             have = {a.user_id for a in kept}
             added = tuple(target(uid, t["name"], t["origin"]) for uid, t in desired.items() if uid not in have)
             merged = kept + added
-            if merged != existing:
-                managed.author_targets = merged
-                managed.author_revision += 1
+            managed._set_author_targets(merged)
             self._mirrored = set(desired)
             if not managed.follow_authors and self.authors:
                 managed.follow_authors = tuple(target(str(a["user_id"]), a.get("name"), "follow")
                                                for a in self.authors if _is_author_id(str(a.get("user_id"))))
+                managed._mirrored_favorite = self._save_mirrored_favorite
             managed._render_author_targets()
             managed._render_follow_list()
         except Exception:
             pass
 
+    def _save_mirrored_favorite(self, author):
+        """Use the same local account-scoped CAS as the source author row."""
+        row = U.find_author(self.authors, author.user_id)
+        if (self.closed or row is None or row.get('account_id') != author.account_id
+                or bool(row.get('is_favorite')) != author.is_favorite):
+            return False
+        return self.toggle_favorite(author.user_id, displayed_author=row)
+
     # ------------------------------------------------------------------ data
     async def reload(self, *, force_counts=False):
         """作者表をフォロー台帳（ローカル）から読み直す。通信はしない。
 
-        保存済み件数の集計は重いので、直近 30 秒以内に読んだ値があれば読み直さない
-        （実行が終わったときだけ force_counts で読み直す）。
+        保存済み件数の集計は、保存完了や一括実行終了の通知がなければ
+        直近 30 秒以内に読んだ値を使う。
         """
         if self.closed:
             return False
         snapshot = getattr(self.services, "unified_download_author_snapshot", None)
         read = getattr(self.services, "unified_download_authors", None)
         account = None
-        self._author_loading = True
-        self._author_load_error = False
-        self.render_list()
+        first_load = not self._loaded
+        if first_load:
+            self._author_loading = True
+            self._author_load_error = False
+            self.render_list()
         try:
             if callable(snapshot):
                 account, rows = await asyncio.to_thread(snapshot)
@@ -696,8 +816,16 @@ class UnifiedDownloadView:
             return False
         if self.closed:
             return False
+        previous_authors = list(self.authors)
+        previous_account = getattr(self, 'author_snapshot_account', None)
+        previous_error = self._author_load_error
         self._author_loading = False
+        self._author_load_error = False
         self._replace_authors(rows, account)
+        if self._starting():
+            self._loaded = True
+            self.render_all()
+            return True
         identify = getattr(self.services, "_confirm_bookmark_run_account", None)
         if callable(identify):
             try:
@@ -706,22 +834,65 @@ class UnifiedDownloadView:
                 pass  # Keep the history hidden until the reader is verified.
             if self.closed:
                 return False
-        counts = getattr(self.services, "saved_author_counts", None)
-        now = time.monotonic()
-        if callable(counts) and (force_counts or now - self._counts_at >= 30.0):
+        counts_changed = await self._read_saved_counts(force=force_counts)
+        if self.closed:
+            return False
+        self._loaded = True
+        engine_changed = self.sync_engine()
+        prev_resumable = self.resumable
+        self.refresh_resumable()
+        prev_layout = (self.bm_hierarchical, self.bm_work_folder)
+        self.refresh_bookmark_layout()
+        authors_changed = (
+            first_load or previous_error or previous_account != account
+            or self.authors != previous_authors
+        )
+        if (authors_changed or counts_changed or engine_changed
+                or self.resumable != prev_resumable
+                or (self.bm_hierarchical, self.bm_work_folder) != prev_layout):
+            self.render_all()
+        return True
+
+    def _settled_save_revision(self):
+        revision = getattr(self.services, 'settled_managed_save_revision', None)
+        return revision() if callable(revision) else None
+
+    async def _read_saved_counts(self, *, force=False, after_save=False):
+        counts = getattr(self.services, 'saved_author_counts', None)
+        async with self._counts_lock:
+            if self.closed or not callable(counts):
+                return False
+            revision = self._settled_save_revision()
+            changed = revision is not None and revision != self._counts_revision
+            if after_save and (not changed or revision == self._counts_failed_revision):
+                return False
+            if not (force or changed) and time.monotonic() - self._counts_at < 30.0:
+                return False
+            from ..crash_evidence import record_startup_phase
+            record_startup_phase('author_counts_begin')
             try:
-                self.work_counts = dict(await asyncio.to_thread(counts))
-                self._counts_at = time.monotonic()
+                work_counts = dict(await asyncio.to_thread(counts))
             except Exception:
-                self.work_counts = {}
+                record_startup_phase('author_counts_interrupted')
+                self._counts_failed_revision = revision
+                return False
+            record_startup_phase('author_counts_end', authors=len(work_counts))
             if self.closed:
                 return False
-        self._loaded = True
-        self.sync_engine()
-        self.refresh_resumable()
-        self.refresh_bookmark_layout()
-        self.render_all()
-        return True
+            self.work_counts = work_counts
+            self._counts_at = time.monotonic()
+            if revision is not None:
+                self._counts_revision = revision
+            self._counts_failed_revision = None
+            return True
+
+    async def _refresh_counts_after_save(self):
+        if await self._read_saved_counts(after_save=True) and self.active:
+            self.render_list()
+
+    async def refresh_counts_after_verification(self):
+        if not self.closed and await self._read_saved_counts(force=True) and self.active:
+            self.render_list()
 
     def apply_authors(self, rows):
         self._replace_authors(rows, None)
@@ -730,6 +901,7 @@ class UnifiedDownloadView:
         self.render_all()
 
     def _replace_authors(self, rows, account):
+        self._band_author = None
         previous = ({str(row['user_id']): row for row in self.authors}
                     if getattr(self, 'author_snapshot_account', None) == account else {})
         self.author_snapshot_account = account
@@ -772,10 +944,16 @@ class UnifiedDownloadView:
 
     def run_block_reason(self):
         """実行できない理由（できるなら ""）。"""
+        if self._starting():
+            return "保存データの確認後に実行できます"
         if self.running:
             return "実行中です"
         if self.starting:
             return "開始しています"
+        policy = getattr(self.services, '_request_retry', None)
+        if getattr(policy, '_rate_stopped', False):
+            from .network_stop_message import PROCESS_RATE_STOP_MESSAGE
+            return PROCESS_RATE_STOP_MESSAGE
         if self.mode == "bookmark":
             if not (self.bm_show or self.bm_hide):
                 return "含めるブックマークを1つ選びます"
@@ -827,6 +1005,9 @@ class UnifiedDownloadView:
         if key not in U.SORT_LABELS:
             return False
         self.sort_key = key
+        if key in ("work_count", "favorite"):
+            self.sort_reverse = key == "work_count"
+            self._render_sort_dir()
         self.page = 0
         self.sort_label.set_text(U.SORT_LABELS[key])
         self.render_list()
@@ -938,6 +1119,7 @@ class UnifiedDownloadView:
         self.type_button.props["data-dim"] = "true"
         self.type_button.update()
         self.render_controls()
+        self._render_band()
         with self.root:
             ui.timer(0.12, self._type_restore, once=True)
 
@@ -964,6 +1146,7 @@ class UnifiedDownloadView:
             if added is not None and str(added["user_id"]) not in self._chips and self.mode == "followed":
                 with self.chip_list:
                     self._chip(added)
+            self._targets_render_key = self._current_targets_render_key()
             self._sync_target_header()
         self.render_controls()
         if self.legacy_open:
@@ -1003,7 +1186,9 @@ class UnifiedDownloadView:
             self.set_notice("同期先アカウントを確認できません。ダウンロード画面を再読込してください。")
             return False
         except Exception as exc:
-            self.set_notice("開始できませんでした。設定を確認してください。"
+            from .network_stop_message import refusal_kind, refusal_message
+            self.set_notice(refusal_message(exc) if refusal_kind(exc) else
+                            "開始できませんでした。設定を確認してください。"
                             if not isinstance(exc, RuntimeError) else "いまダウンロードが走っています。終わってから実行してください。")
             return False
         finally:
@@ -1043,7 +1228,9 @@ class UnifiedDownloadView:
                 expected_account=self._run_view_account())
         except Exception as exc:
             self.starting = False
-            self.set_notice("いまダウンロードが走っています。終わってから実行してください。"
+            from .network_stop_message import refusal_kind, refusal_message
+            self.set_notice(refusal_message(exc) if refusal_kind(exc) else
+                            "いまダウンロードが走っています。終わってから実行してください。"
                             if isinstance(exc, RuntimeError) and "active" in str(exc)
                             else "開始できませんでした。設定を確認してください。")
             self.render_controls()
@@ -1125,6 +1312,8 @@ class UnifiedDownloadView:
     def open_unfollowed(self):
         """「未フォロー作者を確認」: 従来のダイアログ（代表作つき・その場でフォロー）をそのまま開く。"""
         if self.closed:
+            return False
+        if self._starting():
             return False
         if self.unfollowed_view is None:
             from .unfollowed_authors_view import UnfollowedAuthorsView
@@ -1214,6 +1403,32 @@ class UnifiedDownloadView:
         self.sync_engine()
         return True
 
+    async def _confirm_discard_interrupted(self):
+        offered = self.resumable
+        if (self.closed or not self.active or self.running or self.starting or offered is None
+                or self._discard_dialog is not None or offered.account_id != self._run_view_account()):
+            return
+        with self.client:
+            with managed_dialog(return_focus=self.discard_button) as dialog, dialog_card():
+                heading = ui.label("この実行を破棄しますか？").classes('pv-dialog-title')
+                dialog.props['aria-labelledby'] = heading.html_id
+                ui.label("残りを再開できなくなります。")
+                with dialog_actions():
+                    secondary_button("キャンセル", lambda: dialog.submit(False)).props('autofocus')
+                    danger_button("破棄", lambda: dialog.submit(True))
+        self._discard_dialog = dialog
+        try:
+            confirmed = await dialog
+        finally:
+            self._discard_dialog = None
+            if not dialog.is_deleted:
+                dialog.delete()
+
+        current = self.resumable
+        if (confirmed is True and not self.closed and self.active and not self.running
+                and current is not None and current.handle == offered.handle):
+            await self.discard_interrupted()
+
     async def discard_interrupted(self):
         discard = getattr(self.services, "discard_batch_run", None)
         offered = self.resumable
@@ -1246,6 +1461,16 @@ class UnifiedDownloadView:
         """0.4 秒ごと: エンジンの進捗イベントを取り込み、状態を画面へ写す。UI スレッドで呼ぶ。"""
         if self.closed or not self.active:
             return
+        self.estimate.update()
+        if not self._starting() and self._loaded and (self._counts_task is None or self._counts_task.done()):
+            revision = self._settled_save_revision()
+            if revision is not None and revision not in (self._counts_revision, self._counts_failed_revision):
+                self._counts_task = asyncio.create_task(self._refresh_counts_after_save())
+        rate_stopped = bool(getattr(getattr(self.services, '_request_retry', None), '_rate_stopped', False))
+        if rate_stopped != getattr(self, '_last_rate_stopped', False):
+            self._last_rate_stopped = rate_stopped
+            self.render_list()
+            self.render_controls()
         changed = False
         dirty_chips = set()
         while True:
@@ -1302,9 +1527,13 @@ class UnifiedDownloadView:
             self.progress = U.RunProgress(())
             self.run_target_ids = []
             self.band_state, self.band_error = "idle", ""
-        elif before[0] != "idle" and self.band_state in ("running", "paused", "stopping"):
-            self.band_state = self._ledger_outcome() or "done"
-            self._after_run_end()
+        elif self.band_state == "unconfirmed" or (
+                before[0] != "idle" and self.band_state in ("running", "paused", "stopping")):
+            if self.run_ended is None:
+                self.run_ended = datetime.now()
+            self.band_state = self._ledger_outcome() or "unconfirmed"
+            if self.band_state != "unconfirmed" or before[0] != "idle":
+                self._after_run_end()
         if (self.run_state, self.band_state) != before:
             self._render_band()
             return True
@@ -1343,7 +1572,9 @@ class UnifiedDownloadView:
             return
         followed = self.mode == "followed"
         for key, button in self.mode_buttons.items():
-            button.props["data-selected"] = "true" if key == self.mode else "false"
+            selected = "true" if key == self.mode else "false"
+            button.props["data-selected"] = selected
+            button.props["aria-pressed"] = selected
             if self.running:
                 button.props["disabled"] = True
             else:
@@ -1361,6 +1592,10 @@ class UnifiedDownloadView:
         self._render_band()
 
     def _set_disabled(self, element, disabled):
+        disabled = bool(disabled)
+        has_disabled = bool(element.props.get("disabled"))
+        if has_disabled == disabled:
+            return
         if disabled:
             element.props["disabled"] = True
         else:
@@ -1368,14 +1603,18 @@ class UnifiedDownloadView:
         element.update()
 
     def _render_tools(self):
-        self.star_filter_button.props["data-on"] = "true" if self.favorite_only else "false"
+        pressed = "true" if self.favorite_only else "false"
+        self.star_filter_button.props["data-on"] = pressed
+        self.star_filter_button.props["aria-pressed"] = pressed
         self.star_filter_button.icon.props["name"] = "star" if self.favorite_only else "star_border"
         self.star_filter_button.icon.update()
         self.star_filter_button.update()
 
     def _render_sort_dir(self):
-        self.asc_button.props["data-on"] = "false" if self.sort_reverse else "true"
-        self.desc_button.props["data-on"] = "true" if self.sort_reverse else "false"
+        for button, active in ((self.asc_button, not self.sort_reverse), (self.desc_button, self.sort_reverse)):
+            pressed = "true" if active else "false"
+            button.props["data-on"] = pressed
+            button.props["aria-pressed"] = pressed
         self.asc_button.update()
         self.desc_button.update()
 
@@ -1404,6 +1643,10 @@ class UnifiedDownloadView:
             if not window and self._loaded and not self._author_loading and not self._author_load_error and (self.authors or self.author_snapshot_account is None):
                 message = ("フォロー中の作者がまだ取り込まれていません。設定の「フォロー中リストの同期」を実行してください。"
                            if not self.authors else "条件に合う作者はいません。")
+                policy = getattr(self.services, '_request_retry', None)
+                if not self.authors and getattr(policy, '_rate_stopped', False):
+                    from .network_stop_message import PROCESS_RATE_STOP_MESSAGE
+                    message = PROCESS_RATE_STOP_MESSAGE
                 if self._empty_author_row is None:
                     self._empty_author_row = ui.label(message).classes("pv-ud-empty").props("data-testid=unified-empty")
                 else:
@@ -1418,7 +1661,7 @@ class UnifiedDownloadView:
                 entry = self._rows[uid]
                 if children[index] is not entry['row']:
                     entry['row'].move(target_index=index)
-                entry['count'].set_text(str(self.work_counts.get(uid, 0)))
+                entry['count'].set_text(self._count_text(uid))
         self._rows = {uid: self._rows[uid] for uid in visible}
         total = len(shown)
         if self._author_loading:
@@ -1439,6 +1682,11 @@ class UnifiedDownloadView:
             button.set_visibility(pages > 1)
             self._set_disabled(button, disabled)
         self._sync_marks()
+
+    def _count_text(self, uid):
+        if getattr(self.services, "media_startup", None) is not None and self._counts_at == float("-inf"):
+            return "—"
+        return str(self.work_counts.get(uid, 0))
 
     def _row(self, author, picked):
         uid = str(author["user_id"])
@@ -1475,7 +1723,7 @@ class UnifiedDownloadView:
             row.on("keydown.escape", js_handler=f"() => runMethod({name_tip.id}, 'hide', [])")
             id_label = ui.label(uid).classes("pv-ud-c-id")
             id_label.props["title"] = uid
-            count = ui.label(str(self.work_counts.get(uid, 0))).classes("pv-ud-c-count").props("data-testid=unified-row-count")
+            count = ui.label(self._count_text(uid)).classes("pv-ud-c-count").props("data-testid=unified-row-count")
             last_text = U.format_last_downloaded(local_stamp(author.get("last_downloaded")))
             last_label = ui.label(last_text).classes("pv-ud-c-last").props(
                 "data-testid=unified-row-last")
@@ -1513,18 +1761,40 @@ class UnifiedDownloadView:
 
     def _sync_header_check(self):
         state = self.header_check_state()
-        self.header_check.props["data-state"] = state
-        self.header_check.props["aria-checked"] = "mixed" if state == "partial" else "true" if state == "all" else "false"
-        self.header_check.update()
-        self.header_check_icon.props["name"] = "remove" if state == "partial" else "check"
-        self.header_check_icon.update()
+        aria = "mixed" if state == "partial" else "true" if state == "all" else "false"
+        if (self.header_check.props.get("data-state") != state
+                or self.header_check.props.get("aria-checked") != aria):
+            self.header_check.props["data-state"] = state
+            self.header_check.props["aria-checked"] = aria
+            self.header_check.update()
+        icon_name = "remove" if state == "partial" else "check"
+        if self.header_check_icon.props.get("name") != icon_name:
+            self.header_check_icon.props["name"] = icon_name
+            self.header_check_icon.update()
         self.header_check_icon.set_visibility(state in ("all", "partial"))
+
+    def _current_targets_render_key(self):
+        if self.mode != "followed":
+            return (self.mode, (), 0)
+        return (
+            self.mode,
+            tuple((str(t["user_id"]), str(t.get("name") or ""), t.get("origin")) for t in self.targets[:400]),
+            len(self.targets),
+        )
 
     def render_targets(self):
         """この回の対象チップを全部作り直す（まとめて増減したとき・モードを替えたとき）。"""
         if self.closed:
             return
-        self.chip_list.clear()
+        render_key = self._current_targets_render_key()
+        expected_chips = len(render_key[1])
+        if (getattr(self, "_targets_render_key", None) == render_key
+                and len(self._chips) == expected_chips):
+            self.refresh_chip_status()
+            self._sync_target_header()
+            return
+        if self.chip_list.default_slot.children:
+            self.chip_list.clear()
         self._chips = {}
         self._chip_overflow = self.mode == "followed" and len(self.targets) > 400
         if self.mode == "followed":
@@ -1534,11 +1804,14 @@ class UnifiedDownloadView:
                 remaining = len(self.targets) - len(self._chips)
                 if remaining:
                     ui.label(f"ほか {remaining} 人").classes("pv-ud-sub").props("data-testid=unified-chip-overflow")
+        self._targets_render_key = render_key
         self._sync_target_header()
 
     def _chip_status(self, uid):
         if uid in self.progress.failed_authors:
-            return "failed", "失敗"
+            return ("failed", "作者が見つかりません（退会またはIDの誤りの可能性）"
+                    if self.progress.author_errors.get(uid) == 'author_not_found'
+                    else "取得失敗（通信・認証などを確認）")
         kind, index, total = self.progress.chip(uid)
         text = "完了" if kind == "done" else f"取得中 {index}/{total}" if kind == "in_progress" else "待機"
         return kind, text
@@ -1559,7 +1832,12 @@ class UnifiedDownloadView:
             drop = ui.html('<i class="q-icon notranslate material-icons" aria-hidden="true">close</i>',
                            tag="button", sanitize=False).classes("x pv-focus-ring").props(
                 "type=button data-testid=unified-chip-remove title=取り消す aria-label=取り消す")
-            drop.on("click", lambda _e, u=uid: self.drop_target(u))
+            # Move focus before the server removes the focused button from the DOM.
+            drop.on("click", lambda _e, u=uid: self.drop_target(u), js_handler=f"""e => {{
+                if (e.currentTarget === document.activeElement && !e.currentTarget.closest('.pv-ud-running'))
+                    document.getElementById('{self.panel_close.html_id}')?.focus();
+                emit();
+            }}""")
         self._chips[uid] = dict(row=row, status=status)
 
     def _sync_target_header(self):
@@ -1567,10 +1845,9 @@ class UnifiedDownloadView:
         self.chip_list.set_visibility(followed)
         self.bookmark_chip.set_visibility(not followed)
         self.targets_empty.set_visibility(followed and not self.targets)
-        if followed:
-            self.target_count.set_text(f"{len(self.targets)} 人")
-        else:
-            self.target_count.set_text("全体")
+        count = f"{len(self.targets)} 人" if followed else "全体"
+        self.target_count.set_text(count)
+        self.panel_label.set_text(f"対象 {count}・実行")
 
     def refresh_chip_status(self, user_ids=None):
         """チップの状態（待機/取得中/完了/失敗）だけを書き換える。チップは作り直さない。"""
@@ -1590,11 +1867,14 @@ class UnifiedDownloadView:
 
     def _render_favorite_card(self):
         count = sum(1 for a in self.authors if a.get("is_favorite"))
-        self.favorite_count.set_text(f"{count} 人")
+        self.favorite_count.set_text("—" if self._author_loading else f"{count} 人")
 
     def render_controls(self):
         if self.closed:
             return
+        visibility = tuple(v for v, on in (('show', self.bm_show), ('hide', self.bm_hide)) if on)
+        self.estimate.update(EstimateSelection(visibility=visibility) if self.mode == 'bookmark' else
+                             EstimateSelection(authors=tuple(self.target_ids()), target_type=self.target_type))
         if self.running:
             self.root.classes(add="pv-ud-running")
         else:
@@ -1610,6 +1890,10 @@ class UnifiedDownloadView:
         self.run_button.props["aria-label"] = reason if reason else "実行"
         self.run_button.update()
         self.run_label.set_text("実行中" if self.running else "実行")
+        for button in (self.details_button, self.bm_unfollowed_button, self.bookmark_open_button):
+            self._set_disabled(button, self._starting())
+        self.settings_button.set_visibility(
+            not self._starting() and self.on_open_preferences is not None and self.engine is None)
         idle = not self.running
         paused = self.run_state == "paused"
         self._set_disabled(self.pause_button, idle or self.engine is None or self.run_state == "stopping")
@@ -1617,11 +1901,30 @@ class UnifiedDownloadView:
         self._set_disabled(self.type_button, not idle)
         self.pause_icon.props["name"] = "play_arrow" if paused else "pause"
         self.pause_icon.update()
-        self.pause_button.props["title"] = "再開" if paused else "一時停止"
+        pause_action = "再開" if paused else "一時停止"
+        self.pause_button.props.update({"title": pause_action, "aria-label": pause_action})
         self.pause_button.update()
         self.type_icon.props["name"] = TYPE_ICONS[self.target_type]
         self.type_icon.update()
-        self.type_button.props["title"] = TYPE_TOOLTIPS[self.target_type]
+        # Show the candidates allowed by the selected route and the bookmark classifier.
+        native = bool(getattr(getattr(self.services, "managed_downloads", None), "author_storage", None)
+                      or getattr(self.services, "author_media", None))
+        kinds = []
+        if self.target_type != "novel":
+            kinds.extend(("イラスト", "漫画"))
+            if native:
+                kinds.append("うごイラ")
+        wants_novels = native and self.target_type != "illust"
+        novels_held = wants_novels and getattr(self.services, "_novel_writer_unavailable", False)
+        if wants_novels and not novels_held:
+            kinds.append("小説")
+        hold_note = "（小説の保存は保留）" if novels_held else ""
+        self.bm_scope.set_text("対象：" + ("・".join(kinds) or "なし") + hold_note)
+        type_label = TYPE_TOOLTIPS[self.target_type]
+        self.type_button.props.update({
+            "title": type_label,
+            "aria-label": f"取得する作品種別を切り替える（現在：{type_label}）",
+        })
         self.type_button.update()
         for button in (self.select_all_button, self.deselect_all_button, self.favorite_add_button):
             self._set_disabled(button, self.running)
@@ -1698,9 +2001,14 @@ class UnifiedDownloadView:
             now_value = f"{progress.done}/{progress.total}人"
         if failed > 0:
             now_value += f" ・失敗{failed}"
-        start_text = U.format_hms(start)
-        eta_display = eta_text or "算出中…"
-        elapsed_display = elapsed_text if start is not None else ""
+        if start is None:
+            start_text = "—"
+            eta_display = "—"
+            elapsed_display = "—"
+        else:
+            start_text = U.format_hms(start)
+            eta_display = eta_text or ("算出中…" if self.band_state in ("running", "paused", "stopping") else "—")
+            elapsed_display = elapsed_text
         self.box_values["start"].set_text(start_text)
         self.box_values["start"].props["title"] = start_text
         self.box_values["now"].set_text(now_value)
@@ -1731,8 +2039,19 @@ class UnifiedDownloadView:
             index = min(progress.done + (1 if progress.current else 0), progress.total) if progress.total else 0
             text = U.status_text(self.band_state, pause_reason=progress.pause_reason,
                                  index=index, total=progress.total, outcome_code=self.band_error)
+            if self.band_state == 'done' and progress.failed_authors:
+                text = f'取得できなかった作者が {len(progress.failed_authors)} 人います。'
             if progress.kind == "bookmarks" and self.band_state == "running":
                 text = self._bookmark_text() or text
+            elif self.band_state == "running" and progress.current and progress.total:
+                if self._band_author is None or self._band_author[0] != progress.current:
+                    author = U.find_author(self.authors, progress.current)
+                    self._band_author = progress.current, (author or {}).get("name") or progress.current
+                name = self._band_author[1]
+                text = f"{index} / {progress.total} 人目 {name} を処理しています…"
+                if progress.work_title and progress.work_total > 0:
+                    position = progress.work_position or min(max(1, progress.work_idx), progress.work_total)
+                    text += f"（作品 {position}/{progress.work_total}: {progress.work_title}）"
         interrupted = self.resumable is not None and not self.running
         if interrupted and self.band_state == "idle":
             code = getattr(self.resumable, "error_code", "")
@@ -1747,6 +2066,7 @@ class UnifiedDownloadView:
             if account_unknown:
                 text = "要確認（アカウント不明）。破棄して新規実行してください。"
         self.band_status.set_text(text)
+        self.band_status.props["title"] = text
         self.resume_button.set_visibility(interrupted and not account_unknown)
         self.discard_button.set_visibility(interrupted)
         if self.mode == "bookmark" or progress.kind == "bookmarks" and self.running:
@@ -1771,6 +2091,7 @@ class UnifiedDownloadView:
         elif self.band_state == "done":
             mode, width = "determinate", 100
         self.bar.props["data-mode"] = mode
+        self.bar.props["data-paused"] = str(self.band_state == "paused").lower()
         self.bar.update()
         self.bar_fill.style(replace=f"width:{width}%")
         self.bar.set_visibility(mode != "hidden")
@@ -1783,11 +2104,14 @@ class UnifiedDownloadView:
         active = bool(active)
         if active != self.active:
             self.epoch += 1
+            self._counts_failed_revision = None
         self.active = active
         self.root.props["data-active"] = str(active).lower()
         self.root.update()
         if not active and self.unfollowed_view is not None:
             self.unfollowed_view.hide()
+        if not active and self._discard_dialog is not None:
+            self._discard_dialog.close()
         if not active and self.legacy_open:
             self.dialog.close()            # 他のタブへ移るとき、詳細ダイアログを開いたままにしない
             self.legacy_open = False
@@ -1806,6 +2130,7 @@ class UnifiedDownloadView:
             return
         self.closed = True
         self.active = False
+        self.estimate.close()
         if self._unsubscribe is not None:
             self._unsubscribe()
             self._unsubscribe = None

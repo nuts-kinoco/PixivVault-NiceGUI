@@ -13,7 +13,7 @@ def test_empty_key_does_not_create_vault_or_call_transport(tmp_path):
 
 def test_rejected_signature_is_not_success():
     request=Request([VaultResponse(403,{})]);t=ShaftTransport(request,oauth_profiles=[profile()])
-    with pytest.raises(VaultError,match='payout-failed'):t.fetch_account(1,'synthetic-wrong-key',{},1000)
+    with pytest.raises(VaultError,match='payout-auth-rejected'):t.fetch_account(1,'synthetic-wrong-key',{},1000)
     assert len(request.calls)==1
 
 def test_encrypted_prior_generation_still_contains_old_key_after_replacement(tmp_path):

@@ -35,11 +35,11 @@ def validate_metadata(value):
     return value
 
 
-def gif_info(data):
+def gif_info(data, *, require_loop=True):
     if type(data) is not bytes or not 0<len(data)<=MAX_GIF_BYTES or not data.endswith(b';'):
         raise ValueError('displayed GIF rejected')
     with Image.open(BytesIO(data),formats=('GIF',)) as image:
-        if not 0<image.width*image.height<=MAX_FRAME_PIXELS or image.info.get('loop')!=0:
+        if not 0<image.width*image.height<=MAX_FRAME_PIXELS or (require_loop and image.info.get('loop')!=0):
             raise ValueError('displayed GIF geometry rejected')
         delays=[]
         for index in range(MAX_UGOIRA_FRAMES+1):
@@ -86,11 +86,16 @@ def read_gif(owner, relative, expected):
             or any(type(entry[k]) is not int for k in ('bytes','width','height'))
             or type(entry['delays']) is not list or any(type(d) is not int or d<0 for d in entry['delays'])):
         raise ValueError('viewer GIF file schema rejected')
-    data=_read_bounded(folder/'animation.gif',MAX_GIF_BYTES)
+    storage = getattr(owner, 'author_storage', None)
+    binding = storage.binding(meta['author_id'], expected) if storage else None
+    if not 0 < entry['bytes'] <= MAX_GIF_BYTES:
+        raise ValueError('viewer GIF size rejected')
+    data = storage.read(binding, 0, entry) if binding else _read_bounded(folder/'animation.gif',MAX_GIF_BYTES)
     info=gif_info(data)
     if packet['file']!=dict(name='animation.gif',bytes=len(data),sha256=sha256(data).hexdigest(),**info):
         raise ValueError('viewer GIF bytes changed')
-    if {p.name for p in folder.iterdir()}!={'animation.gif','receipt.json'}:
+    names = {p.name for p in folder.iterdir()}
+    if names != {'animation.gif','receipt.json'} and not (binding and names == {'receipt.json'}):
         raise ValueError('unknown viewer GIF content')
     return meta,data,packet['saved_at']
 
@@ -98,7 +103,9 @@ def read_gif(owner, relative, expected):
 def save_gif(owner,display):
     if type(display) is not DisplayedGif:raise ValueError('displayed GIF required')
     meta,info=display.verified()
-    with owner._page_writer:
+    from .managed_root_writer import writer_fence
+    # Single-page writes own the page lock before the shared managed fence. Never reverse them.
+    with owner._page_writer, writer_fence(owner.root), owner.work_lock(meta['work_id']):
         if owner.closed:raise ValueError('managed storage closed')
         pages,staging=_prepare(owner);wid=meta['work_id'];folder=pages/('work-'+wid+'-gif')
         _safe_path(folder);relative='viewer-pages/work-'+wid+'-gif/receipt.json'
@@ -114,6 +121,14 @@ def save_gif(owner,display):
         raw=json.dumps(packet,sort_keys=True).encode('ascii')
         if len(raw)>MAX_RECEIPT_BYTES:raise ValueError('viewer GIF receipt limit')
         _write(stage/'receipt.json',raw);_fsync_dir(stage)
+        if getattr(owner, 'author_storage', None):
+            from .author_storage import Source
+            from .legacy_zip_export import _INVALID_FILENAME
+            target = _INVALID_FILENAME.sub('_', meta['title']) + f'({wid}).gif'
+            row = Source(stage/'animation.gif', target, len(display.data), display.sha256)
+            owner.author_storage.publish(meta['author_id'], meta['author_name'],
+                {sha256(raw).hexdigest(): [row]}, lambda: owner.assert_page_visible(wid, 0))
+            (stage/'animation.gif').unlink()
         stage.rename(folder);_fsync_dir(pages)
         digest=sha256(raw).hexdigest();read_gif(owner,relative,digest)
         return SavedViewerPage(wid,0,1,relative,digest,relative.rsplit('/',1)[0]+'/animation.gif',False)

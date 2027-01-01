@@ -17,6 +17,9 @@ from .fs_paths import native_io_path
 class AutoUnlockError(RuntimeError):
     pass
 
+class AutoUnlockUnprotectError(AutoUnlockError):
+    """DPAPI rejected the protected bytes, including after a path change."""
+
 def _dpapi(data,entropy,*,decrypt=False):
     if os.name!='nt':raise AutoUnlockError('dpapi-unavailable')
     if not isinstance(data,bytes) or not data or len(data)>32768:
@@ -38,7 +41,8 @@ def _dpapi(data,entropy,*,decrypt=False):
     try:
         # UI forbidden; LOCAL_MACHINE is deliberately absent (CurrentUser).
         if not fn(ctypes.byref(source),None,ctypes.byref(extra),None,None,1,ctypes.byref(output)):
-            raise AutoUnlockError('dpapi-unprotect-failed' if decrypt else 'dpapi-protect-failed')
+            if decrypt:raise AutoUnlockUnprotectError('dpapi-unprotect-failed')
+            raise AutoUnlockError('dpapi-protect-failed')
         return ctypes.string_at(output.data,output.size)
     finally:
         ctypes.memset(source_buffer,0,len(source_buffer))

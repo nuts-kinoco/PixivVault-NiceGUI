@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -17,7 +18,7 @@ from .managed_root_writer import fenced_writer, writer_fence
 from .managed_downloads import (
     IDENTITY, MARKER, MAX_PAGE_BYTES, MAX_RECEIPT_BYTES, ManagedDownloadError,
     ManagedPixivDownloads, _fsync_dir, _image, _json_unique, _read_bounded,
-    _safe_path, _write,
+    _safe_path, _stand_in_pages, _write,
 )
 
 _OPERATION = re.compile(r'[a-f0-9]{32}\Z')
@@ -41,6 +42,7 @@ class QuarantineResult:
     unprocessed: tuple = ()
     item_results: tuple = ()
     recovery_required: bool = False
+    relocation_results: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -65,6 +67,53 @@ class TrashEmptyResult:
     failed: int
 
 
+@dataclass(frozen=True)
+class QuarantineWorkEntry:
+    """Read-only per-work summary of pages currently excluded into quarantine."""
+    work_id: str
+    title: str
+    author_id: str
+    author_name: str
+    excluded_pages: tuple[int, ...]
+    total_pages: int | None
+    quarantined_at: str | None
+    healthy_count: int = 0
+    missing_count: int = 0
+    corrupt_count: int = 0
+    unconfirmed_count: int = 0
+    purged_count: int = 0
+    source: str = 'managed'
+
+
+@dataclass(frozen=True)
+class QuarantineIssueEntry:
+    """Damaged, missing or unconfirmable quarantine copy shown separately."""
+    kind: str
+    work_id: str
+    page: int
+    title: str
+    author_id: str
+    author_name: str
+    reason: str
+    quarantined_at: str | None = None
+    source: str = 'managed'
+    operation_id: str = ''
+
+
+@dataclass(frozen=True)
+class QuarantineListing:
+    """Consistent read-only snapshot of quarantined works and damaged/missing copies."""
+    state: str
+    state_revision: str
+    works: tuple[QuarantineWorkEntry, ...]
+    issues: tuple[QuarantineIssueEntry, ...]
+    excluded_pages: int
+    copy_count: int = 0
+    missing_count: int = 0
+    corrupt_count: int = 0
+    unconfirmed_count: int = 0
+
+
 # States whose copy files are trash. relocating/restoring are in-progress work.
 _PURGEABLE_STATES = ('committed', 'moved', 'restored')
 
@@ -76,8 +125,44 @@ def check_trash_confirmation(expected_count, confirmed):
         raise ManagedDownloadError('trash confirmation required')
 
 
-def inspect_quarantine_copy(path, size, digest):
-    """Display-only payload validation; structural/path errors still propagate."""
+def quarantine_issue_reason(kind, detail='', *, restored=False):
+    if kind == 'missing':
+        return '隔離コピーの実体ファイルが見つかりません（除外状態は維持しています）'
+    if kind == 'unconfirmed':
+        return '隔離操作の台帳（manifest.json）が見つからないため確認できません'
+    if restored:
+        if detail == 'size':
+            return '復元済みの控えコピーのサイズが記録と一致しません'
+        if detail == 'sha256':
+            return '復元済みの控えコピーの内容（ハッシュ）が記録と一致しません'
+        return '復元済みの控えコピーのサイズまたは内容が一致しません'
+    if detail == 'size':
+        return '隔離コピーのサイズが記録と一致しません'
+    if detail == 'sha256':
+        return '隔離コピーの内容（ハッシュ）が記録と一致しません'
+    return '隔離コピーのサイズまたは内容が一致しません'
+
+
+def _iso_mtime(path):
+    try:
+        info = native_io_path(path).lstat()
+    except OSError:
+        return None
+    return datetime.fromtimestamp(info.st_mtime, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def sort_quarantine_works(entries):
+    ordered = sorted(entries, key=lambda item: item.work_id)
+    return tuple(sorted(ordered, key=lambda item: item.quarantined_at or '', reverse=True))
+
+
+def sort_quarantine_issues(entries):
+    rank = {'corrupt': 0, 'missing': 1, 'unconfirmed': 2}
+    return tuple(sorted(entries, key=lambda item: (rank.get(item.kind, 9), item.work_id, item.page, item.operation_id)))
+
+
+def inspect_quarantine_copy_detail(path, size, digest):
+    """Display-only payload validation returning (status, bytes, reason_code)."""
     _safe_path(path, file=True)
     try:
         with native_io_path(path).open('rb') as stream:
@@ -85,13 +170,21 @@ def inspect_quarantine_copy(path, size, digest):
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise ManagedDownloadError('quarantine file rejected')
             if info.st_size != size:
-                return 'corrupt', 0
+                return 'corrupt', 0, 'size'
             data = stream.read(size + 1)
     except FileNotFoundError:
-        return 'missing', 0
-    if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
-        return 'corrupt', 0
-    return 'healthy', len(data)
+        return 'missing', 0, 'missing'
+    if len(data) != size:
+        return 'corrupt', 0, 'size'
+    if hashlib.sha256(data).hexdigest() != digest:
+        return 'corrupt', 0, 'sha256'
+    return 'healthy', len(data), ''
+
+
+def inspect_quarantine_copy(path, size, digest):
+    """Display-only payload validation; structural/path errors still propagate."""
+    status, length, _ = inspect_quarantine_copy_detail(path, size, digest)
+    return status, length
 
 class ManagedQuarantine:
     def __init__(self, owner):
@@ -124,6 +217,62 @@ class ManagedQuarantine:
                           object_pairs_hook=_json_unique) != _QIDENTITY:
                 raise ManagedDownloadError('quarantine root rejected')
             return self.root
+
+    def verify_repair_exclusions(self, state, relative, receipt, digest):
+        """Validate copies and intentional purges against the pinned active source.
+
+        Do not acquire the quarantine lock inside a work lock. The caller
+        rechecks the snapshot and proofs under the writer fence before publish.
+        """
+        self._check()
+        if json.loads(_read_bounded(self.root / _QMARKER, 4096),
+                      object_pairs_hook=_json_unique) != _QIDENTITY:
+            raise ManagedDownloadError('quarantine root rejected')
+        wid = receipt['work_id']
+        pages = state['exclusions'][wid]
+        proofs = {relative: (receipt, digest, frozenset())}
+        purged_moves = set()
+        for operation_id in set(pages.values()):
+            op = state['operations'][operation_id]
+            moving = op.get('mode', 'copy') == 'move'
+            purged = op['state'] == 'purged'
+            if not purged and (moving or op['state'] != 'committed'):
+                raise ManagedDownloadError('quarantine repair requires committed copy or purge')
+            manifest = self._manifest(operation_id, op)
+            if not purged:
+                self._verify_copies(manifest)
+            for item in manifest['items']:
+                if item['work_id'] != wid:
+                    continue
+                number = item['page_no']
+                # A previous repair may have published a new generation.
+                # Pin the original manifest to its own receipt, *and* require
+                # the same verified page in the current active generation.
+                source = item['relative_receipt']
+                if source not in proofs:
+                    original, original_hash, absent, _ = self.owner._verify_receipt(
+                        source, allow_missing_pages=True, recover=False)
+                    proofs[source] = (original, original_hash, absent)
+                original, original_hash, absent = proofs[source]
+                if (pages.get(str(number)) != operation_id or number in absent
+                        or item['receipt_sha256'] != original_hash
+                        or any(original[key] != receipt[key] for key in
+                               ('work_id', 'author_id', 'illustration_type', 'page_count'))
+                        or number >= receipt['page_count']
+                        or any(item[key] != original['files'][number][key]
+                               for key in ('sha256', 'bytes', 'format', 'width', 'height'))):
+                    raise ManagedDownloadError('quarantine repair source changed')
+                if moving:
+                    # A purged move intentionally has no source or backup. On
+                    # later repairs only the inert stand-in may have replaced it.
+                    if (not self.owner._page_is_purged(source, number, original['files'][number])
+                            or (relative != source and number not in _stand_in_pages(receipt))):
+                        raise ManagedDownloadError('purged relocation proof changed')
+                    purged_moves.add(number)
+                elif any(item[key] != receipt['files'][number][key]
+                         for key in ('sha256', 'bytes', 'format', 'width', 'height')):
+                    raise ManagedDownloadError('quarantine repair page changed')
+        return frozenset(purged_moves)
 
     def snapshot(self):
         """Count present published copies separately from active exclusions.
@@ -187,6 +336,179 @@ class ManagedQuarantine:
                 raise
             except (OSError, ValueError, TypeError, KeyError):
                 raise ManagedDownloadError('quarantine summary rejected') from None
+
+    def list_entries(self):
+        """Read-only per-work list of quarantined pages and separate issue rows.
+
+        Matches snapshot() counts without modifying files, creating folders or
+        decoding images.
+        """
+        with self._lock:
+            try:
+                location = self.location()
+                state = self.owner._generations.state_snapshot(
+                    verify_quarantine_payloads=False, tolerate_missing=True)
+                excluded = sum(len(pages) for pages in state['exclusions'].values())
+                if location is None:
+                    if state['operations'] or excluded:
+                        raise ManagedDownloadError('quarantine root missing')
+                    return QuarantineListing('uncreated', state['revision'], (), (), 0)
+                meta_cache = {}
+
+                def work_meta(wid, relative_receipt=None):
+                    if wid in meta_cache:
+                        return meta_cache[wid]
+                    rel = relative_receipt
+                    if not rel:
+                        entry = state['entries'].get(wid)
+                        rel = entry['relative_receipt'] if entry is not None else None
+                    if not rel:
+                        meta = ('', '', '', None)
+                    else:
+                        receipt, _ = self.owner._receipt_for_internal_proof(rel)
+                        meta = (
+                            receipt.get('title') or '',
+                            receipt.get('author_id') or '',
+                            receipt.get('author_name') or '',
+                            receipt.get('page_count'),
+                        )
+                    meta_cache[wid] = meta
+                    return meta
+
+                buckets = {}
+
+                def bucket_for(wid, relative_receipt=None):
+                    bucket = buckets.get(wid)
+                    if bucket is None:
+                        title, author_id, author_name, total_pages = work_meta(wid, relative_receipt)
+                        bucket = {
+                            'work_id': wid,
+                            'title': title,
+                            'author_id': author_id,
+                            'author_name': author_name,
+                            'total_pages': total_pages,
+                            'pages': set(),
+                            'quarantined_at': None,
+                            'healthy': 0,
+                            'missing': 0,
+                            'corrupt': 0,
+                            'unconfirmed': 0,
+                            'purged': 0,
+                        }
+                        buckets[wid] = bucket
+                    return bucket
+
+                def record_time(bucket, stamp):
+                    if stamp and (bucket['quarantined_at'] is None or stamp > bucket['quarantined_at']):
+                        bucket['quarantined_at'] = stamp
+
+                count = missing = corrupt = unconfirmed = 0
+                issues = []
+                lost = state['unconfirmed_operations']
+                for operation_id, operation in state['operations'].items():
+                    if operation_id in lost:
+                        for wid in sorted(state['exclusions']):
+                            pages = state['exclusions'][wid]
+                            for page_key in sorted(pages, key=int):
+                                if pages[page_key] != operation_id:
+                                    continue
+                                page = int(page_key) + 1
+                                bucket = bucket_for(wid)
+                                bucket['pages'].add(page)
+                                bucket['unconfirmed'] += 1
+                                unconfirmed += 1
+                                issues.append(QuarantineIssueEntry(
+                                    'unconfirmed', wid, page,
+                                    bucket['title'], bucket['author_id'], bucket['author_name'],
+                                    quarantine_issue_reason('unconfirmed'),
+                                    None, 'managed', operation_id,
+                                ))
+                        continue
+                    manifest = self._manifest(operation_id, operation)
+                    folder = self.operations / operation_id
+                    _safe_path(folder)
+                    op_time = _iso_mtime(folder / 'manifest.json')
+                    if operation['state'] == 'purged':
+                        for item in manifest['items']:
+                            wid = item['work_id']
+                            page_key = str(item['page_no'])
+                            if state['exclusions'].get(wid, {}).get(page_key) != operation_id:
+                                continue
+                            bucket = bucket_for(wid, item['relative_receipt'])
+                            bucket['pages'].add(item['page_no'] + 1)
+                            bucket['purged'] += 1
+                            record_time(bucket, op_time)
+                        continue
+                    restored = (operation['state'] == 'restored')
+                    for item in manifest['items']:
+                        wid = item['work_id']
+                        page = item['page_no'] + 1
+                        title, author_id, author_name, _ = work_meta(wid, item['relative_receipt'])
+                        is_excluded = (
+                            not restored
+                            and state['exclusions'].get(wid, {}).get(str(item['page_no'])) == operation_id
+                        )
+                        bucket = bucket_for(wid, item['relative_receipt']) if is_excluded else None
+                        if bucket is not None:
+                            bucket['pages'].add(page)
+                            record_time(bucket, op_time)
+                        path = folder / item['file']
+                        status, _, detail = inspect_quarantine_copy_detail(path, item['bytes'], item['sha256'])
+                        if status == 'missing':
+                            if not restored:
+                                missing += 1
+                                if bucket is not None:
+                                    bucket['missing'] += 1
+                                issues.append(QuarantineIssueEntry(
+                                    'missing', wid, page, title, author_id, author_name,
+                                    quarantine_issue_reason('missing'),
+                                    op_time, 'managed', operation_id,
+                                ))
+                            continue
+                        if status == 'corrupt':
+                            corrupt += 1
+                            if bucket is not None:
+                                bucket['corrupt'] += 1
+                            issues.append(QuarantineIssueEntry(
+                                'corrupt', wid, page, title, author_id, author_name,
+                                quarantine_issue_reason('corrupt', detail, restored=restored),
+                                op_time, 'managed', operation_id,
+                            ))
+                        else:
+                            count += 1
+                            if bucket is not None:
+                                bucket['healthy'] += 1
+                if self.owner._generations.state_snapshot(
+                        verify_quarantine_payloads=False, tolerate_missing=True)['revision'] != state['revision']:
+                    raise ManagedDownloadError('quarantine snapshot changed')
+                if self.location() != location:
+                    raise ManagedDownloadError('quarantine root changed')
+                works = sort_quarantine_works(
+                    QuarantineWorkEntry(
+                        work_id=b['work_id'],
+                        title=b['title'],
+                        author_id=b['author_id'],
+                        author_name=b['author_name'],
+                        excluded_pages=tuple(sorted(b['pages'])),
+                        total_pages=b['total_pages'],
+                        quarantined_at=b['quarantined_at'],
+                        healthy_count=b['healthy'],
+                        missing_count=b['missing'],
+                        corrupt_count=b['corrupt'],
+                        unconfirmed_count=b['unconfirmed'],
+                        purged_count=b['purged'],
+                        source='managed',
+                    )
+                    for b in buckets.values() if b['pages']
+                )
+                return QuarantineListing(
+                    'ready', state['revision'], works, sort_quarantine_issues(issues),
+                    excluded, count, missing, corrupt, unconfirmed,
+                )
+            except ManagedDownloadError:
+                raise
+            except (OSError, ValueError, TypeError, KeyError):
+                raise ManagedDownloadError('quarantine listing rejected') from None
 
     @staticmethod
     def _delete_copy(path):
@@ -545,7 +867,7 @@ class ManagedQuarantine:
                 or proof['receipt_sha256'] != item.receipt_sha256
                 or proof['sha256'] != item.image_sha256):
             raise ManagedDownloadError('relocation proof rejected')
-        receipt, digest = self.owner._receipt(item.relative_receipt, verify_pages=False)
+        receipt, digest = self.owner._receipt_for_internal_proof(item.relative_receipt)
         if digest != item.receipt_sha256 or receipt['work_id'] != item.work_id:
             raise ManagedDownloadError('relocation receipt changed')
         entry = receipt['files'][item.page - 1]
@@ -728,8 +1050,33 @@ class ManagedQuarantine:
                 # The index is durable and excludes every selected page before
                 # the first physical rename. An interrupted relocation remains
                 # 'relocating' and can only be recovered or completed explicitly.
-                for item, _ in successful:
-                    self._relocate_verified_page(item, operation_id)
+                moved = []
+                for index, (item, _) in enumerate(successful):
+                    try:
+                        self._relocate_verified_page(item, operation_id)
+                    except Exception:
+                        # The failing operation may have removed its source
+                        # before reporting an error; never guess its status.
+                        state = self.owner._generations.state_snapshot()
+                        result = self._result(plan, operation_id, manifest, state)
+                        statuses = tuple((page, '移動済み') for page in moved)
+                        status = '移動状態を要確認'
+                        try:
+                            receipt, digest = self.owner._receipt_for_internal_proof(item.relative_receipt)
+                            entry = receipt['files'][item.page - 1]
+                            path = (self.owner.root / item.relative_receipt).parent / entry['name']
+                            data = _read_bounded(path, MAX_PAGE_BYTES)
+                            if (digest == item.receipt_sha256 and len(data) == item.file_size
+                                    and hashlib.sha256(data).hexdigest() == item.image_sha256):
+                                status = '元ファイルあり・移動未完了'
+                        except Exception:
+                            pass  # Preserve uncertainty if the source cannot be verified.
+                        statuses += ((item, status),)
+                        statuses += tuple((page, '未処理') for page, _ in successful[index + 1:])
+                        return QuarantineResult(result.operation_id, result.committed, result.failed,
+                                                result.state_revision, recovery_required=True,
+                                                relocation_results=statuses)
+                    moved.append(item)
                 state = self.owner._generations.transition_quarantine(
                     operation_id, expected_revision=state['revision'], state='moved')
             warning = self._cleanup_empty(stage) or warning
@@ -749,10 +1096,24 @@ class ManagedQuarantine:
                 raise ManagedDownloadError('quarantine compare-and-swap rejected')
             manifest = self._manifest(operation_id, operation)
             moving = operation.get('mode') == 'move'
+
+            def checked_receipt(item):
+                receipt, digest = self.owner._receipt_for_internal_proof(item['relative_receipt'])
+                if (digest != item['receipt_sha256'] or receipt['work_id'] != item['work_id']
+                        or any(receipt['files'][item['page_no']][k] != item[k]
+                               for k in ('sha256', 'bytes', 'format', 'width', 'height'))):
+                    raise ManagedDownloadError('quarantine recovery receipt changed')
+                return receipt
+
             with ExitStack() as locks:
                 for wid in sorted({item['work_id'] for item in manifest['items']}):
                     locks.enter_context(self.owner.work_lock(wid))
-                self._verify_copies(manifest)
+                if moving:
+                    self._verify_copies(manifest)
+                    for item in manifest['items']:
+                        checked_receipt(item)
+                    # Cold copies keep committed records, not our transient staging directory.
+                    self._prepare()
                 if moving and operation['state'] != 'restoring':
                     state = self.owner._generations.transition_quarantine(
                         operation_id, expected_revision=expected_revision, state='restoring')
@@ -765,11 +1126,7 @@ class ManagedQuarantine:
                             or hashlib.sha256(data).hexdigest() != item['sha256']):
                         raise ManagedDownloadError('quarantine recovery proof changed')
                     if moving:
-                        receipt, digest = self.owner._receipt(item['relative_receipt'], verify_pages=False)
-                        if (digest != item['receipt_sha256'] or receipt['work_id'] != item['work_id']
-                                or any(receipt['files'][item['page_no']][k] != item[k]
-                                       for k in ('sha256', 'bytes', 'format', 'width', 'height'))):
-                            raise ManagedDownloadError('quarantine recovery receipt changed')
+                        receipt = checked_receipt(item)
                         source = (self.owner.root / item['relative_receipt']).parent / receipt['files'][item['page_no']]['name']
                         _safe_path(source, file=True)
                         source_io = native_io_path(source)

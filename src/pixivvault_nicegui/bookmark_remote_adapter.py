@@ -8,7 +8,7 @@ be replaced; one failed route invalidates the entire candidate snapshot.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Iterable, Protocol
 from urllib.parse import urlsplit
 import re
@@ -80,6 +80,14 @@ class RemoteBookmark:
     viewed: bool | None = None
     bookmark_count: int | None = None
     first_view_url: str | None = None
+    # Optional metadata, not part of selection/operation identity. Receipts and
+    # accepted request fingerprints have separate, explicit legacy schemas.
+    ai_type: int | None = field(default=None, compare=False, repr=False)
+
+    def __post_init__(self):
+        flag = self.ai_type
+        if flag is not None and (type(flag) is not int or flag not in (0, 1, 2)):
+            object.__setattr__(self, 'ai_type', None)
 
     @property
     def work_id(self) -> str:
@@ -91,7 +99,7 @@ class RemoteBookmark:
         # novel kind and access restrictions remain in RemoteBookmark.
         return Artwork(self.work_id, self.title, self.author_name,
                        page_count=self.page_count, tags=self.tags, author_id=self.author_id,
-                       create_date=self.created_at, x_restrict=self.x_restrict, viewed=self.viewed,
+                       create_date=self.created_at, x_restrict=self.x_restrict, ai_type=self.ai_type, viewed=self.viewed,
                        bookmark_count=self.bookmark_count, thumbnail_url=self.thumbnail or None)
 
     @property
@@ -134,7 +142,7 @@ def optional_bookmark_count(value: object) -> int | None:
     return None
 
 
-def parse_bookmark(source: object, *, kind: str, visibility: str, legacy_mask: bool = False) -> RemoteBookmark | None:
+def parse_bookmark(source: object, *, kind: str, visibility: str, legacy_mask: bool = False, for_save=False) -> RemoteBookmark | None:
     """Map a single legacy entry without modifying it or following its URL."""
     if kind not in KINDS or visibility not in VISIBILITIES:
         raise ValueError("invalid bookmark route")
@@ -142,9 +150,13 @@ def parse_bookmark(source: object, *, kind: str, visibility: str, legacy_mask: b
         raise ValueError("invalid bookmark record")
     # The legacy view omits deleted/private entries without a preview URL.
     preview = source.get("thumb_url")
-    if not preview:
+    if for_save and (not positive_id(source.get('user_id')) or source.get('user_name') == '-----'):
         return None
-    if legacy_mask and type(preview) is str and preview.partition('?')[0] in (
+    if not preview:
+        if not for_save or (kind != 'novel' and source.get('type') not in (2, 'ugoira')):
+            return None
+        preview = ''
+    elif legacy_mask and type(preview) is str and preview.partition('?')[0] in (
         'https://s.pximg.net/common/images/limit_unknown_360.png',
         'https://s.pximg.net/common/images/limit_unknown_s.png',
     ):
@@ -176,21 +188,26 @@ def parse_bookmark(source: object, *, kind: str, visibility: str, legacy_mask: b
     if type(created) is not str:
         raise ValueError("invalid creation date")
     raw_type = source.get("type", 0) if kind == "illustration" else None
+    if raw_type == 'ugoira':
+        raw_type = 2
     if raw_type is not None and (type(raw_type) is not int or raw_type not in (0, 1, 2)):
         raise ValueError("invalid illustration type")
     raw_restriction = source.get("x_restrict", 0)
     if type(raw_restriction) is not int or raw_restriction not in (0, 1, 2):
         raise ValueError("invalid content restriction")
+    from .saved_ai_metadata import known
     return RemoteBookmark(remote_id, kind, visibility, title, str(author_id),
                           name, tuple(raw_tags), preview, created, int(count),
                           raw_type, raw_restriction,
-                          bookmark_count=optional_bookmark_count(source.get("bookmark_count")))
+                          bookmark_count=optional_bookmark_count(source.get("bookmark_count")),
+                          ai_type=known(source.get("ai_type", source.get("aiType"))))
 
 
 def fetch_all_bookmarks(
-    client: BookmarkReadClient, my_user_id: str, *, max_items_per_route: int = MAX_ITEMS_PER_ROUTE
+    client: BookmarkReadClient, my_user_id: str, *, max_items_per_route: int = MAX_ITEMS_PER_ROUTE,
+    kinds=KINDS, visibilities=VISIBILITIES, for_save=False
 ) -> BookmarkFetch:
-    """Read show/hide × illustration/novel; reject partial data on any error.
+    """Read every requested route, rejecting partial data on any error.
 
     A route is successful only if iteration finishes, not simply if it yields
     one entry. The client is never asked to add, remove, or update anything.
@@ -200,30 +217,38 @@ def fetch_all_bookmarks(
     if type(max_items_per_route) is not int or max_items_per_route < 1:
         raise ValueError("max_items_per_route must be positive")
     from .request_policy import request_checkpoint
+    from .acquisition_stop import stop_code
     from .job_service import JobCancelled, JobRequestPaused
     from .managed_network_stop_gate import ManagedNetworkStopped, ManagedNetworkGateStorageError
     from .pixiv_read_client import AuthenticationMissing, ReadDeadlineExceeded, CookieSourceRejected, ClientClosed
     found: list[RemoteBookmark] = []
     failures: list[RouteFailure] = []
-    for visibility in VISIBILITIES:
-        for kind in KINDS:
+    if (not kinds or not visibilities or not set(kinds) <= set(KINDS)
+            or not set(visibilities) <= set(VISIBILITIES)):
+        raise ValueError('invalid bookmark routes')
+    for visibility in visibilities:
+        for kind in kinds:
             request_checkpoint()
             try:
                 method = (client.get_bookmarked_works if kind == "illustration"
                           else client.get_bookmarked_novels)
-                iterable: Iterable[object] = method(my_user_id, rest_type=visibility)
+                save_rows = getattr(client, 'bookmark_save_rows', None) if for_save else None
+                iterable: Iterable[object] = (save_rows(my_user_id, visibility, novel=kind == 'novel')
+                                              if callable(save_rows) else method(my_user_id, rest_type=visibility))
                 for i, item in enumerate(iterable):
                     if i % 64 == 0:
                         request_checkpoint()
                     if i >= max_items_per_route:
                         raise OverflowError("bookmark result limit exceeded")
-                    record = parse_bookmark(item, kind=kind, visibility=visibility)
+                    record = parse_bookmark(item, kind=kind, visibility=visibility, for_save=for_save)
                     if record is not None:
                         found.append(record)
             except (ManagedNetworkStopped, ManagedNetworkGateStorageError, AuthenticationMissing,
                     CookieSourceRejected, ClientClosed, JobCancelled, JobRequestPaused, ReadDeadlineExceeded):
                 raise
             except Exception as exc:
+                if stop_code(exc) == 'process_rate_stopped':
+                    raise
                 request_checkpoint()
                 # Error classes, never exception strings: messages can contain
                 # account identifiers, response bodies, or cookies.

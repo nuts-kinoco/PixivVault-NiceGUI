@@ -25,61 +25,16 @@ def services(tmp_path):
         app.close()
 
 
-def test_busy_helper_uses_zero_wait_and_worker_can_stop(tmp_path):
-    helper = tmp_path / 'lease.py'
-    entered = helper.with_suffix('.ready')
-    helper.write_text("""
-from pathlib import Path
-import sys
-import time
-wait = float(sys.argv[sys.argv.index('--wait') + 1])
-Path(__file__).with_suffix('.ready').write_text(str(wait))
-if wait:
-    time.sleep(3)
-raise SystemExit(2)
-""", encoding='utf-8')
-    worker = wiring.VisualPreferenceWorker(store_at(tmp_path / 'visual'), tmp_path / 'fake.onnx',
-        gpu_arbiter=gpu_arbiter.GpuInferenceArbiter(), shared_lease=gpu_arbiter.SharedGpuLease(helper))
-    worker.start()
-    try:
-        worker.submit_image('1', 0, SimpleNamespace(variant='regular_view', data=b'image'))
-        wait_for(entered.is_file)
-        worker.stop(timeout=1, pause=True)
-        assert entered.read_text() == '0.0'
-        assert worker.status()['phase'] == 'paused'
-    finally:
-        worker.stop()
-
-
-def test_acquire_timeout_leaves_no_live_owner(tmp_path, monkeypatch):
-    owners = []
-    launched = []
-    cancel = Event()
-    popen = subprocess.Popen
-
-    def track(*args, **kwargs):
-        process = popen(*args, **kwargs)
-        launched.append(process)
-        return process
-
-    def lost_receipt(args, **kwargs):
-        owners.append(int(args[args.index('--pid') + 1]))
-        cancel.set()
-        raise subprocess.TimeoutExpired('fake', kwargs['timeout'])
-
-    monkeypatch.setattr(subprocess, 'Popen', track)
-    monkeypatch.setattr(subprocess, 'run', lost_receipt)
-    with pytest.raises(gpu_arbiter.GpuInferenceStopped):
-        with gpu_arbiter.SharedGpuLease(tmp_path / 'fake.py').acquire(cancel):
-            pytest.fail('unexpected lease')
-    assert len(owners) == 1 and owners[0] != os.getpid()
-    assert len(launched) == 1 and launched[0].pid == owners[0] and launched[0].poll() is not None
-
-
 def test_cancel_after_grant_releases_token_without_entering_body(tmp_path, monkeypatch):
     cancel = Event()
     calls = []
-    lease = gpu_arbiter.SharedGpuLease(tmp_path / 'fake.py')
+    lease = gpu_arbiter.SharedGpuLease(tmp_path / 'python.exe', tmp_path / 'fake.py')
+
+    @contextmanager
+    def fixture_pid():
+        yield 92
+
+    monkeypatch.setattr(lease, '_owner_pid', fixture_pid)
 
     def call(*args, **kwargs):
         calls.append((args, kwargs['timeout']))
@@ -95,49 +50,6 @@ def test_cancel_after_grant_releases_token_without_entering_body(tmp_path, monke
     assert [args[0] for args, _ in calls] == ['acquire', 'release']
     assert calls[1][0][1:] == ('--token', 'synthetic')
     assert sum(timeout for _, timeout in calls) < 30
-
-
-def test_crossing_expiry_reserve_reacquires_without_invalidating(tmp_path, monkeypatch):
-    clock = [0]
-    history = []
-    arbiter = gpu_arbiter.GpuInferenceArbiter()
-
-    class Lease:
-        @contextmanager
-        def acquire(self, cancel):
-            history.append('acquire')
-            yield clock[0] + 100
-            history.append('release')
-
-    class Predictor:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def infer_with_meta(self, data):
-            clock[0] = 41
-            with arbiter.acquire(self):
-                history.append('infer')
-                return {wiring.STYLE: struct.pack('<1024f', 1, *([0] * 1023))}, 'cuda'
-
-        def close(self):
-            history.append('vram')
-
-    monkeypatch.setattr(wiring, 'EgaraInference', Predictor)
-    monkeypatch.setattr(wiring, 'time', lambda: clock[0])
-    store = store_at(tmp_path / 'visual')
-    expected = generation(store)
-    assert store.publish(expected, model(expected).to_payload())
-    worker = wiring.VisualPreferenceWorker(store, tmp_path / 'fake.onnx',
-        gpu_arbiter=arbiter, shared_lease=Lease())
-    try:
-        worker.start()
-        worker.submit_image('1', 0, SimpleNamespace(variant='regular_view', data=b'image'))
-        wait_for(lambda: worker.status()['indexed'] or worker.status()['phase'] == 'failed')
-        assert worker.status()['indexed'] == 1
-        assert store.is_current(expected)
-        assert history[:6] == ['acquire', 'vram', 'release', 'acquire', 'infer', 'vram']
-    finally:
-        worker.stop()
 
 
 def test_sync_failure_visible_and_account_poll_retries(services, monkeypatch):
@@ -198,7 +110,7 @@ def test_saved_projection_covers_new_managed_and_ugoira(services):
     services.sync_visual_preference()
     worker = services.visual_preference_worker
     services.managed_downloads = SimpleNamespace(
-        catalog_snapshot=lambda: SimpleNamespace(source_pages={'12': [0]}))
+        catalog_snapshot_tolerant=lambda: SimpleNamespace(source_pages={'12': [0]}, unreadable=()))
     services.ugoira = SimpleNamespace(library=lambda: [{'spec': {'work_id': '34'}}])
     try:
         worker.ranking_finalized(lambda: [{'work_id': wid, 'judgment': None, 'revision': 0}
@@ -264,107 +176,6 @@ def test_close_reports_visual_and_other_shutdown_failures(monkeypatch):
     finally:
         services.managed_schedule_runner = None
         services.close()
-
-
-
-def test_helper_killed_after_publish_before_reply_expires_owner(tmp_path, monkeypatch):
-    helper = tmp_path / 'lease.py'
-    helper.write_text("""
-from pathlib import Path
-import sys
-import time
-Path(__file__).with_suffix('.published').write_text(sys.argv[sys.argv.index('--pid') + 1])
-time.sleep(60)
-""", encoding='utf-8')
-    processes = []
-    popen = subprocess.Popen
-
-    def track(*args, **kwargs):
-        process = popen(*args, **kwargs)
-        processes.append(process)
-        return process
-
-    monkeypatch.setattr(subprocess, 'Popen', track)
-    monkeypatch.setattr(gpu_arbiter, '_LEASE_CALL_TIMEOUT', 2)
-    cancel = Event()
-
-    def cancel_after_publish():
-        wait_for(helper.with_suffix('.published').is_file)
-        cancel.set()
-
-    watcher = Thread(target=cancel_after_publish)
-    watcher.start()
-    try:
-        with pytest.raises(gpu_arbiter.GpuInferenceStopped):
-            with gpu_arbiter.SharedGpuLease(helper).acquire(cancel):
-                pytest.fail('lease receipt was never sent')
-    finally:
-        cancel.set()
-        watcher.join(10)
-    owner, helper_process = processes
-    assert int(helper.with_suffix('.published').read_text()) == owner.pid
-    assert owner.poll() is not None and helper_process.poll() is not None
-
-
-@pytest.mark.skipif(os.name != 'nt', reason='Windows process-handle check')
-def test_forced_parent_exit_retires_owned_liveness_pid(tmp_path):
-    import ctypes
-    from ctypes import wintypes
-    import sys
-
-    helper = tmp_path / 'lease.py'
-    helper.write_text("""
-import json
-import sys
-import time
-print('acquired', json.dumps({'token': 'synthetic', 'expires': time.time() + 100}))
-""", encoding='utf-8')
-    ready = tmp_path / 'ready'
-    code = """
-import subprocess, sys, time
-from pathlib import Path
-from threading import Event
-from pixivvault_nicegui.gpu_arbiter import SharedGpuLease
-lease = SharedGpuLease(Path(sys.argv[1]))
-with lease.acquire(Event()):
-    with Path(sys.argv[2]).open('x') as out:
-        out.write(str(owners[0].pid))
-    time.sleep(60)
-"""
-    # Record only the first Popen, the lease owner process, in the isolated parent.
-    setup = """
-import subprocess
-owners = []
-original = subprocess.Popen
-def tracked(*args, **kwargs):
-    process = original(*args, **kwargs)
-    owners.append(process)
-    return process
-subprocess.Popen = tracked
-"""
-    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-    kernel.OpenProcess.restype = wintypes.HANDLE
-    kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
-    kernel.WaitForSingleObject.restype = wintypes.DWORD
-    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
-    with subprocess.Popen([sys._base_executable, '-B', '-c', setup + code, str(helper), str(ready)],
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as parent:
-        owner = None
-        try:
-            wait_for(lambda: (ready.is_file() and ready.stat().st_size > 0) or parent.poll() is not None)
-            assert parent.poll() is None
-            owner = kernel.OpenProcess(0x00100000, False, int(ready.read_text()))
-            assert owner and kernel.WaitForSingleObject(owner, 0) == 0x102
-            parent.terminate()
-            parent.wait(timeout=5)
-            assert kernel.WaitForSingleObject(owner, 5_000) == 0
-        finally:
-            if parent.poll() is None:
-                parent.terminate()
-                parent.wait(timeout=5)
-            if owner:
-                kernel.CloseHandle(owner)
 
 
 
@@ -443,9 +254,9 @@ def test_event_catalog_borrow_blocks_provider_close_until_retry(services, monkey
     def catalog_snapshot():
         entered.set()
         assert release.wait(5)
-        return SimpleNamespace(source_pages={})
+        return SimpleNamespace(source_pages={}, unreadable=())
 
-    services.managed_downloads = SimpleNamespace(catalog_snapshot=catalog_snapshot, close=closed.set)
+    services.managed_downloads = SimpleNamespace(catalog_snapshot_tolerant=catalog_snapshot, close=closed.set)
     flush = worker.flush_events
     monkeypatch.setattr(worker, 'flush_events', lambda **opts: flush(timeout=.15, **opts))
     try:
@@ -501,31 +312,3 @@ def test_pause_remembers_bound_account_during_auth_race(services, monkeypatch):
     services.live_client._verified_identity = '123'
     services.sync_visual_preference(account_only=True)
     assert services.visual_preference_worker.status()['phase'] == 'paused'
-
-
-def test_acquire_timeout_retries_with_fresh_owner(tmp_path, monkeypatch):
-    acquired = []
-    processes = []
-    popen = subprocess.Popen
-
-    def track(*args, **kwargs):
-        process = popen(*args, **kwargs)
-        processes.append(process)
-        return process
-
-    def complete_on_second(args, **kwargs):
-        if 'release' in args:
-            assert processes[-1].poll() is None
-            return SimpleNamespace(returncode=0, stdout='released')
-        acquired.append(int(args[args.index('--pid') + 1]))
-        if len(acquired) == 1:
-            raise subprocess.TimeoutExpired('fake', kwargs['timeout'])
-        assert processes[0].poll() is not None
-        return SimpleNamespace(returncode=0, stdout='acquired {"token":"synthetic","expires":4102444800}')
-
-    monkeypatch.setattr(subprocess, 'Popen', track)
-    monkeypatch.setattr(subprocess, 'run', complete_on_second)
-    monkeypatch.setattr(gpu_arbiter, '_LEASE_RETRY_SECONDS', 0)
-    with gpu_arbiter.SharedGpuLease(tmp_path / 'fake.py').acquire(Event()):
-        assert len(set(acquired)) == 2
-    assert all(process.poll() is not None for process in processes)

@@ -42,8 +42,9 @@ async def test_read_failure_is_not_reported_as_oversize(tmp_path, kind, expected
             assert (vault.root / 'CURRENT').read_bytes() == current
             assert transport.calls == []
             await view.action('update')
-            assert 'no-changes' in view.notice.text
+            assert view.notice.text == '変更がありません。更新する項目を入力してください。'
             assert (vault.root / 'CURRENT').read_bytes() == current
+            assert transport.calls == []
             view.close()
     finally:
         client.delete(); vault.close(); services.close()

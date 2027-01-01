@@ -8,6 +8,7 @@ import pytest
 from PIL import Image
 from pixivvault_nicegui.bookmark_remote_adapter import RemoteBookmark
 from pixivvault_nicegui.managed_downloads import ManagedPixivDownloads
+from pixivvault_nicegui.startup_verify_cache import RECEIPT_VERIFY_CACHE_FILE, load_verify_cache
 from pixivvault_nicegui.duplicate_inspection import (
     ManagedDuplicateInspection,DuplicateInspectionError,DuplicatePage,DuplicateGroup,DuplicateScan,
     dhash,hamming,cluster_edges,best_item_index,low_quality_keys,validate_selection,visible_groups,
@@ -20,7 +21,7 @@ class Context:
 
 class Client:
     def __init__(self):self.calls=0
-    def verify_identity(self):self._verified_identity = '9'; return self._verified_identity
+    def verify_identity(self):return '9'
     def get_artwork_original_pages(self,wid):return ('https://i.pximg.net/synthetic',)
     def get_image_bytes(self,url):
         self.calls+=1;out=BytesIO();Image.new('RGB',(16,12),'red').save(out,format='PNG');return out.getvalue()
@@ -34,6 +35,17 @@ def create(tmp_path):
 
 def hashes(root):return {p.relative_to(root).as_posix():hashlib.sha256(p.read_bytes()).hexdigest() for p in root.rglob('*') if p.is_file()}
 
+def assert_only_receipt_cache_added(root, before):
+    after = hashes(root)
+    assert RECEIPT_VERIFY_CACHE_FILE not in before
+    assert after.keys() - before.keys() == {RECEIPT_VERIFY_CACHE_FILE}
+    assert {name: after[name] for name in before} == before
+    entries = load_verify_cache(root / RECEIPT_VERIFY_CACHE_FILE)
+    receipts = {name: digest for name, digest in before.items() if name.endswith('/receipt.json')}
+    assert len(receipts) == 3
+    assert {name: entry['receipt_sha256'] for name, entry in entries.items()} == receipts
+    return after
+
 def test_original_integer_dhash_and_chain_components():
     image=Image.new('L',(9,8));image.putdata([x*20 for y in range(8) for x in range(9)])
     assert dhash(image)==(1<<64)-1
@@ -46,6 +58,7 @@ def test_verified_scan_stays_within_author_and_plan_is_read_only(tmp_path):
     before=hashes(owner.root);calls=client.calls
     try:
         scan=source.scan();assert scan.scanned_files==3 and len(scan.groups)==1
+        scanned = assert_only_receipt_cache_added(owner.root, before)
         group=scan.groups[0]
         assert group.author_id=='9' and {p.work_id for p in group.items}=={'1','2'}
         assert group.edges==((0,1,0),) and all(p.thumb_b64 for p in group.items)
@@ -54,7 +67,8 @@ def test_verified_scan_stays_within_author_and_plan_is_read_only(tmp_path):
         assert len(plan.items)==1 and plan.remaining==((group.group_id,1),)
         assert plan.mutation_allowed and plan.blocked_reason == ''
         assert plan.state_revision == owner._generations.state_snapshot()['revision']
-        assert hashes(owner.root)==before and client.calls==calls
+        assert hashes(owner.root) == scanned
+        assert client.calls==calls
         with pytest.raises(DuplicateInspectionError):source.plan(scan,{group.group_id:{p.key for p in group.items}})
     finally:source.close();owner.close()
 
@@ -269,6 +283,7 @@ async def test_review_ui_keeps_one_and_never_executes_move(tmp_path):
     try:
         with gui:
             view=DuplicateView(source);view.set_active(True);await view.scan()
+            scanned = assert_only_receipt_cache_added(owner.root, before)
             assert '1組' in view.notice.text
             view.select_low();assert '1枚' in view.summary.text
             await view.plan();assert '移動していません' in view.summary.text
@@ -277,5 +292,5 @@ async def test_review_ui_keeps_one_and_never_executes_move(tmp_path):
             assert sum(len(v) for v in view.selections.values())==1
             assert '1枚以上' in view.notice.text
             view.filter('missing');assert not any(view.selections.values())
-        assert hashes(owner.root)==before
+        assert hashes(owner.root) == scanned
     finally:gui.delete();source.close();owner.close()

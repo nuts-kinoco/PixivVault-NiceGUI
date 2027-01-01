@@ -10,6 +10,8 @@ from pixivvault_nicegui.external_vault import ExternalVaultService, LegacyVaultC
 from pixivvault_nicegui.ui.external_vault_view import ExternalVaultView
 from test_external_vault import FixtureTransport
 
+pytestmark = pytest.mark.usefixtures("synthetic_vault_device_settings")
+
 PASSWORD = 'generated-only-password'
 BINDING = b'generated-device'
 

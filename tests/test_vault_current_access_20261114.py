@@ -1,6 +1,7 @@
 from pathlib import Path
 from types import SimpleNamespace
 import pytest
+from nicegui import Client, ui
 import pixivvault_nicegui.external_vault as m
 from pixivvault_nicegui.ui.external_vault_view import ExternalVaultView
 from test_external_vault import FixtureCrypto
@@ -17,9 +18,17 @@ def test_current_access_error_is_not_missing(tmp_path,monkeypatch,failure,code):
     try:
         assert v.status()['inspection_error']==code and v.status()['has_artifact']
         with pytest.raises(m.VaultError,match=code):v.initialize('pw','1','secret')
-        view=ExternalVaultView(SimpleNamespace(external_vault=v)); view.render()
-        assert not view.create_button.enabled and not view._can_import()
-        view.close()
+        client = Client(ui.page('/_vault_current_access'))
+        try:
+            with client:
+                view = ExternalVaultView(SimpleNamespace(external_vault=v))
+                try:
+                    view.render()
+                    assert not view.create_button.enabled and not view._can_import()
+                finally:
+                    view.close()
+        finally:
+            client.delete()
     finally:v.close()
     assert {p.name:p.read_bytes() for p in root.iterdir()}==before
 

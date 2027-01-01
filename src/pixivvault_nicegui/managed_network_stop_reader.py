@@ -80,8 +80,8 @@ class ManagedLivePixivReadClient(LivePixivReadClient):
         try:
             return super()._get_once(kind, url, deadline=deadline, capture_cookies=capture_cookies)
         except HTTPStatusRejected as error:
-            from .request_policy import durable_stop_status
-            if durable_stop_status(error.status_code):
+            from .request_policy import durable_stop_status, is_single_work_denial
+            if not is_single_work_denial(error) and durable_stop_status(error.status_code):
                 raise _carry_gate_cleanup(error, ManagedNetworkStopped(error.status_code)) from None
             raise
 

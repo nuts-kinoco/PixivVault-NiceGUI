@@ -43,17 +43,18 @@ def test_cookie_notice_only_after_saved_changes_with_original_throttle(monkeypat
 def test_cookie_notice_is_connected_to_isolated_profile_store(tmp_path, monkeypatch):
     from pixivvault_nicegui.queue_log import QueueLog
     from pixivvault_nicegui.services import ApplicationServices
-    import test_h01_extension_default_20261117 as fixtures
-    original_rows = fixtures._cookie_rows
+    from pixivvault_nicegui.extension_cookie_store import ExtensionCookieStore
+    from pixivvault_nicegui.native_profile import NativeProfileStore
+    from pixivvault_nicegui.native_startup import NativeProfileBinding
+
+    store = NativeProfileStore(tmp_path / 'profile')
+    binding = NativeProfileBinding(store)
+    binding.cookie_store_factory = lambda: ExtensionCookieStore(tmp_path / 'extcred', profile=store)
     generated = [0]
-    def changing_clock_rows():
-        rows = original_rows()
+    def _cookie_rows():
         generated[0] += 1
-        rows[0]['expirationDate'] += generated[0]
-        return rows
-    monkeypatch.setattr(fixtures, '_cookie_rows', changing_clock_rows)
-    from test_h01_extension_default_20261117 import _binding, _cookie_rows
-    binding, _ = _binding(tmp_path)
+        return [dict(domain='.pixiv.net', path='/', name='PHPSESSID',
+                     value='777_synthetic', secure=True, expirationDate=4102444800 + generated[0])]
     log = QueueLog()
     owner = SimpleNamespace(native_profile=binding, closing=False, queue_log=log)
     try:

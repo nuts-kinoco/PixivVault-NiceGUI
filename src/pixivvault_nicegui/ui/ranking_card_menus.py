@@ -10,12 +10,15 @@ from types import SimpleNamespace
 
 from nicegui import ui
 
-from .management_dialog import managed_dialog
+from .management_dialog import bind_menu_open_focus, managed_dialog
 
 from ..hidden_works import HideUnavailable, read_hidden, set_hidden
+from ..personal_ranking import PersonalPage
+from ..ranking_source import RankingPage
 from ..viewer_metadata import pixiv_url
 from .card_actions import CardActions
 from .card_context_menu import MenuEntry
+from .action_controls import control_tooltip
 
 HIDE_ERROR = '出さない設定を保存できませんでした。再読込してから再試行してください。'
 HIDE_UNAVAILABLE = '出さない設定の保存先が未指定のため、変更できません。'
@@ -56,12 +59,13 @@ class RankingCardMenus:
         """ツールバー右端の管理ボタン（元の PopupMenuButton＋バッジ）。ツールバーの `with` 内で呼ぶ。"""
         ui.space()
         self.manage_button = ui.button(icon='tune', color=None).props(
-            'flat round dense aria-label=出さない一覧の管理 data-testid=ranking-hide-manage')
+            'flat round dense aria-haspopup=menu data-testid=ranking-hide-manage')
+        tooltip = control_tooltip(self.manage_button, '出さない一覧の管理')
         with self.manage_button:
             self.manage_badge = ui.badge('0').props('floating data-testid=ranking-hide-badge')
             self.manage_badge.set_visibility(False)
-            ui.tooltip('出さない一覧の管理')
-            with ui.menu().props('data-testid=ranking-hide-manage-menu'):
+            with bind_menu_open_focus(ui.menu()).props('data-testid=ranking-hide-manage-menu') as menu:
+                menu.on('before-show', js_handler=f'() => getElement({tooltip.id})?.hide?.()')
                 self.manage_item = ui.menu_item(on_click=self.open_hidden_overlay).props(
                     'data-testid=ranking-hide-manage-open')
                 with self.manage_item:
@@ -81,7 +85,7 @@ class RankingCardMenus:
         with managed_dialog(return_focus=self.manage_button).props('data-testid=ranking-hidden-dialog') as self.hidden_dialog:
             with ui.card().classes('pv-hidden-card').style('min-width:min(520px,90vw)'):
                 with ui.row().classes('items-center w-full'):
-                    ui.label('出さない一覧').classes('pv-view-title')
+                    ui.label('出さない一覧').classes('pv-view-title pv-dialog-title')
                     ui.space()
                     ui.button(icon='close', on_click=self.hidden_dialog.close, color=None).props(
                         'flat round dense aria-label=閉じる data-testid=ranking-hidden-close')
@@ -273,11 +277,23 @@ class RankingCardMenus:
                 return False
             if not state.get('writable'):
                 raise HideUnavailable()
-            recommendations.boost(author_id, author_name, True, state['revision'])
+            try:
+                recommendations.boost(author_id, author_name, True, state['revision'])
+            except Exception as error:
+                from .network_stop_message import refusal_kind, refusal_message
+                if refusal_kind(error):
+                    return refusal_message(error)
+                raise
             return True
 
         try:
-            ok = await asyncio.to_thread(work)
+            from ..request_policy import read_operation_owner
+            with read_operation_owner(current) as checkpoint:
+                def apply():
+                    checkpoint()
+                    return work()
+
+                ok = await asyncio.to_thread(apply)
         except HideUnavailable:
             if current():
                 self._say_action('もっと見る登録の保存先が未指定のため、追加できません。')
@@ -288,15 +304,96 @@ class RankingCardMenus:
             return False
         if not ok or not current():
             return False
+        if isinstance(ok, str):
+            self._say_action('もっと見るの登録は保存済みです。' + ok)
+            return True
         self._say_action(f'「{author_name or author_id}」をもっと見るに追加しました。')
         return True
 
     # ---- カードの右クリック ------------------------------------------
+    def _queue_page_scope(self, page):
+        if not isinstance(page, (RankingPage, PersonalPage)) or page.route not in ('own', 'own-once', 'borrowed'):
+            return None
+        if isinstance(page, RankingPage):
+            try:
+                if page.query != self.query():
+                    return None
+            except ValueError:
+                return None
+            return (RankingPage, page.query, page.route, page.borrow_epoch, page.page_session)
+        if page.remote_error or page.key != self._server_key():
+            return None
+        return (PersonalPage, page.key, page.route, page.page_session)
+
+    def _queue_source(self, page):
+        source = self.source if isinstance(page, PersonalPage) else self.services.ranking_source
+        adapter = getattr(source, 'vault', None) if isinstance(page, PersonalPage) else source
+        return source, adapter, getattr(adapter, 'reader', None), getattr(adapter, 'vault', None)
+
+    @staticmethod
+    def _queue_page_target(page, work_id, author_id):
+        if isinstance(page, RankingPage):
+            rows = page.items
+        elif isinstance(page, PersonalPage):
+            rows = (row['item'] for row in page.rows)
+        else:
+            return None
+        selected = [item for item in rows if item.record.work_id == work_id]
+        if len(selected) != 1 or selected[0].unavailable:
+            return None
+        record = selected[0].record
+        if record.kind == 'novel':
+            if (not isinstance(page, RankingPage) or page.query.content != 'novel'
+                    or record.author_id != author_id or work_id != f'novel:{record.remote_id}'):
+                return None
+        elif record.kind != 'illustration':
+            return None
+        # The display projection omits media type and visibility. Pin the
+        # source record's acceptance fields, not its title/rank or object id.
+        return (record.work_id, record.remote_id, record.author_id, record.kind,
+                record.visibility, record.created_at, record.x_restrict,
+                record.illustration_type, record.page_count, record.page_count_known)
+
+    def _queue_selection_current(self, art):
+        page = self.page
+        revision = getattr(self, '_queue_selection_revision', 0)
+        work_id, author_id = art.work_id, art.author_id
+        scope = self._queue_page_scope(page)
+        sources = self._queue_source(page)
+        source, _, reader, vault = sources
+        authority = getattr(reader, '_auth_epoch', None), getattr(vault, '_epoch', None)
+        target = self._queue_page_target(page, work_id, author_id)
+        gallery = self.gallery
+        selected = gallery._card_artworks.get(work_id) is art
+        # An older borrowed provider may omit the provenance token. Do not
+        # treat a newly published page from that provider as the same scope.
+        unbound_borrow = scope is not None and page.route == 'borrowed' and page.page_session is None
+
+        def current():
+            if (not selected or scope is None or target is None or source is None or self.closed
+                    or self.gallery is not gallery or getattr(getattr(gallery, 'root', None), 'is_deleted', False)
+                    or revision != getattr(self, '_queue_selection_revision', 0)):
+                return False
+            # GalleryState itself is retired during render; that is not
+            # destruction of the hosted view. Validate the current selection.
+            page_now = self.page
+            card = gallery._card_artworks.get(work_id)
+            return (not (unbound_borrow and page_now is not page)
+                    and card is not None and card.work_id == work_id and card.author_id == author_id
+                    and work_id not in getattr(gallery, '_unavailable_works', ())
+                    and self._queue_page_scope(page_now) == scope
+                    and all(now is then for now, then in zip(self._queue_source(page_now), sources))
+                    and (getattr(reader, '_auth_epoch', None), getattr(vault, '_epoch', None)) == authority
+                    and self._queue_page_target(page_now, work_id, author_id) == target)
+
+        return current
+
     def ranking_card_menu(self, art):
         """元 ranking_tab.py:763-790 の 5 項目。"""
         actions = self._card_actions()
         recommendations = getattr(self.services, 'recommendations', None)
         author_id = art.author_id or ''
+        novel = art.work_id.startswith('novel:')
         url = pixiv_url(art.work_id)
         current = self._action_current()
 
@@ -310,8 +407,11 @@ class RankingCardMenus:
                       enabled=actions.can_write() and bool(author_id),
                       disabled_reason=bm_reason),
             MenuEntry('queue', 'ダウンロードキューへ積む', 'download_for_offline',
-                      lambda: self._guarded(actions.enqueue(art.work_id, is_current=current)),
-                      enabled=actions.can_enqueue()),
+                      lambda: self._guarded(actions.enqueue(
+                          art.work_id, is_current=current,
+                          queue_current=self._queue_selection_current(art), source='ランキング',
+                          novel_author_id=author_id if novel else None)),
+                      enabled=actions.can_enqueue(novel=novel)),
             MenuEntry('hide', '出さない', 'visibility_off',
                       lambda: self._guarded(self.hide_work(art.work_id, art.title)),
                       enabled=recommendations is not None),

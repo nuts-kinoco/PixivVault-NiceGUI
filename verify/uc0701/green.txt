@@ -1,0 +1,13 @@
+test_all_five_layout_branches_share_thumbnail (__main__.ThumbnailInput.test_all_five_layout_branches_share_thumbnail) ... ok
+test_dragstart_cancelled_only_on_image (__main__.ThumbnailInput.test_dragstart_cancelled_only_on_image) ... ok
+test_enter_reaches_opener (__main__.ThumbnailInput.test_enter_reaches_opener) ... ok
+test_focus_and_non_activation_key (__main__.ThumbnailInput.test_focus_and_non_activation_key) ... ok
+test_image_click_reaches_opener (__main__.ThumbnailInput.test_image_click_reaches_opener) ... ok
+test_keyboard_context_menu (__main__.ThumbnailInput.test_keyboard_context_menu) ... ok
+test_no_native_image_drag (__main__.ThumbnailInput.test_no_native_image_drag) ... ok
+test_space_reaches_opener (__main__.ThumbnailInput.test_space_reaches_opener) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 1.724s
+
+OK

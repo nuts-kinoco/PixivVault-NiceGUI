@@ -3,11 +3,14 @@ import pytest
 from threading import Event, Thread
 from types import SimpleNamespace
 from pixivvault_nicegui.native_tray_exit import install_owned_tray_exit
+from pixivvault_nicegui.native_tray_exit import _confirm_exit as real_confirm_exit
+
 
 @pytest.fixture(autouse=True)
-def mock_native_prompt(monkeypatch):
-    monkeypatch.setattr('pixivvault_nicegui.native_tray_exit._confirm_exit',
-                        lambda window, active: window.create_confirmation_dialog('終了確認', 'synthetic'))
+def fake_native_confirmation(monkeypatch):
+    from pixivvault_nicegui import native_tray_exit
+    monkeypatch.setattr(native_tray_exit, "_confirm_exit",
+                        lambda window, *, active: window.create_confirmation_dialog(active))
 
 def test_confirmation_serialized_and_cancel_retry(monkeypatch):
     entered=Event(); release=Event(); closed=Event(); calls=[]
@@ -64,14 +67,14 @@ def spawn_fake_native(sender):
     from types import SimpleNamespace
     from threading import Event
     import sys
-    import pixivvault_nicegui.native_tray_exit as native_exit
-    native_exit._confirm_exit=lambda window,active:window.create_confirmation_dialog('終了確認','synthetic')
     class Window:
         uid='master';confirm_close=True;events=SimpleNamespace(closed=Event())
         def show(self):pass
         def restore(self):pass
         def create_confirmation_dialog(self,*a):return False
     window=Window();sys.modules['webview']=SimpleNamespace(windows=[window])
+    from pixivvault_nicegui import native_tray_exit
+    native_tray_exit._confirm_exit = lambda window, *, active: window.create_confirmation_dialog(active)
     from pixivvault_nicegui.native_tray_exit import install_owned_tray_exit
     install_owned_tray_exit('d'*64,sender)
     window._pixivvault_request_tray_exit('d'*64)
@@ -157,3 +160,27 @@ def test_real_nicegui_open_window_wires_hook_and_executor(monkeypatch):
     native_mode._open_window('http','127.0.0.1',12345,'synthetic',800,600,False,False,
         commands,responses,sender,start_args={'func':install_owned_tray_exit,'args':(token,sender)})
     receiver.close();sender.close()
+
+
+@pytest.mark.parametrize('active, question', [
+    (True, 'ダウンロードが実行中です。アプリを終了しますか？'),
+    (False, 'アプリを終了します。よろしいですか？'),
+    (None, '処理中または状態を確認できません。終了しますか？'),
+])
+@pytest.mark.parametrize('answer', ['yes', 'no'])
+def test_real_confirmation_asks_on_the_ui_thread_and_returns_the_answer(monkeypatch, active, question, answer):
+    shown = []
+    class Box:
+        @staticmethod
+        def Show(owner, message, title, *_args):
+            shown.append((owner, message, title))
+            return answer
+    forms = SimpleNamespace(MessageBox=Box, MessageBoxButtons=SimpleNamespace(YesNo=1),
+                            MessageBoxIcon=SimpleNamespace(Question=2),
+                            DialogResult=SimpleNamespace(Yes='yes'))
+    monkeypatch.setitem(sys.modules, 'System', SimpleNamespace(Action=lambda call: call))
+    monkeypatch.setitem(sys.modules, 'System.Windows', SimpleNamespace(Forms=forms))
+    monkeypatch.setitem(sys.modules, 'System.Windows.Forms', forms)
+    native = SimpleNamespace(Invoke=lambda call: call())
+    assert real_confirm_exit(SimpleNamespace(native=native), active=active) is (answer == 'yes')
+    assert shown == [(native, question, '終了確認')]

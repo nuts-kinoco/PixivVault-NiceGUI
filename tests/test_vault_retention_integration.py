@@ -8,6 +8,8 @@ from test_oauth_send_boundary import make_vault,payout,reopened
 from test_vault_known_result_recovery import interrupted_result
 from test_vault_known_result_safety import record_bytes
 
+pytestmark = pytest.mark.usefixtures("synthetic_vault_device_settings")
+
 def success(reuse=False):
     # Every renewal begins with payout; preserve the OAuth outcome and
     # retention assertions while matching the original product's sequence.

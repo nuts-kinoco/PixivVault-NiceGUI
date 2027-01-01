@@ -17,12 +17,14 @@ import zlib
 from collections.abc import Mapping
 from copy import deepcopy
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 import re
 from threading import RLock
 from uuid import uuid4
 
 from .fs_paths import logical_path, native_io_path
+from .image_budget import dimensions_ok
 from .managed_root_writer import bootstrap_fenced_init, fenced_writer, writer_fence
 from .managed_downloads import (IDENTITY, MARKER, MAX_RECEIPT_BYTES, MAX_PAGE_BYTES,
                                 MAX_PAGES, MAX_PIXELS, MAX_TOTAL, _image,
@@ -98,6 +100,7 @@ _SHARED_ROOT_FILES = frozenset({
     '.pixivvault-network-stop.sqlite3-wal', '.pixivvault-network-stop.sqlite3-shm',
     '.pixivvault-network-stop.sqlite3.lock',
     '.pixivvault-legacy-author-sync.sqlite3', '.pixivvault-legacy-author-sync.sqlite3-journal',
+    '.pixivvault-receipt-verify-cache.json', '.pixivvault-receipt-verify-cache.tmp',
     'pixiv-follow-response-log.jsonl',
 })
 _SHARED_ROOT_DIRS = frozenset({
@@ -125,10 +128,59 @@ def _date(value: object, *, allow_empty: bool = False) -> str:
     return value
 
 
+@lru_cache(maxsize=512)
+def _native_str(path_str: str) -> str:
+    return os.fspath(native_io_path(path_str))
+
+
+if os.name == 'nt':
+    import ctypes as _ctypes
+    import msvcrt as _msvcrt
+    from ctypes import wintypes as _wintypes
+
+    class _BY_HANDLE_FILE_INFORMATION(_ctypes.Structure):
+        _fields_ = [
+            ('dwFileAttributes', _wintypes.DWORD),
+            ('ftCreationTime', _wintypes.FILETIME),
+            ('ftLastAccessTime', _wintypes.FILETIME),
+            ('ftLastWriteTime', _wintypes.FILETIME),
+            ('dwVolumeSerialNumber', _wintypes.DWORD),
+            ('nFileSizeHigh', _wintypes.DWORD),
+            ('nFileSizeLow', _wintypes.DWORD),
+            ('nNumberOfLinks', _wintypes.DWORD),
+            ('nFileIndexHigh', _wintypes.DWORD),
+            ('nFileIndexLow', _wintypes.DWORD),
+        ]
+
+    _WIN_KERNEL32 = _ctypes.WinDLL('kernel32', use_last_error=True)
+    _WIN_CREATE_FILE = _WIN_KERNEL32.CreateFileW
+    _WIN_CREATE_FILE.argtypes = (
+        _wintypes.LPCWSTR, _wintypes.DWORD, _wintypes.DWORD, _wintypes.LPVOID,
+        _wintypes.DWORD, _wintypes.DWORD, _wintypes.HANDLE,
+    )
+    _WIN_CREATE_FILE.restype = _wintypes.HANDLE
+    _WIN_READ_FILE = _WIN_KERNEL32.ReadFile
+    _WIN_READ_FILE.argtypes = (
+        _wintypes.HANDLE, _wintypes.LPVOID, _wintypes.DWORD,
+        _ctypes.POINTER(_wintypes.DWORD), _wintypes.LPVOID,
+    )
+    _WIN_READ_FILE.restype = _wintypes.BOOL
+    _WIN_GET_FILE_INFO = _WIN_KERNEL32.GetFileInformationByHandle
+    _WIN_GET_FILE_INFO.argtypes = (_wintypes.HANDLE, _ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION))
+    _WIN_GET_FILE_INFO.restype = _wintypes.BOOL
+    _WIN_SET_FILE_INFO = _WIN_KERNEL32.SetFileInformationByHandle
+    _WIN_SET_FILE_INFO.argtypes = (_wintypes.HANDLE, _ctypes.c_int, _wintypes.LPVOID, _wintypes.DWORD)
+    _WIN_SET_FILE_INFO.restype = _wintypes.BOOL
+    _WIN_CLOSE_HANDLE = _WIN_KERNEL32.CloseHandle
+    _WIN_CLOSE_HANDLE.argtypes = (_wintypes.HANDLE,)
+    _WIN_CLOSE_HANDLE.restype = _wintypes.BOOL
+    _WIN_INVALID_HANDLE = _wintypes.HANDLE(-1).value
+
+
 def _identity(path):
     """Cheap file identity; None when absent. A different value forces a full re-read."""
     try:
-        info = os.lstat(native_io_path(path))
+        info = os.lstat(_native_str(os.fspath(path)))
     except FileNotFoundError:
         return None
     return (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, stat.S_IFMT(info.st_mode))
@@ -143,31 +195,23 @@ def _posix_replace(source, target):
     if os.name != 'nt':
         native_io_path(source).replace(native_io_path(target))
         return True
-    import ctypes
-    from ctypes import wintypes
-    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-    create = kernel.CreateFileW
-    create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
-                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
-    create.restype = wintypes.HANDLE
-    handle = create(str(native_io_path(source)), 0x00010000 | 0x00100000, 0x7, None, 3, 0x80, None)
-    if handle in (None, wintypes.HANDLE(-1).value):
+    handle = _WIN_CREATE_FILE(
+        _native_str(os.fspath(source)), 0x00010000 | 0x00100000, 0x7, None, 3, 0x80, None
+    )
+    if handle in (None, _WIN_INVALID_HANDLE):
         return False
     try:
-        name = str(native_io_path(target))
+        name = _native_str(os.fspath(target))
         raw = name.encode('utf-16-le')
-        pointer = ctypes.sizeof(ctypes.c_void_p)
+        pointer = _ctypes.sizeof(_ctypes.c_void_p)
         length_at = pointer * 2                       # Flags (+pad), RootDirectory, then FileNameLength
-        buffer = ctypes.create_string_buffer(length_at + 4 + len(raw) + 2)
-        ctypes.c_uint32.from_buffer(buffer, 0).value = 0x1 | 0x2         # REPLACE_IF_EXISTS | POSIX_SEMANTICS
-        ctypes.c_uint32.from_buffer(buffer, length_at).value = len(raw)
-        ctypes.memmove(ctypes.addressof(buffer) + length_at + 4, raw, len(raw))
-        set_info = kernel.SetFileInformationByHandle
-        set_info.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
-        set_info.restype = wintypes.BOOL
-        return bool(set_info(handle, 22, buffer, len(buffer)))           # FileRenameInfoEx
+        buffer = _ctypes.create_string_buffer(length_at + 4 + len(raw) + 2)
+        _ctypes.c_uint32.from_buffer(buffer, 0).value = 0x1 | 0x2         # REPLACE_IF_EXISTS | POSIX_SEMANTICS
+        _ctypes.c_uint32.from_buffer(buffer, length_at).value = len(raw)
+        _ctypes.memmove(_ctypes.addressof(buffer) + length_at + 4, raw, len(raw))
+        return bool(_WIN_SET_FILE_INFO(handle, 22, buffer, len(buffer)))  # FileRenameInfoEx
     finally:
-        kernel.CloseHandle(handle)
+        _WIN_CLOSE_HANDLE(handle)
 
 
 def _replace_retrying(source, target, patience=5.0):
@@ -199,32 +243,82 @@ def _open_shared(path):
     that replace fail while any reader is inside, and a reader that keeps re-opening can starve the
     writer for seconds. With FILE_SHARE_DELETE the writer wins at once and the reader goes on reading
     the file it opened (a consistent snapshot); on other systems open() already behaves that way."""
-    io_path = native_io_path(path)
     if os.name != 'nt':
-        return io_path.open('rb')
-    import ctypes
-    import msvcrt
-    from ctypes import wintypes
-    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-    create = kernel.CreateFileW
-    create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
-                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
-    create.restype = wintypes.HANDLE
-    handle = create(str(io_path), 0x80000000, 0x7, None, 3, 0x80, None)   # READ; share R|W|DELETE
-    if handle in (None, wintypes.HANDLE(-1).value):
-        raise ctypes.WinError(ctypes.get_last_error())
+        return native_io_path(path).open('rb')
+    handle = _WIN_CREATE_FILE(_native_str(os.fspath(path)), 0x80000000, 0x7, None, 3, 0x80, None)   # READ; share R|W|DELETE
+    if handle in (None, _WIN_INVALID_HANDLE):
+        raise _ctypes.WinError(_ctypes.get_last_error())
     try:
-        descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+        descriptor = _msvcrt.open_osfhandle(handle, os.O_RDONLY)
     except OSError:
-        kernel.CloseHandle(handle)
+        _WIN_CLOSE_HANDLE(handle)
         raise
     return os.fdopen(descriptor, 'rb')
 
 
-def _read_shared_identity(path, limit):
+def _read_shared_identity(path, limit, *, root_checked=False, need_identity=True):
     """`_read_bounded` through `_open_shared` (same checks: a regular, unlinked file within `limit`),
     also returning the identity of the very file that was read (not of whatever the name points to
     a moment later)."""
+    if os.name == 'nt':
+        if not root_checked:
+            _safe_path(path, file=True)
+        path_str = _native_str(os.fspath(path))
+        # FILE_FLAG_OPEN_REPARSE_POINT (0x00200000) opens a link itself so
+        # GetFileInformationByHandle rejects reparse points without traversing them.
+        handle = _WIN_CREATE_FILE(path_str, 0x80000000, 0x7, None, 3, 0x00200000 | 0x80, None)
+        if handle in (None, _WIN_INVALID_HANDLE):
+            err = _ctypes.get_last_error()
+            if root_checked and err == 5:
+                _safe_path(path, file=True)
+            raise _ctypes.WinError(err)
+        try:
+            info = _BY_HANDLE_FILE_INFORMATION()
+            if not _WIN_GET_FILE_INFO(handle, _ctypes.byref(info)):
+                raise _ctypes.WinError(_ctypes.get_last_error())
+            if info.dwFileAttributes & 0x400:
+                raise ManagedDownloadError('managed storage reparse point rejected')
+            if info.dwFileAttributes & 0x10 or info.nNumberOfLinks not in (0, 1):
+                raise ManagedDownloadError('managed file rejected')
+            size = (info.nFileSizeHigh << 32) | info.nFileSizeLow
+            if size > limit:
+                raise ManagedDownloadError('managed file rejected')
+            target = min(limit + 1, size + 1)
+            chunks = []
+            remaining = target
+            nread = _wintypes.DWORD(0)
+            while remaining > 0:
+                chunk_size = min(remaining, 1024 * 1024)
+                buf = _ctypes.create_string_buffer(chunk_size)
+                if not _WIN_READ_FILE(handle, buf, chunk_size, _ctypes.byref(nread), None):
+                    raise _ctypes.WinError(_ctypes.get_last_error())
+                got = nread.value
+                if got == 0:
+                    break
+                chunks.append(buf.raw[:got])
+                remaining -= got
+            data = chunks[0] if len(chunks) == 1 else b''.join(chunks)
+            info2 = _BY_HANDLE_FILE_INFORMATION()
+            if not _WIN_GET_FILE_INFO(handle, _ctypes.byref(info2)):
+                raise _ctypes.WinError(_ctypes.get_last_error())
+            size2 = (info2.nFileSizeHigh << 32) | info2.nFileSizeLow
+            if len(data) != size or size2 != size:
+                raise OSError('managed file changed during read')
+        finally:
+            _WIN_CLOSE_HANDLE(handle)
+        if len(data) > limit:
+            raise ManagedDownloadError('managed file rejected')
+        if not need_identity:
+            return data, None
+        mtime_ns = ((((info.ftLastWriteTime.dwHighDateTime << 32) | info.ftLastWriteTime.dwLowDateTime)
+                     - 116444736000000000) * 100)
+        ctime_ns = ((((info.ftCreationTime.dwHighDateTime << 32) | info.ftCreationTime.dwLowDateTime)
+                     - 116444736000000000) * 100)
+        mine = ((info.nFileIndexHigh << 32) | info.nFileIndexLow, size, mtime_ns, ctime_ns, stat.S_IFREG)
+        named = _identity(path)
+        if named is not None and named[0] == mine[0] and named[1] == mine[1]:
+            return data, named
+        return data, mine
     _safe_path(path, file=True)
     with _open_shared(path) as stream:
         info = os.fstat(stream.fileno())
@@ -241,6 +335,8 @@ def _read_shared_identity(path, limit):
             raise OSError('managed file changed during read')
     if len(data) > limit:
         raise ManagedDownloadError('managed file rejected')
+    if not need_identity:
+        return data, None
     mine = (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, stat.S_IFMT(info.st_mode))
     named = _identity(path)
     # The name still pointing at the file just read: use the identity every later freshness check will
@@ -251,8 +347,8 @@ def _read_shared_identity(path, limit):
     return data, mine
 
 
-def _read_shared(path, limit):
-    return _read_shared_identity(path, limit)[0]
+def _read_shared(path, limit, *, root_checked=False):
+    return _read_shared_identity(path, limit, root_checked=root_checked, need_identity=False)[0]
 
 
 def _canonical(value) -> bytes:
@@ -475,8 +571,23 @@ class ManagedGenerations:
             probe._load_full()
             raise ManagedDownloadError('managed storage folder missing')
 
-    @bootstrap_fenced_init
-    def __init__(self, root: Path):
+    @classmethod
+    def open_read_only(cls, root: Path):
+        # Do not enter bootstrap_fence: even obtaining that lock may create
+        # a file. Reads share the existing verified generation parser.
+        reader = object.__new__(cls)
+        reader._initialize_paths(root)
+        reader._read_only = True
+        if _identity(reader.index_path) is None:
+            raise ManagedDownloadError('historical active generation index missing')
+        for folder in (reader.output_dir, reader.generation_dir, reader.stage_dir):
+            _safe_path(folder)
+            if not native_io_path(folder).is_dir():
+                raise ManagedDownloadError('historical generation directory missing')
+        reader._initialize_memory()
+        return reader
+
+    def _initialize_paths(self, root):
         self.root = Path(root)
         if not self.root.is_absolute() or not native_io_path(self.root).is_dir():
             raise ManagedDownloadError('generation root rejected')
@@ -489,6 +600,15 @@ class ManagedGenerations:
         self.generation_dir = self.root / 'generations'
         self.stage_dir = self.root / 'generation-incomplete'
         self.index_path = self.root / 'active-generations.json'
+    def _initialize_memory(self):
+        self._lock = RLock()
+        self._visibility_cache = {}
+        self._loaded = None
+        self._unconfirmed_operations = set()
+
+    @bootstrap_fenced_init
+    def __init__(self, root: Path):
+        self._initialize_paths(root)
         folders = (self.output_dir, self.generation_dir, self.stage_dir)
         if _identity(self.index_path) is None:
             folders += (self.root / 'incomplete',)
@@ -504,10 +624,7 @@ class ManagedGenerations:
         else:
             for folder in folders:
                 _safe_path(folder)
-        self._lock = RLock()
-        self._visibility_cache = {}
-        self._loaded = None
-        self._unconfirmed_operations = set()
+        self._initialize_memory()
         self._recover_if_pending()
         if _identity(self.index_path) is None:
             self.prepare_for_publication(_initializing=True)
@@ -515,12 +632,13 @@ class ManagedGenerations:
         self.entries()
 
     def _read_head(self):
+        root_checked = getattr(self, '_root_checked', False)
         guard = self.root / _V5_SEQUENCE_GUARD
         path = self.root / _V5_HEAD
         guarded = _identity(guard) is not None
         if guarded:
             try:
-                if _read_shared(guard, 256) != _V5_SEQUENCE_DONE:
+                if _read_shared(guard, 256, root_checked=root_checked) != _V5_SEQUENCE_DONE:
                     raise ValueError()
             except (OSError, ValueError):
                 raise ManagedDownloadError('active generation index rejected') from None
@@ -529,7 +647,7 @@ class ManagedGenerations:
                 raise ManagedDownloadError('active generation index rejected')
             return None
         try:
-            head = json.loads(_read_shared(path, 4096), object_pairs_hook=_json_unique)
+            head = json.loads(_read_shared(path, 4096, root_checked=root_checked), object_pairs_hook=_json_unique)
             if (type(head) is dict and head.keys() == {'generation', 'id', 'digest', 'candidate'}):
                 raise LegacyV5Uncertain()
             if (type(head) is not dict
@@ -591,12 +709,16 @@ class ManagedGenerations:
             raise ManagedDownloadError('active generation index rejected') from None
 
     def _recover_if_pending(self, *, recover=True):
+        root_checked = getattr(self, '_root_checked', False)
+        recover = recover and not getattr(self, '_read_only', False)
         self._pending_fold = None
+        self._prefetched_pointers = None
         head = self._read_head()
         floor = self._read_floor()
         if floor is not None and (head is None or floor['generation'] > head['generation']):
             if not recover:
                 self._pending_fold = floor
+                self._prefetched_pointers = (head, floor)
                 return
             try:
                 self._recover_head()
@@ -617,18 +739,22 @@ class ManagedGenerations:
                 return
             return
         if head is None:
+            self._prefetched_pointers = (head, floor)
             return
         candidate = self.stage_dir / head['candidate']
         if _identity(candidate) is None:
+            self._prefetched_pointers = (head, floor)
             return
         if (_identity(self.index_path) is not None and
-                hashlib.sha256(_read_shared(self.index_path, _MAX_INDEX_BYTES)).hexdigest()
+                hashlib.sha256(_read_shared(self.index_path, _MAX_INDEX_BYTES, root_checked=root_checked)).hexdigest()
                 == head['digest']):
+            self._prefetched_pointers = (head, floor)
             return
         if not recover:
             # A viewer may use the previous index only if assert_consistent
             # proves that the committed fold has identical logical state.
             self._pending_fold = floor
+            self._prefetched_pointers = (head, floor)
             return
         try:
             self._recover_head()
@@ -715,6 +841,8 @@ class ManagedGenerations:
             total = 0
             names = {'receipt.json'}
             folder = path.parent
+            storage = getattr(self, 'author_storage', None)
+            binding = storage.binding(receipt['author_id'], digest) if storage and verify_complete else None
             for index, item in enumerate(receipt['files'], 1):
                 if type(item) is not dict or item.keys() != _FILE_KEYS:
                     raise ValueError()
@@ -723,15 +851,19 @@ class ManagedGenerations:
                 if (ext is None or type(item.get('name')) is not str or item['name'] != name
                         or type(item.get('bytes')) is not int
                         or not 0 < item['bytes'] <= MAX_PAGE_BYTES
-                        or type(item.get('width')) is not int or type(item.get('height')) is not int
-                        or not 0 < item['width'] * item['height'] <= MAX_PIXELS
+                        or not dimensions_ok(item['width'], item['height'], max_pixels=MAX_PIXELS)
                         or type(item.get('sha256')) is not str
                         or not _SHA.fullmatch(item['sha256'])):
                     raise ValueError()
                 names.add(name)
                 total += item['bytes']
                 if verify_complete:
-                    data = _read_bounded(folder / name, MAX_PAGE_BYTES)
+                    if binding and binding[1][index-1] is not None:
+                        data = storage.read(binding, index-1, item)
+                        if not native_io_path(folder / name).exists():
+                            names.remove(name)
+                    else:
+                        data = _read_bounded(folder / name, MAX_PAGE_BYTES)
                     if (len(data) != item['bytes'] or
                             hashlib.sha256(data).hexdigest() != item['sha256'] or
                             _image(data)[1:] != (item['format'], item['width'], item['height'])):
@@ -742,6 +874,10 @@ class ManagedGenerations:
                 raise ValueError()
         except (ValueError, TypeError, UnicodeError, RecursionError):
             raise ManagedDownloadError('generation receipt rejected') from None
+        if pieces[0] == 'outputs' and 'generation' in receipt:
+            # A sealed generation copied into the pre-index namespace must
+            # never reappear as a second, independent completed work.
+            raise ManagedDownloadError('duplicate completed artwork rejected')
         if pre_index and 'generation' in receipt:
             raise ManagedDownloadError('active generation index missing')
         return {'work_id': wid, 'relative_receipt': relative,
@@ -975,13 +1111,14 @@ class ManagedGenerations:
     def _mark_file(self, jid):
         return self.root / (_MARK_FILE % jid)
 
-    def assert_consistent(self, loaded, *, folders=None):
+    def assert_consistent(self, loaded, *, folders=None, _retry_moved_pointer=True):
         """Validate committed generations and their continuous journal chain.
 
         Partial rollback of an index, head, journal or mark, including loss of
         later same-generation records, is rejected. Prepared pairs are ignored.
         Restoring the whole root together cannot be detected by this scheme.
         """
+        root_checked = getattr(self, '_root_checked', False)
         legacy_marker = self.root / _V5_COMMITTED
         legacy_signature = (_identity(self.root), _identity(legacy_marker))
         if legacy_signature != loaded.legacy_signature:
@@ -989,8 +1126,13 @@ class ManagedGenerations:
             loaded.legacy_signature = legacy_signature
         if _identity(self.index_path) != loaded.base_sig:
             raise ValueError()
-        head = self._read_head()
-        floor = self._read_floor()
+        prefetched = getattr(self, '_prefetched_pointers', None)
+        self._prefetched_pointers = None
+        if prefetched is not None:
+            head, floor = prefetched
+        else:
+            head = self._read_head()
+            floor = self._read_floor()
         pending_fold = getattr(self, '_pending_fold', None)
         folding = (pending_fold is not None and pending_fold == floor
                    and floor['generation'] == loaded.generation + 1 and floor['records'] == 0)
@@ -1055,8 +1197,8 @@ class ManagedGenerations:
             raise ValueError()
 
         jpath, mpath = self._journal_file(loaded.jid), self._mark_file(loaded.jid)
-        mark = json.loads(_read_shared(mpath, 4096), object_pairs_hook=_json_unique)
-        raw, sig = _read_shared_identity(jpath, _MAX_JOURNAL_BYTES)
+        mark = json.loads(_read_shared(mpath, 4096, root_checked=root_checked), object_pairs_hook=_json_unique)
+        raw, sig = _read_shared_identity(jpath, _MAX_JOURNAL_BYTES, root_checked=root_checked)
         newline = raw.find(b'\n')
         if newline < 0:
             raise ValueError()
@@ -1159,9 +1301,27 @@ class ManagedGenerations:
         elif records is not None and (records != seq or mark['records'] != seq):
             # A concurrent writer may have advanced the mark since it was read.
             latest = json.loads(_read_shared(mpath, 4096), object_pairs_hook=_json_unique)
-            if latest != mark:
-                raise ValueError()  # retry against a fresh coherent snapshot
+            if latest != mark and _retry_moved_pointer and not folding and pending is None:
+                self._revalidate_moved_pointer(loaded)
+                return
             raise ValueError()
+        if pending is None and not folding:
+            # The previously read pointers and mark can match a shortened
+            # but valid old journal prefix if a publication completed during
+            # this read. Recheck the independent durable floor before accepting.
+            # A later generation may be a normal concurrent fold: retain the
+            # existing snapshot semantics rather than treating it as a rollback.
+            latest_floor = self._read_floor()
+            if latest_floor is not None and latest_floor['generation'] == loaded.generation:
+                if (latest_floor['id'] != loaded.jid or latest_floor['digest'] != loaded.base_digest):
+                    raise ValueError()
+                if latest_floor['records'] > seq:
+                    if not _retry_moved_pointer:
+                        raise ValueError()
+                    self._revalidate_moved_pointer(loaded)
+                    return
+                if all_chains[latest_floor['records']] != latest_floor['chain']:
+                    raise ValueError()
         for entry in entries:
             if cached:
                 self._apply_entry(loaded, entry)
@@ -1175,6 +1335,18 @@ class ManagedGenerations:
         loaded.journal_hasher = hashlib.sha256(raw[:loaded.journal_offset])
         loaded.journal_chains = all_chains
         loaded.mark_records = mark['records']
+
+    def _revalidate_moved_pointer(self, loaded):
+        # A moving publication is not a matching snapshot. Try the existing
+        # writer fence without waiting, then validate all original checks once
+        # with fresh pointers and folders. Never accept a newer mark/floor alone.
+        try:
+            with writer_fence(self.root, blocking=False):
+                self.assert_consistent(loaded, _retry_moved_pointer=False)
+        except ManagedDownloadError as error:
+            if str(error) == 'managed root writer fence busy':
+                raise ValueError() from None
+            raise
 
     def _apply_entry(self, loaded, entry):
         wid = entry['work_id']
@@ -1343,11 +1515,11 @@ class ManagedGenerations:
                 except Exception:
                     loaded.fold_failed = True
 
-    def current(self, work_id: str) -> dict[str, str] | None:
+    def current(self, work_id: str, *, recover=True) -> dict[str, str] | None:
         wid = _id(work_id)
         with self._lock:
-            self._recover_if_pending()
-            entry = self._checked()[0].active.get(wid)
+            self._recover_if_pending(recover=recover)
+            entry = self._checked(recover=recover)[0].active.get(wid)
             return dict(entry) if entry is not None else None
 
     @fenced_writer
@@ -1685,6 +1857,8 @@ class ManagedGenerations:
                     or len(exclusions) > _MAX_ENTRIES or len(operations) > _MAX_ENTRIES):
                 raise ValueError()
             expected = {}
+            missing_restored = set()
+            current_moves = set()
             for operation_id, operation in operations.items():
                 moving = packet['version'] == 4 and type(operation) is dict and operation.get('mode') == 'move'
                 allowed_states = (('relocating', 'moved', 'restoring', 'restored', 'purged') if moving
@@ -1741,9 +1915,7 @@ class ManagedGenerations:
                     if (ext is None or item['file'] != f'{wid}-p{page + 1}.{ext}'
                             or type(item['bytes']) is not int
                             or not 0 < item['bytes'] <= MAX_PAGE_BYTES
-                            or type(item['width']) is not int or type(item['height']) is not int
-                            or item['width'] <= 0 or item['height'] <= 0
-                            or item['width'] * item['height'] > MAX_PIXELS):
+                            or not dimensions_ok(item['width'], item['height'], max_pixels=MAX_PIXELS)):
                         raise ValueError()
                     proof = self._receipt_entry(item['relative_receipt'], wid, update_date='')
                     if proof['sha256'] != item['receipt_sha256']:
@@ -1791,8 +1963,11 @@ class ManagedGenerations:
                             raise ValueError()
                         if operation['state'] in ('moved', 'purged') and native_io_path(source_path).exists():
                             raise ValueError()
+                        identity = (item['relative_receipt'], page)
                         if operation['state'] == 'restored' and not native_io_path(source_path).is_file():
-                            raise ValueError()
+                            missing_restored.add(identity)
+                        elif operation['state'] != 'restored':
+                            current_moves.add(identity)
                     if operation['state'] in ('committed', 'relocating', 'moved', 'restoring', 'purged'):
                         pages = expected.setdefault(wid, {})
                         if str(page) in pages:
@@ -1808,6 +1983,11 @@ class ManagedGenerations:
                     if (wid, int(number) - 1) in seen:
                         raise ValueError()
                     failed.add(key)
+            # A restored page may subsequently be quarantined again. Only a
+            # validated, currently excluded move of the exact same receipt and
+            # page can account for its absence; unrelated missing pages cannot.
+            if not missing_restored <= current_moves:
+                raise ValueError()
             for wid, pages in exclusions.items():
                 _id(wid)
                 if type(pages) is not dict or not 1 <= len(pages) <= MAX_PAGES:
@@ -1839,9 +2019,17 @@ class ManagedGenerations:
     def state_snapshot(self, *, verify_quarantine_payloads=True, tolerate_missing=False, recover=True):
         """Entries as a read-only view; the revision is an order-free digest kept incrementally."""
         with self._lock:
-            self._recover_if_pending(recover=recover)
-            loaded, (exclusions, operations, enabled) = self._checked(
-                verify_quarantine_payloads=verify_quarantine_payloads, tolerate_missing=tolerate_missing, recover=recover)
+            _safe_path(self.root)
+            previous_root_checked = getattr(self, '_root_checked', False)
+            self._root_checked = True
+            try:
+                self._recover_if_pending(recover=recover)
+                loaded, (exclusions, operations, enabled) = self._checked(
+                    verify_quarantine_payloads=verify_quarantine_payloads,
+                    tolerate_missing=tolerate_missing, recover=recover)
+            finally:
+                self._root_checked = previous_root_checked
+                self._prefetched_pointers = None
             unconfirmed = frozenset(self._unconfirmed_operations)
             active = loaded.active
             if any(wid not in active for wid in exclusions):
@@ -1887,9 +2075,9 @@ class ManagedGenerations:
             'exclusions': state['exclusions'].get(work_id, {}),
         })
 
-    def work_state_token(self, work_id: str) -> str:
+    def work_state_token(self, work_id: str, *, recover=True) -> str:
         wid = _id(work_id)
-        return self._work_token(self.state_snapshot(), wid)
+        return self._work_token(self.state_snapshot(recover=recover), wid)
 
     def _write_v5_marker(self, data):
         marker = self.root / _V5_COMMITTED
@@ -1901,11 +2089,12 @@ class ManagedGenerations:
         _fsync_dir(self.root)
 
     def _read_floor(self):
+        root_checked = getattr(self, '_root_checked', False)
         path = self.root / _GENERATION_FLOOR
         if _identity(path) is None:
             return None
         try:
-            floor = json.loads(_read_shared(path, 4096), object_pairs_hook=_json_unique)
+            floor = json.loads(_read_shared(path, 4096, root_checked=root_checked), object_pairs_hook=_json_unique)
             if (type(floor) is not dict
                     or floor.keys() != {'generation', 'id', 'digest', 'candidate', 'records', 'chain'}
                     or type(floor['generation']) is not int or floor['generation'] < 1

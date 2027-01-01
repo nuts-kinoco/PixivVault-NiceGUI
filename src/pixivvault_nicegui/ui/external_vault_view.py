@@ -6,6 +6,18 @@ from .action_controls import outlined_input, primary_button, secondary_button
 from ..external_vault import VaultError, parse_uid_text, LIMIT, VAULT_INTEGRITY_ERRORS
 from .premium_gate_view import vault_unlock_error_message
 
+def _vault_action_error(code):
+    from ..premium_read import unavailable_message
+    line = code.removeprefix('invalid-uid-line-')
+    if line.isdecimal():
+        return f'{line} 行目の UID を正の整数に直して、もう一度指定してください。'
+    return (vault_unlock_error_message(code) or unavailable_message(code) or {
+        'uid-source-ambiguous': 'UID はファイルか直接入力のどちらか一方で指定してください。',
+        'uid-count': 'UID を 1〜10 件で指定してください。',
+        'no-changes': '変更がありません。更新する項目を入力してください。',
+    }.get(code, '操作を完了できませんでした。入力内容と保管庫の状態を確認し、再試行してください。'))
+
+
 class ExternalVaultView:
     def __init__(self,services,**_):
         self.vault=getattr(services,'external_vault',None);self.closed=False;self.busy=False;self.active=False
@@ -90,14 +102,14 @@ class ExternalVaultView:
     def _signature(status):
         if status is None:return None
         return tuple(status.get(key) for key in (
-            'socket_shutdown_unverified','initialized','crypto_available',
+            'socket_shutdown_unverified','initialized','crypto_available','configuration_error','oauth_configuration_error',
             'transport_available','open','auto_unlock','auto_unlock_state','auto_unlock_inherited','auto_unlock_epoch','mode','busy','oauth_review_required','auto_unlock_save_failed')) + tuple(
                 (s['failures'],int(s['retry_after'])) for s in status.get('slots',[]))
     def _observe_status(self):
         if self.closed or not self.active or self.vault is None or self.busy:return
         status=self.vault.status()
         permission=self.gate.status() if self.gate is not None else {}
-        signature=(permission.get('enabled'),permission.get('remembered'),permission.get('error'))
+        signature=(permission.get('enabled'),permission.get('remembered'),permission.get('error'),permission.get('verifying'))
         try:pool_signature=tuple((s['payouts'],s['borrowed'],int(s['wait'])) for s in self.vault.premium_pool_status())
         except Exception:pool_signature=('unavailable',)
         if self._status_signature!=self._signature(status) or signature!=self._permission_signature or pool_signature!=self._pool_signature:
@@ -120,6 +132,7 @@ class ExternalVaultView:
         if self.closed or self.busy or self.vault is None:return False
         status=self.vault.status()
         return bool(status['crypto_available'] and not status.get('has_artifact',status['initialized'])
+                    and not status.get('configuration_error')
                     and not status.get('socket_shutdown_unverified') and not status['busy'])
     async def pick_legacy_file(self,event):
         if not self._can_import():return
@@ -229,7 +242,7 @@ class ExternalVaultView:
             self.notice.set_text('txt ファイルを UTF-8 として読み込めませんでした。')
             return
         except VaultError as exc:
-            self.notice.set_text('UID 一覧を読み込めませんでした: '+exc.code)
+            self.notice.set_text(_vault_action_error(exc.code) + ' ファイルを再選択してください。')
             return
         self._picked_uids=uids
         self.picked_count.set_text(f'選択済み: {len(uids)} 件')
@@ -252,7 +265,8 @@ class ExternalVaultView:
             self._clear_picked()
             self._clear_legacy()
             if self._status_timer is not None:self._status_timer.active=False
-        available=bool(status and status['crypto_available'] and not poisoned and not status.get('inspection_error'))
+        available=bool(status and status['crypto_available'] and not poisoned
+                       and not status.get('inspection_error') and not status.get('configuration_error'))
         opened=bool(status and status['open'] and not poisoned);initialized=bool(status and status['initialized'])
         if opened:self._unlock_error=None
         permission_error=self.gate.status().get('error') if self.gate is not None else None
@@ -267,10 +281,12 @@ class ExternalVaultView:
         message=('専用保管庫が未設定です。起動時に専用保存先を指定してください。' if status is None else
             '通信の遮断を確認できません。安全のためアプリを終了し、再起動してください。' if poisoned else
             ('保管庫を確認できません（'+status['inspection_error']+'）。ファイルを保持してください。') if status.get('inspection_error') else
+            vault_unlock_error_message(status['configuration_error']) if status.get('configuration_error') else
             '暗号化依存 cryptography が製品環境にありません。保管庫操作は利用できません。' if not available else
             unlock_message if unlock_message else
             'アカウント更新の結果を確認できないため、更新と設定変更を停止しています。保存済み状態を再確認できます。保存済みも未確認なら停止を維持します。' if unresolved else
             '通信の停止状態を確認しました。下の確認結果に従ってください。' if self._recovery_blocked else
+            vault_unlock_error_message(status['oauth_configuration_error']) if opened and status.get('oauth_configuration_error') else
             '借用ON・検索時にトークンの有効期限を確認します。' if opened and status['mode']=='nana7mi' else
             'ロック解除済み・トークン更新が必要です。' if opened else 'ロック中' if initialized else '専用保管庫を作成してください。')
         self.notice.set_text(message)
@@ -279,7 +295,8 @@ class ExternalVaultView:
         self.legacy_auto_choice.set_visibility(inherited)
         self.legacy_auto_choice.set_enabled(available and initialized and not opened and not self.busy)
         self.enable_auto_button.set_enabled(opened and not self.busy and not unresolved)
-        self.disable_auto_button.set_enabled(initialized and not self.busy and not poisoned)
+        self.disable_auto_button.set_enabled(initialized and not self.busy and not poisoned
+                                            and not status.get('configuration_error'))
         self.inspect_button.set_enabled(self.vault is not None and not self.busy)
         auto_state=status.get('auto_unlock_state','off') if status else 'off'
         auto_message=('次回自動解錠: 状態を確認できません。ON/OFFの完了とは扱いません。' if auto_state=='unknown' else
@@ -308,9 +325,12 @@ class ExternalVaultView:
         except Exception:self.request_budget_status.set_text('利用回数の保管状態を確認できません。通信を止め、保管庫を確認してください。')
         if self.gate is not None:
             permission=self.gate.status();enabled=permission['enabled']
-            self._permission_signature=(enabled,permission['remembered'],permission['error'])
+            self.gate_dialog.sync_success_notice(permission)
+            self._permission_signature=(enabled,permission['remembered'],permission['error'],permission.get('verifying'))
             self.permission_status.set_text('借用プレミアム ON'+('（次回も維持）' if permission['remembered'] else '（このセッション限り）') if enabled else '借用プレミアム OFF・借用通信は行いません。')
             self.enable_borrow_button.set_visibility(not enabled)
+            self.enable_borrow_button.set_enabled(
+                not (permission.get('verifying') or self.gate_dialog.verification_requested))
             # Normal activation has one password field in its ON dialog. This
             # retained field is only for a separately encrypted legacy vault.
             legacy=enabled and initialized and not opened
@@ -385,8 +405,8 @@ class ExternalVaultView:
         except Exception as exc:
             error=(exc.code if isinstance(exc,VaultError) else 'vault-permission-denied' if isinstance(exc,PermissionError) else 'vault-io-error' if isinstance(exc,OSError) else 'operation-failed')
             if error in VAULT_INTEGRITY_ERRORS and self.gate is not None:
-                try:await asyncio.to_thread(self.gate.disable)
-                except Exception:pass  # disable clears in-memory permission before persistence
+                try:await asyncio.to_thread(self.gate.revoke_for_integrity_failure,error)
+                except Exception:error='vault-io-error'
         finally:
             password=secret=uids=update_secret=update_uids='';picked_uids.clear();self.busy=False
             if not self.closed:
@@ -395,7 +415,7 @@ class ExternalVaultView:
                 self.render()
                 if error=='signing-key-required':self.notice.set_text('Shaft 署名キーを入力してください。借用通信は行いません。')
                 elif error and not self.vault.status().get('socket_shutdown_unverified') and not self.vault.status().get('oauth_review_required'):
-                    self.notice.set_text(vault_unlock_error_message(error) or '操作を完了できませんでした: '+error)
+                    self.notice.set_text(_vault_action_error(error))
                 elif kind=='update' and not error and not self.vault.status().get('socket_shutdown_unverified'):
                     self.notice.set_text(f"設定を更新しました（登録 {len(self.vault.status()['slots'])} 件）。")
                 if kind=='reopen_saved' and not error:

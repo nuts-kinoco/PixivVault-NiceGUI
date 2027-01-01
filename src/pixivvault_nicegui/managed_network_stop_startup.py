@@ -20,7 +20,7 @@ from .managed_network_stop_gate import (
     _trip_before_admission,
 )
 from . import managed_network_stop_shared_scope as shared
-from .fs_paths import path_entry_exists
+from .fs_paths import logical_path, path_entry_exists, stop_history_path_key
 
 _ANCHOR = '.pixivvault-user-stop-startup.v1.json'
 _PROVENANCE = 'startup-record.json'
@@ -73,7 +73,8 @@ def _acquire_file_lock(path, *, wait_for_cdn=False):
             return _FileLock(path, wait_for_cdn=wait_for_cdn)
         except _FileLockBusy as error:
             record_gate_refusal()
-            raise _carry_gate_cleanup(error, ManagedNetworkGateBusy('startup STOP lock is busy')) from None
+            raise _carry_gate_cleanup(error, ManagedNetworkGateBusy(
+                'startup STOP lock is busy', lock_contended=True)) from None
         except (OSError, MigrationRejected) as error:
             record_gate_refusal()
             raise _carry_gate_cleanup(error, ManagedNetworkGateStorageError('startup STOP lock unavailable')) from None
@@ -149,7 +150,7 @@ def shared_startup_ticket(parent):
 
 def open_or_initialize_windows_user_stop(*, selected_roots=(), profile_scope=None,
                                          deadline=None, cancel=None, previous_scope=None,
-                                         on_open=None, validate_profile=None):
+                                         on_open=None, validate_profile=None, review_legacy=False):
     """Product startup only: serialize first creation; never replace an owner.
 
     The durable parent anchor is written before publication. Interruption or
@@ -170,10 +171,17 @@ def open_or_initialize_windows_user_stop(*, selected_roots=(), profile_scope=Non
             if on_open is not None:
                 on_open(scope)
             validate_startup()
-            retry_lock(lambda: attach_selected_histories(scope, selected_roots))
+            retry_lock(lambda: attach_selected_histories(
+                scope, selected_roots, review_profile=profile_scope if review_legacy else None))
             if profile_scope is not None:
                 from .managed_network_stop_shared_transport import transfer_current_local_stop
                 retry_lock(lambda: transfer_current_local_stop(profile_scope.gate, scope.gate))
+            validate_startup()
+            # Recovery does not replay anything; active owners keep the fence.
+            try:
+                scope.archive_abandoned_presend_read()
+            except ManagedNetworkGateBusy:
+                pass
         return scope
 
     if previous_scope is not None:
@@ -227,7 +235,7 @@ def open_or_initialize_windows_user_stop(*, selected_roots=(), profile_scope=Non
             if state.blocked:
                 statuses.append(state.status_code)
         with ExitStack() as histories:
-            retry_lock(lambda: histories.enter_context(selected_history_guard(history)))
+            retry_lock(lambda: histories.enter_context(selected_history_guard(history, setup=True)))
             check_startup_cancel(cancel)
             stage = parent / ('.pv-stop-' + uuid4().hex)
             stage.mkdir()
@@ -269,7 +277,7 @@ def open_or_initialize_windows_user_stop(*, selected_roots=(), profile_scope=Non
         return prepare(retry_lock(shared.open_existing_windows_user_stop))
 
 
-def attach_selected_histories(scope, roots):
+def attach_selected_histories(scope, roots, *, review_profile=None):
     """Validate explicit media roots before writers open them, without mutation.
 
     Missing local gates are ordinary first-use roots. Partial/corrupt gates
@@ -290,13 +298,15 @@ def attach_selected_histories(scope, roots):
             _reject_links(database)
             _reject_links(lock)
             if not database.exists() and not lock.exists():
-                _reject_pending_history(root)
+                require_ungated_history(root)
                 continue
             if not database.is_file() or not lock.is_file():
                 raise ManagedNetworkGateStorageError('selected STOP history incomplete')
             try:
                 _check_marker(root, kind)
-                key = str(root.absolute())
+                name = str(logical_path(root.absolute()))
+                wanted = stop_history_path_key(name)
+                key = next((key for key in selected if stop_history_path_key(key) == wanted), name)
                 value = (kind, shared._file_identity_directory(root),
                          _file_identity(database), _file_identity(lock))
                 if key in selected and selected[key] != value:
@@ -305,8 +315,19 @@ def attach_selected_histories(scope, roots):
             except Exception as error:
                 raise _carry_gate_cleanup(error, ManagedNetworkGateStorageError('selected STOP ownership unavailable')) from None
         scope._startup_histories = tuple(sorted(selected.items()))
-        with selected_history_guard(scope):
+        with selected_history_guard(scope, setup=True, review_profile=review_profile):
             pass
+
+
+@_gate_storage_io('selected STOP history incomplete')
+def require_ungated_history(root):
+    """No gate is ordinary only when no trace of a wait or pending write remains."""
+    from .retry_after import _path
+    if path_entry_exists(root / _LOCAL_GATE) or path_entry_exists(root / (_LOCAL_GATE + '.lock')):
+        raise ManagedNetworkGateStorageError('selected STOP history present')
+    _reject_pending_history(root)
+    if any(path_entry_exists(_path(root / _LOCAL_GATE, shaft)) for shaft in (False, True)):
+        raise ManagedNetworkGateStorageError('selected STOP history incomplete')
 
 
 @_gate_storage_io('selected STOP history unavailable')
@@ -330,15 +351,19 @@ def _verify_selected_history(root, kind, root_id, database, database_id, lock, l
 
 
 @contextmanager
-def selected_history_guard(scope, *, transfer_stop=True):
-    """Lock selected old writers until this GET completes; never write to them."""
+def selected_history_guard(scope, *, transfer_stop=True, setup=False, review_profile=None,
+                           auth_profile=None):
+    """Lock selected old writers until this GET completes. Keep legacy DBs immutable."""
+    from .managed_network_stop_gate import RetryAfterPending, _retry_clocks
     from .managed_network_stop_history_readonly import _read_gate_immutable
+    from .retry_after import _SHAFT, retry_remaining
     from .request_policy import durable_stop_status
     from .gate_refusal_state import gate_refusal_scope, pending_refusal_check, record_gate_refusal
 
     histories = getattr(scope, '_startup_histories', ())
+    unresolved = []
     if not histories:
-        yield
+        yield unresolved
         return
     with (gate_refusal_scope(scope.gate), _report_stop_authority('shared'),
           _serial_stop_turn(), ExitStack() as locks):
@@ -354,20 +379,47 @@ def selected_history_guard(scope, *, transfer_stop=True):
                     _read_gate_immutable(database, deny_stopped=True)
                 except ManagedNetworkStopped as stopped:
                     stopped.authority = 'shared'
-                    if not transfer_stop:
-                        raise
-                    with _report_stop_authority('shared'):
-                        _trip_before_admission(scope.gate.trip, stopped)
+                    if getattr(stopped, 'gate_cleanup_errors', ()):
+                        # Never use an incomplete read to exempt an old STOP.
+                        # Ordinary admission still mirrors the known refusal
+                        # before propagating the original cleanup failure.
+                        if review_profile is not None or not transfer_stop:
+                            raise
+                    elif isinstance(scope, shared.ManagedUserNetworkStopScope):
+                        from . import managed_stop_legacy as legacy
+                        history = kind, root_id, database_id, lock_id
+                        record = legacy.evidence(scope, root, history, stopped.status_code)
+                        profile = review_profile or auth_profile
+                        if profile is not None and not legacy.reviewed(scope, profile, root, record):
+                            raise legacy.LegacyStopMigrationRequired('selected legacy STOP requires review')
+                        if legacy.resolved(scope, record):
+                            stopped = None
+                        elif auth_profile is not None:
+                            unresolved.append((root, history, record))
+                            stopped = None
+                    if stopped is not None:
+                        if not transfer_stop:
+                            raise
+                        with _report_stop_authority('shared'):
+                            _trip_before_admission(scope.gate.trip, stopped)
                 except Exception as error:
                     record_gate_refusal('shared')
                     raise _carry_gate_cleanup(error, ManagedNetworkGateStorageError(
                         'selected STOP state unavailable')) from None
+                if auth_profile is not None:
+                    from .managed_stop_legacy import require_elapsed
+                    require_elapsed(database)
+                elif not setup:
+                    with _gate_storage_io('selected Retry-After record unavailable'):
+                        left = retry_remaining(database, _SHAFT.get(), _retry_clocks(), readonly=True)
+                    if left:
+                        raise RetryAfterPending(left)
         if histories and not durable_stop_status(429):
             # Use the live gates' existing process exclusion through the old
             # history cleanup. The order remains history before live gates.
             # Even if the old byte unlocks before its close fails, a peer
             # cannot send until the terminal 429 is latched.
             with _bounded_thread_lock(), locks.pop_all():
-                yield
+                yield unresolved
         else:
-            yield
+            yield unresolved

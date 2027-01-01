@@ -180,7 +180,7 @@ class ManagedDownloadRequests:
     _counted = None       # entries in the folder after the first full pass; None until then
     _since_scan = 0
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, readonly=False):
         # Public paths and operation identities stay logical; only filesystem
         # boundaries receive the native spelling (including ownership checks).
         self.root = logical_path(root)
@@ -203,11 +203,36 @@ class ManagedDownloadRequests:
                                       ('prepare_incomplete', self.incomplete)):
                 folder_io = native_io_path(folder)
                 _safe_path(folder_io)
-                folder_io.mkdir(exist_ok=True)
+                if not readonly:
+                    folder_io.mkdir(exist_ok=True)
                 _safe_path(folder_io)
             self._lock = Lock()
         except Exception as error:
             raise _failure('managed intent root rejected', error, operation) from None
+
+    @classmethod
+    def portable_reader(cls, folder, metadata_root):
+        """Manifest entries have already passed the backup reader's identity and path checks."""
+        reader=cls.__new__(cls)
+        reader.folder=Path(folder)
+        reader.root=Path(metadata_root)
+        reader._lock=Lock()
+        return reader
+
+    def accepted_records(self, rows, operation_ids):
+        accepted = {}
+        for job in rows:
+            if job.kind != 'pixiv-illust':
+                raise ValueError('foreign job in managed download history')
+            ids = operation_ids(job.job_id)
+            if not ids: raise ValueError('managed job has no durable accepted request')
+            values = [self.load(key) for key in ids]
+            first = values[0]
+            if (first.work_id != job.target_id or first.title != job.title or
+                    any(not self.equivalent(first, item) for item in values)):
+                raise ValueError('managed job request identity mismatch')
+            accepted[job.job_id] = first
+        return accepted
 
     @staticmethod
     def equivalent(a: RemoteBookmark, b: RemoteBookmark) -> bool:
@@ -230,14 +255,15 @@ class ManagedDownloadRequests:
             try:
                 _safe_path(native_io_path(self.folder))
                 payload = self._read(self._path(operation_id))
+                from .saved_ai_metadata import read_intent_ai
+                inner = payload['record'] if payload.keys() == V2_KEYS else payload
+                flag = read_intent_ai(self, operation_id, payload, inner['remote_id'])
+                restored = RemoteBookmark(**{**inner, 'tags': tuple(inner['tags']), 'thumbnail': '', 'ai_type': flag})
                 if payload.keys() == V2_KEYS:
-                    inner = payload['record']
-                    return ManagedAuthorIntent(
-                        RemoteBookmark(**{**inner, 'tags': tuple(inner['tags']), 'thumbnail': ''}),
-                        payload['origin'], payload['update_date'],
-                        payload['expected_receipt_sha256'], payload['mode'],
-                        payload['expected_relative_receipt'])
-                return RemoteBookmark(**{**payload, 'tags': tuple(payload['tags']), 'thumbnail': ''})
+                    return ManagedAuthorIntent(restored, payload['origin'], payload['update_date'],
+                                               payload['expected_receipt_sha256'], payload['mode'],
+                                               payload['expected_relative_receipt'])
+                return restored
             except ManagedRequestError:
                 raise
             except Exception as error:
@@ -272,6 +298,11 @@ class ManagedDownloadRequests:
 
     def store(self, operation_id: str, record: RemoteBookmark | ManagedAuthorIntent) -> None:
         spec = _intent_spec(record)
+        def note_ai():
+            src = record.record if isinstance(record, ManagedAuthorIntent) else record
+            if src.ai_type is not None:
+                from .saved_ai_metadata import record_intent_ai
+                record_intent_ai(self, operation_id, spec, src.remote_id, src.ai_type)
         data = json.dumps(spec, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('ascii')
         if len(data) > LIMIT:
             raise ManagedRequestError('managed intent rejected')
@@ -284,6 +315,7 @@ class ManagedDownloadRequests:
                 if target.exists() or target.is_symlink():
                     if self._read(target) != spec:
                         raise ManagedRequestError('operation intent collision')
+                    note_ai()
                     return
                 count = self._counted
                 if count is None or self._since_scan >= RESCAN_EVERY:
@@ -312,6 +344,7 @@ class ManagedDownloadRequests:
                 self._since_scan += 1
                 operation = 'requests_fsync'
                 _fsync_dir(folder_io)
+                note_ai()
                 # Successful publication consumes only this operation's temp.
                 # Interrupted temps remain inert, never promoted or deleted on
                 # restart: there is no durable ownership proof for other files.

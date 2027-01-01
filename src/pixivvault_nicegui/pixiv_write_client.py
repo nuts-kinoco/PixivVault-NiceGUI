@@ -32,12 +32,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .bookmark_write_evidence import inspect_add_response, positive_id, successful_api_response
+from . import home_verification
 from .vault_socket_fence import SocketFence, SocketFenceError
 from .owned_https import OwnedHTTPSPool, OwnedHTTPSHandler as _OwnedHTTPSHandler, status_line_unverified
 from .pixiv_read_client import (
     API_ORIGIN, LivePixivReadClient, _NoRedirects, _JSON_HEADERS, MAX_HEADER_BYTES,
-    ApiRejected, AuthenticationMissing, CookieSourceRejected, HTTPStatusRejected,
-    InvalidPayload, ResponseRejected, TransportFailed, _identity_from_home,
+    ApiRejected, AuthenticationMissing, CookieSourceRejected, HomeVerificationPending, HTTPStatusRejected,
+    InvalidPayload, ResponseRejected, TransportFailed, _PeerRateStopped, _identity_from_home, _read_bounded_body,
 )
 
 
@@ -126,6 +127,16 @@ def _safe_id(value):
     return result if result and result[0] != '0' else None
 
 
+def _bookmark_data_id(work_kind, bookmark):
+    """Normalize a numeric novel receipt only at the detail response boundary."""
+    if type(bookmark) is not dict:
+        return None
+    value = bookmark.get('id')
+    if work_kind == 'novel' and type(value) is int:
+        return positive_id(value)
+    return _safe_id(value)
+
+
 def _validate(intent):
     if (not isinstance(intent,WriteIntent) or type(intent.operation_id) is not str
             or _OP_ID.fullmatch(intent.operation_id) is None
@@ -202,13 +213,20 @@ class WriteAccountChanged(WriteValidationError):
 
 def pixiv_failure_reason(error, default):
     """Return only fixed codes. Exceptions can contain private request details."""
+    from .acquisition_stop import is_gate_lock_contention, stop_code
     from .managed_network_stop_gate import ManagedNetworkGateStorageError, ManagedNetworkStopped
     from .managed_network_stop_transport import StaleCredentialReader
 
+    if (reason := stop_code(error)) in ('verification_pending', 'retry_pending'):
+        return reason
     if isinstance(error, ManagedNetworkStopped):
         return 'network_stopped'
+    if isinstance(error, _PeerRateStopped):
+        return 'rate_limited'
     if isinstance(error, StaleCredentialReader):
         return 'pixiv_action_account_changed'
+    if is_gate_lock_contention(error):
+        return 'network_gate_busy'
     if isinstance(error, ManagedNetworkGateStorageError):
         return 'stop_state_unavailable'
     if isinstance(error, (AuthenticationMissing, CookieSourceRejected)):
@@ -268,44 +286,11 @@ def _csrf_from_home(html):
     raise CsrfFormatChanged()
 
 
-def _write_response_body(response, owner, limit):
-    headers = response.headers
-    if sum(len(str(key)) + len(str(value)) for key, value in headers.items()) > MAX_HEADER_BYTES:
-        raise ValueError('oversized headers')
-    if headers.get('Content-Encoding', 'identity').strip().lower() not in ('', 'identity'):
-        raise ValueError('encoded response')
-    declared = headers.get('Content-Length')
-    if declared is not None and (re.fullmatch(r'[0-9]{1,12}', declared) is None
-                                 or int(declared) > limit):
-        raise ValueError('oversized response')
-    read1 = getattr(response, 'read1', None)
-    if not callable(read1):
-        read1 = getattr(getattr(response, 'fp', None), 'read1', None)
-    if callable(read1):
-        data = bytearray()
-        while True:
-            owner.check()
-            chunk = read1(min(16384, limit + 1 - len(data)))
-            owner.check()
-            if not chunk:
-                break
-            data.extend(chunk)
-            if len(data) > limit:
-                raise ValueError('oversized response')
-        data = bytes(data)
-    else:
-        # Compatibility for explicitly injected opener responses. Real urllib
-        # HTTPResponse/HTTPError bodies use read1; the owned socket deadline is
-        # also active for every real response.
-        owner.check()
-        data = response.read(limit + 1)
-        owner.check()
-    if len(data) > limit or (declared is not None and len(data) != int(declared)):
-        raise ValueError('incomplete or oversized response')
-    return data
-
-
 class _OwnedWriteTransport(OwnedHTTPSPool):
+    def __init__(self, *, admit_send=None):
+        super().__init__()
+        self._admit_send = admit_send
+
     def __call__(self, request, timeout, limit, deadline):
         from .pixiv_read_client import HTTPStatusRejected
         parsed, origin = urlsplit(request.full_url), urlsplit(API_ORIGIN)
@@ -326,6 +311,12 @@ class _OwnedWriteTransport(OwnedHTTPSPool):
                     timeout=min(timeout, MAX_MUTATION_SECONDS),
                     deadline=min(deadline, time.monotonic() + MAX_MUTATION_SECONDS),
                     host=parsed.hostname, port=parsed.port or 443) as owner:
+                def check_first_write():
+                    if not owner.send_started:
+                        home_verification.require_open()
+                        if self._admit_send is not None:
+                            self._admit_send()
+                owner._before_send = check_first_write
                 opener = build_opener(ProxyHandler({}), _NoRedirects(), _OwnedHTTPSHandler(owner))
                 try:
                     response = opener.open(request, timeout=owner.remaining())
@@ -334,9 +325,19 @@ class _OwnedWriteTransport(OwnedHTTPSPool):
                 observed_status = response.getcode()
                 owner.response(response)
                 owner.check()
-                body = _write_response_body(response, owner, limit)
+                try:
+                    body = _read_bounded_body(
+                        response, response.headers, None, limit, owner.deadline, owner,
+                        status=observed_status, expected=None if observed_status in (401, 403, 429) else 'json')
+                except HTTPStatusRejected:
+                    observed_status = 403
+                    raise
                 owner.check()
                 return WriteHTTPResponse(observed_status, body)
+        except (_PeerRateStopped, HomeVerificationPending) as error:
+            if self.revocation_unverified:
+                error.cleanup_failed = True
+            raise
         except Exception as error:
             from .managed_network_stop_gate import (
                 ManagedNetworkGateStorageError, _attach_gate_cleanup, _carry_gate_cleanup,
@@ -422,7 +423,8 @@ class PixivWriteClient:
         self._reader=reader
         self._post_admission=None
         self._response_log_root = response_log_root
-        self._owned_transport=_OwnedWriteTransport() if transport is None else None
+        self._owned_transport=_OwnedWriteTransport(
+            admit_send=self._require_process_send_open) if transport is None else None
         self._transport=transport if transport is not None else self._owned_transport
         self._lock=RLock()
         self._pending_ops=set()
@@ -434,12 +436,22 @@ class PixivWriteClient:
         self._closed=False
         self._epoch=0
 
+    def _require_process_send_open(self):
+        # The owning services register the current process-wide policy on
+        # this exact shared GET reader before creating its writer.
+        policy = self._reader._retry_policy
+        if policy is not None:
+            policy.require_new_send_open()
+        else:
+            home_verification.require_open()
+
     def _csrf_token(self, expected_account_id):
         # A single bounded GET, explicitly avoiding the reader's optional GET
         # retry policy. The shared GET-only reader is never changed or closed.
         deadline=time.monotonic()+MAX_MUTATION_SECONDS
-        from .request_policy import interactive_lane
-        with interactive_lane():homepage=self._reader._get_once('home',API_ORIGIN+'/',deadline=deadline,csrf_home=True)   # original pixiv_client.py:1756: interactive
+        from .request_policy import interactive_lane, request_scope
+        with interactive_lane(), request_scope(before_send=self._require_process_send_open):
+            homepage=self._reader._get_once('home',API_ORIGIN+'/',deadline=deadline,csrf_home=True)
         if _identity_from_home(homepage)!=expected_account_id:
             raise WriteAccountChanged()
         return _csrf_from_home(homepage)
@@ -453,8 +465,7 @@ class PixivWriteClient:
         if (type(body) is not dict or str(body.get('id')) != intent.target_id
                 or str(body.get('userId')) != intent.author_id):
             return None
-        bookmark = body.get('bookmarkData')
-        return _safe_id(bookmark.get('id')) if isinstance(bookmark, dict) else None
+        return _bookmark_data_id(intent.work_kind, body.get('bookmarkData'))
 
     def _request(self,intent,csrf,bookmark_id):
         headers=dict(_JSON_HEADERS)
@@ -482,7 +493,10 @@ class PixivWriteClient:
                                 ensure_ascii=False,separators=(',',':')).encode('utf-8')
             else:
                 headers['Content-Type']='application/x-www-form-urlencoded'
-                data=urlencode({'bookmark_id':bookmark_id}).encode()
+                # The original novel form was rejected; PixivBatchDownloader uses del and book_id.
+                values=({'bookmark_id':bookmark_id} if intent.work_kind=='illust'
+                        else {'del':1,'book_id':bookmark_id})
+                data=urlencode(values).encode()
         else:
             headers['Referer']=f'{API_ORIGIN}/users/{intent.target_id}'
             headers['Content-Type']='application/x-www-form-urlencoded'
@@ -630,7 +644,7 @@ class PixivWriteClient:
                 return None
             value=body['bookmarkData']
             if value is None:return False
-            if type(value) is not dict or _safe_id(value.get('id')) is None:
+            if _bookmark_data_id(resource, value) is None:
                 return None
             return True
 
@@ -667,6 +681,7 @@ class PixivWriteClient:
             try:
                 # Identity may itself take coordinator.lock while holding the
                 # reader identity lock. Never invert that order here.
+                self._require_process_send_open()
                 account=self._reader.require_identity()
                 if (account != intent.account_id or
                         (self._reader._cookie_user_id is not None and
@@ -723,7 +738,8 @@ class PixivWriteClient:
                     if coordinator is not None and coordinator.generation_token(self._reader) != generation:
                         raise WriteValidationError()
                     admission = self._post_admission() if self._post_admission is not None else nullcontext()
-                    with admission:
+                    from .managed_network_stop_gate import _account_tag, _stop_account
+                    with _stop_account(_account_tag(account)), admission:
                         with self._lock:
                             if self._closed or self._epoch != epoch:
                                 raise WriteValidationError()
@@ -732,6 +748,7 @@ class PixivWriteClient:
                         with (coordinator.post_fence(self._reader, generation) if coordinator is not None else nullcontext()):
                             with (getattr(self._reader, '_expiry_cancel_lock', None) or nullcontext()):
                                 self._reader._ensure_open()
+                                self._require_process_send_open()
                                 if mark_dispatch is not None:
                                     try:
                                         mark_dispatch()
@@ -746,6 +763,7 @@ class PixivWriteClient:
                                 with self._lock:
                                     if self._closed or self._epoch != epoch:
                                         raise WriteValidationError()
+                                self._require_process_send_open()
                                 deadline=time.monotonic()+MAX_MUTATION_SECONDS
                                 dispatched = True
                                 response=self._transport(request,MAX_MUTATION_SECONDS,MAX_POST_BYTES,deadline)
@@ -756,6 +774,10 @@ class PixivWriteClient:
                                 if (time.monotonic()>deadline or not isinstance(response,WriteHTTPResponse)
                                         or type(response.status) is not int):
                                     raise TimeoutError()
+            except (_PeerRateStopped, HomeVerificationPending) as error:
+                if getattr(error, 'cleanup_failed', False) or getattr(error, 'gate_cleanup_errors', ()):
+                    return self._finish(intent,target_key,'indeterminate','transport_unknown',None,epoch)
+                return self._finish(intent,target_key,'rejected',pixiv_failure_reason(error, 'rate_limited'),None,epoch)
             except HTTPStatusRejected as error:
                 if getattr(error, 'cleanup_failed', False) or getattr(error, 'gate_cleanup_errors', ()):
                     return self._finish(intent,target_key,'indeterminate','transport_unknown',None,epoch)
@@ -770,9 +792,15 @@ class PixivWriteClient:
                     'indeterminate' if dispatched else 'rejected',reason,None,epoch)
             payload=_json_packet(response.body)
             readback_allowed = False
+            empty_follow_ack = False
             if intent.action in ('follow', 'unfollow'):
                 safe_body, valid_json = _follow_response_summary(response.body)
-                readback_allowed = response.status == 200 and valid_json
+                # The legacy follow endpoints acknowledge a successful write
+                # with a literal empty JSON array. No other response shape is
+                # granted this exception, and the POST is never retried.
+                empty_follow_ack = (response.status == 200 and valid_json and
+                                    safe_body.get('type') == 'array' and safe_body.get('length') == 0)
+                readback_allowed = response.status == 200 and valid_json and not empty_follow_ack
                 logging.getLogger(__name__).warning(
                     'pixiv_follow_response action=%s http_status=%s body=%s',
                     intent.action, response.status, json.dumps(safe_body, ensure_ascii=True, sort_keys=True))
@@ -789,6 +817,8 @@ class PixivWriteClient:
                 status,reason='rejected','api_rejected'
             elif response.status in (400,401,403,404,422) and payload is not None and payload.get('error') is True:
                 status,reason='rejected','api_rejected'
+            elif empty_follow_ack:
+                status,reason='confirmed','legacy_empty_follow_ack'
             elif successful_api_response(response.status,payload):
                 if intent.action=='bookmark_add':
                     proof=inspect_add_response(response.status,payload)

@@ -35,6 +35,8 @@ class UnfollowedAuthor:
     work_id: str
     kind: str
     thumbnail: str
+    work_title: str = '無題'
+    profile_img_url: str = ''
 
 
 @dataclass(frozen=True)
@@ -165,9 +167,15 @@ def fetch_unfollowed_authors(reader, *, kinds=KINDS, visibilities=VISIBILITIES,
                     if type(name) is not str or len(name)>256 or any(ord(ch)<32 for ch in name):raise ValueError()
                     wid=identifier(row.get('id'))
                     preview=thumbnail_url(row['thumb_url']) if row.get('thumb_url') else ''
-                    item=UnfollowedAuthor(aid,name,wid,kind,preview)
                     if aid not in authors or (not authors[aid].thumbnail and preview):
-                        authors[aid]=item
+                        title = row.get('title') or '無題'
+                        if type(title) is not str:
+                            raise ValueError()
+                        try:
+                            profile = thumbnail_url(row['profile_img_url']) if row.get('profile_img_url') else ''
+                        except ValueError:
+                            profile = ''
+                        authors[aid]=UnfollowedAuthor(aid,name,wid,kind,preview,title,profile)
             check()
             return UnfollowedAuthors(account,tuple(authors.values()))
     except UnfollowedAuthorFetchError:

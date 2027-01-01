@@ -9,13 +9,26 @@ from .manual_toolbar import manual_toolbar
 from nicegui import ui
 
 from .management_dialog import focus_after_dialog, managed_dialog
-from ..ranking_source import (RankingPage, RankingQuery, RankingUnavailable,
+from ..ranking_source import (RankingPage, RankingQuery, RankingReadFailed, RankingUnavailable,
                               MODES, CONTENTS, SORTS, merge_pages, sorted_items)
 from ..premium_read import BorrowedReadUnavailable, VaultError
 from .artwork_page import PageLabel
 from .gallery import GalleryView
+from .shared_get_recovery_view import UNCERTAIN_MESSAGE
 from .ranking_card_menus import RankingCardMenus
-from .action_controls import refresh_button
+from .network_stop_message import (PROCESS_RATE_STOP_MESSAGE, is_network_stop, network_stop_message,
+                                   refusal_kind, refusal_message, stop_message)
+from .action_controls import primary_button, refresh_button, secondary_button
+
+
+_CALENDAR_MONTHS = [f'{month}月' for month in range(1, 13)]
+_CALENDAR_LOCALE = {
+    'days': [f'{day}曜日' for day in '日月火水木金土'],
+    'daysShort': list('日月火水木金土'),
+    'months': _CALENDAR_MONTHS,
+    'monthsShort': _CALENDAR_MONTHS,
+    'firstDayOfWeek': 0,
+}
 
 class _ViewServices:
     def __init__(self,parent):
@@ -130,17 +143,23 @@ class _RankingGallery(GalleryView):
         super().open(work_id,page_no)
 
 class RankingView(RankingCardMenus):
+    # PersonalRankingView shares the task and image lifecycle, but always fetches.
+    _reuse_conditions = False
     _auto_loaded=False;_auto_task=None  # first-open fetch state (see _schedule_first_load)
     _preferred=frozenset();_preferred_built=False  # 好みタグ印の集合（元 ranking_tab.py:453, 519-544）
+    _date_before_apply = ()  # A one-item tuple preserves the previous date, including the default None.
     def __init__(self,services,*,card_size='large',on_size_change=None):
         self.services=services;self.proxy=_ViewServices(services)
         self._auto_loaded=False;self._auto_task=None
         self._preferred=frozenset();self._preferred_base=frozenset();self._preferred_revision=None
         self.active=False;self.closed=False;self.busy=False;self.epoch=0;self._open_generation=0;self.page=None;self.pin=None
         self._condition_task=None;self._condition_pending=False;self._syncing_controls=False
+        self._ranking_stop_notice = None
         self._calendar_token=None;self.calendar_dialog=None;self.calendar_picker=None
         self._ranking_date = None
         self._fetched_at = None
+        self._official_pages = {}
+        self._official_scope = None
         self._image_records = {}
         self._image_reader = None
         self.client=ui.context.client
@@ -153,32 +172,39 @@ class RankingView(RankingCardMenus):
                 self.content=ui.select(CONTENTS,value='illust',label='作品種別').props(
                     'outlined dense data-testid=ranking-content').style('min-width:165px')
                 self.date_button=ui.button('今日…',icon='calendar_month',on_click=self.open_calendar).props(
-                    'flat no-caps data-testid=ranking-date-calendar aria-label=ランキングの日付を選ぶ… aria-haspopup=dialog').classes('pv-hit28').style('flex:none;min-width:max-content')
+                    'flat no-caps data-testid=ranking-date-calendar aria-label="ランキングの日付を選ぶ…" aria-haspopup=dialog').classes('pv-hit28').style('flex:none;min-width:max-content')
                 self.r18=ui.switch('R-18',value=False).props('data-testid=ranking-r18').classes('pv-filter-switch pv-focus-ring')
                 self.ai=ui.switch('AIを除外',value=False).props('data-testid=ranking-exclude-ai').classes('pv-filter-switch pv-focus-ring')
-                self.tag=ui.input('タグ検索').props('outlined dense data-testid=ranking-tag')
+                self.tag=ui.input('Pixivタグ検索', placeholder='タグを入力してEnter').props(
+                    'outlined dense data-testid=ranking-tag')
                 self.fetch_button=refresh_button(self.refresh,label='取得・更新',testid='ranking-fetch')
+                self.fetch_button.set_text('取得・更新').props('no-caps')
                 self.sort=ui.select(SORTS,value='rank',label='並び順',on_change=lambda _:self.render()).props('outlined dense data-testid=ranking-sort')
                 self._build_hide_manager()
             self.fetch_button.move(fixed)
             _, _, filter_controls = manual_toolbar(self.root, 'ranking', tuple(conditions.default_slot.children), opened=True, index=1)
             conditions.delete()
             self.notice=ui.label('条件を選び、取得してください。').props('role=status data-testid=ranking-notice')
+            self._own_controls = ui.row().classes('items-center gap-2')
+            self._clear_ranking_choice()
             self._build_hide_status()
             self.gallery=_RankingGallery(self.proxy, card_size=card_size, on_size_change=on_size_change,
                                         toolbar_host=filter_controls)
             self.gallery.owner=self
-            self.gallery.search_input.props('placeholder=取得済み一覧を検索')
             # Initial no-request state is not a successful empty response.
             self.gallery.empty.set_text('ランキングは未取得です。条件を選び「取得・更新」を押してください。')
-        for control in (self.mode,self.content,self.r18,self.ai):
+        for control in (self.mode,self.content,self.r18):
             control.on_value_change(lambda _:self.changed(refresh=True))
+        self.ai.on_value_change(lambda _:self.changed(refresh=True, force=True))
         # Original tag entry is a submit operation, unlike selecting a date,
         # category or checkbox. Do not send a request for every typed letter.
         self.tag.on_value_change(lambda _:self.changed())
         self.tag.on('keydown.enter',lambda _:self.changed(refresh=True))
         self._local_revision_task=None
-        self._local_revision_timer=ui.timer(1.0, self._sync_local_revision) if getattr(services, 'local_tag_view', None) is not None else None
+        self._local_revision_timer = (ui.timer(1.0, self._sync_local_revision)
+            if getattr(services, 'local_tag_view', None) is not None or getattr(services, '_request_retry', None) is not None
+            else None)
+        self._sync_ranking_stop()
         register_view_cleanup(self.client, self.close)
 
     def local_tags_changed(self):
@@ -186,6 +212,8 @@ class RankingView(RankingCardMenus):
         self._sync_local_revision()
 
     def _sync_local_revision(self):
+        if self.active and not self.closed:
+            self._sync_ranking_stop()
         local = getattr(self.services, 'local_tag_view', None)
         if self.closed or not self.active or local is None or not self._preferred_built:
             return
@@ -200,9 +228,11 @@ class RankingView(RankingCardMenus):
         if not self.closed and self.active and self.page is not None:
             self.gallery.refresh_hearts()
 
-    def changed(self,*,refresh=False):
+    def changed(self,*,refresh=False,force=False):
         if self.closed or self._syncing_controls:return
         self.epoch+=1
+        self._queue_selection_revision = getattr(self, '_queue_selection_revision', 0) + 1
+        self._clear_ranking_choice()
         self._condition_pending=False
         self._close_calendar()
         self._sync_date_button()
@@ -219,8 +249,9 @@ class RankingView(RankingCardMenus):
             self._syncing_controls=False
         if not supported:self.notice.set_text('このランキングでは R-18 指定を利用できません。日間・週間またはタグ検索で指定してください。')
         self._sync_result_controls()
-        if refresh and self.active:
+        if refresh and self.active and not self._ranking_stop_notice:
             self._condition_pending=True
+            self._reuse_conditions = not force
             if self._condition_task is None or self._condition_task.done():
                 self._condition_task=asyncio.create_task(self._load_changed_conditions())
     async def _load_changed_conditions(self):
@@ -236,7 +267,10 @@ class RankingView(RankingCardMenus):
                 await asyncio.sleep(.025)
                 continue
             self._condition_pending=False
-            await self.load()
+            if self._reuse_conditions:
+                await self.load(reuse_conditions=True)
+            else:
+                await self.load()
     def _sync_date_button(self):
         selected = self._ranking_date
         self.date_button.set_text(f'{selected.isoformat()}…' if selected else '今日…')
@@ -246,10 +280,11 @@ class RankingView(RankingCardMenus):
         self.calendar_dialog=self.calendar_picker=None
         if dialog is not None and not dialog.is_deleted:
             dialog.close();dialog.delete()
+        return dialog
     def _dismiss_calendar(self,token):
         if token==self._calendar_token:
-            self._close_calendar()
-            focus_after_dialog(self.client, f'#{self.date_button.html_id}')
+            dialog = self._close_calendar()
+            focus_after_dialog(self.client, f'#{self.date_button.html_id}', dialog=dialog)
     def open_calendar(self):
         if self.closed or not self.active:return
         self._close_calendar()
@@ -263,27 +298,31 @@ class RankingView(RankingCardMenus):
         with dialog,ui.card():
             ui.label('ランキングの日付を選択').classes('pv-dialog-title')
             picker=ui.date(initial.isoformat() if initial else None,mask='YYYY-MM-DD').props(
-                'data-testid=ranking-date-picker')
+                'minimal role=group aria-label=ランキングの日付を選択 data-testid=ranking-date-picker')
             self.calendar_picker=picker
+            picker.props['locale'] = _CALENDAR_LOCALE
             picker.props['navigation-min-year-month']='2007/01'
             picker.props['navigation-max-year-month']=today.strftime('%Y/%m')
             picker.props['default-year-month']=(initial or today).strftime('%Y/%m')
             picker.props[':options']=("value => {const day=String(value).replaceAll('/', '-');"
                 f"return day>='2007-01-01' && day<='{today.isoformat()}';}}")
             with ui.row().classes('items-start w-full'):
-                manual = ui.input('日付 YYYYMMDD（空欄は今日）',
-                                  value=initial.strftime('%Y%m%d') if initial else '').props(
-                    'outlined dense inputmode=numeric data-testid=ranking-date').classes('w-full')
-            with ui.row():
-                ui.button('適用', on_click=lambda: self._submit_calendar_text(token, manual)).props(
-                    'flat data-testid=ranking-date-apply').classes('pv-hit28')
-                ui.button('今日',on_click=lambda _e,t=token:self._calendar_pick(t,
-                    {'epoch':t[0],'nonce':t[1],'value':None})).props('flat data-testid=ranking-date-today')
-                ui.button('キャンセル',on_click=lambda _e,t=token:self._dismiss_calendar(t)).props(
-                    'flat data-autofocus data-testid=ranking-date-cancel').classes('pv-hit28')
+                manual = ui.input('日付 YYYY-MM-DD（空欄は今日）',
+                                  value=initial.isoformat() if initial else '').props(
+                    'outlined dense autofocus data-testid=ranking-date').classes('w-full')
+            with ui.row().classes('w-full items-center gap-2'):
+                secondary_button('今日', lambda: self._apply_calendar_date(None)
+                                 if self._calendar_is_current(token) else None,
+                                 testid='ranking-date-today')
+                ui.space()
+                secondary_button('キャンセル', lambda: self._dismiss_calendar(token),
+                                 testid='ranking-date-cancel')
+                primary_button('適用', lambda: self._submit_calendar_text(token, manual),
+                               testid='ranking-date-apply')
         manual.on('keydown.enter', lambda: self._submit_calendar_text(token, manual))
+        manual.on_value_change(lambda event: self._sync_calendar_draft(token, manual, event.value))
         pinned=json.dumps(dict(epoch=token[0],nonce=token[1]),separators=(',',':'))
-        picker.on('update:model-value',lambda event,t=token:self._calendar_pick(t,event.args),
+        picker.on('update:model-value',lambda event:self._calendar_pick(token,event.args,manual),
             js_handler=f'value => {{const opened={pinned};emit({{...opened,value}});}}')
         dialog.on('hide',lambda _e,t=token:self._dismiss_calendar(t))
         dialog.open()
@@ -296,24 +335,36 @@ class RankingView(RankingCardMenus):
     def _date_in_range(selected):
         return calendar_date(2007, 1, 1) <= selected <= calendar_date.today()
 
+    def _parse_calendar_text(self, raw):
+        raw = raw.strip()
+        if not raw:
+            return None
+        selected = calendar_date.fromisoformat(raw)
+        if raw not in (selected.isoformat(), selected.strftime('%Y%m%d')) or not self._date_in_range(selected):
+            raise ValueError
+        return selected
+
+    def _sync_calendar_draft(self, token, field, value):
+        if not self._calendar_is_current(token):
+            return
+        try:
+            selected = self._parse_calendar_text(value or '')
+        except ValueError:
+            return
+        field.props(remove='error error-message')
+        self.calendar_picker.set_value(selected.isoformat() if selected else None)
+
     def _submit_calendar_text(self, token, field):
         if not self._calendar_is_current(token):
             return
-        raw = str(field.value or '').strip()
-        selected = None
-        if raw:
-            try:
-                if len(raw) != 8 or not raw.isascii() or not raw.isdecimal():
-                    raise ValueError
-                selected = datetime.strptime(raw, '%Y%m%d').date()
-                if not self._date_in_range(selected):
-                    raise ValueError
-            except ValueError:
-                field.props('error error-message="2007年1月1日から今日までの日付を YYYYMMDD で入力してください。"')
-                return
+        try:
+            selected = self._parse_calendar_text(field.value or '')
+        except ValueError:
+            field.props('error error-message="2007年1月1日から今日までの日付を YYYY-MM-DD で入力してください。"')
+            return
         self._apply_calendar_date(selected)
 
-    def _calendar_pick(self, token, args):
+    def _calendar_pick(self, token, args, field):
         if (not self._calendar_is_current(token) or not isinstance(args, dict)
                 or args.get('epoch') != token[0] or args.get('nonce') != token[1] or 'value' not in args):
             return
@@ -328,12 +379,14 @@ class RankingView(RankingCardMenus):
                 return
             if selected.isoformat() != value or not self._date_in_range(selected):
                 return
-        self._apply_calendar_date(selected)
+        field.set_value(selected.isoformat() if selected else '')
 
     def _apply_calendar_date(self, selected):
+        if not self._date_before_apply:
+            self._date_before_apply = (self._ranking_date,)
         self._ranking_date = selected
-        self._close_calendar()
-        focus_after_dialog(self.client, f'#{self.date_button.html_id}')
+        dialog = self._close_calendar()
+        focus_after_dialog(self.client, f'#{self.date_button.html_id}', dialog=dialog)
         self.changed(refresh=True)
 
     def query(self):
@@ -344,6 +397,91 @@ class RankingView(RankingCardMenus):
         if self.page is None:return False
         try:return self.page.query==self.query()
         except ValueError:return False
+    def _sync_process_stop(self):
+        if not getattr(getattr(self.services, '_request_retry', None), '_rate_stopped', False):
+            return False
+        self.fetch_button.disable()
+        self.gallery.more_button.disable()
+        if self.page is None:
+            self.gallery.empty.set_text(PROCESS_RATE_STOP_MESSAGE)
+        else:
+            self.notice.set_text(self._retained_notice(PROCESS_RATE_STOP_MESSAGE))
+        return True
+
+    def _observe_ranking_stop(self, previous):
+        # See the exact Native/CLI owners already bound to the reader. This is
+        # observation only; never run admission, clear a stop, or make a GET.
+        scopes = tuple(getattr(self.services, '_pixiv_actions_stop_scopes', ()) or ())
+        scopes += (getattr(self.services, 'managed_network_stop', None),)
+        if previous == UNCERTAIN_MESSAGE:
+            profile = getattr(self.services, 'native_profile', None)
+            scopes += (getattr(profile, 'managed_network_stop_scope', None),
+                       getattr(profile, 'shared_network_stop_scope', None))
+            # A standalone shared reader can own the only stop record.
+            if not any(scopes):
+                reader = getattr(self.services.ranking_source, 'reader', None)
+                scopes = (getattr(getattr(reader, '_transport', None), 'scope', None),)
+        seen = set()
+        statuses = set()
+        uncertain = unreadable = busy = observed = False
+        for scope in scopes:
+            if scope is None:
+                continue
+            try:
+                gate = scope.gate
+                owner_check = getattr(scope, '_check_owner', None)
+                if callable(owner_check):
+                    owner_check()
+                if id(gate) in seen:
+                    continue
+                seen.add(id(gate))
+                state = gate.snapshot()
+                observed = True
+                if state.blocked:
+                    statuses.add(state.status_code)
+            except Exception as error:
+                if getattr(error, 'code', None) == 'shared-get-outcome-uncertain':
+                    uncertain = True
+                elif refusal_kind(error) == 'busy':
+                    busy = True
+                else:
+                    unreadable = True
+        if 403 in statuses:
+            return stop_message('network_stopped', 403), False
+        if 429 in statuses:
+            return stop_message('network_stopped', 429), False
+        if unreadable:
+            return stop_message('network_gate_unavailable'), False
+        if uncertain:
+            return previous or UNCERTAIN_MESSAGE, False
+        if previous == UNCERTAIN_MESSAGE and 401 in statuses:
+            return stop_message('network_stopped', 401), False
+        # Contention, an unrelated stop, and missing observations never prove recovery.
+        if not observed or busy or statuses:
+            return previous, busy
+        return None, False
+
+    def _remember_ranking_stop(self, message):
+        self._ranking_stop_notice = message
+        if message:
+            self._condition_pending = False
+            # Opening after an observed refusal is not permission to auto-fetch.
+            self._auto_loaded = True
+
+    def _sync_ranking_stop(self):
+        if self._sync_process_stop():
+            self.notice.set_text(self._retained_notice(PROCESS_RATE_STOP_MESSAGE))
+            return True
+        message = getattr(self, '_ranking_stop_notice', None)
+        if not message:
+            return False
+        self.fetch_button.disable()
+        self.gallery.more_button.disable()
+        self.notice.set_text(self._retained_notice(message))
+        if self.page is None:
+            self.gallery.empty.set_text(message)
+        return True
+
     def _sync_result_controls(self):
         # Keep the last successful cards on a failed request, but never offer
         # append or sorting as though those cards matched the new conditions.
@@ -352,14 +490,35 @@ class RankingView(RankingCardMenus):
         self.sort.set_enabled(matches and not self.page.query.tag)
         self.gallery.empty.set_visibility(not self.busy and not self.gallery.cards)
         self.gallery.counter.set_visibility(not self.busy or bool(self.gallery.cards))
-    def _timed_order_label(self):
+        self._sync_ranking_stop()
+    def _timed_order_label(self, fallback=''):
+        label = self.page.order_label or fallback
         fetched_at = getattr(self, '_fetched_at', None)
         if fetched_at is None:
-            return self.page.order_label
-        return f'取得時刻: {fetched_at:%H:%M} · {self.page.order_label}'
+            return label
+        return f'取得時刻: {fetched_at:%H:%M} · {label}'
 
     def _retained_notice(self,text):
         return text+(f' 前の一覧を保持しています。{self._timed_order_label()}' if self.page is not None else '')
+
+    def _restore_date_after_failure(self):
+        if self._date_before_apply:
+            (self._ranking_date,) = self._date_before_apply
+            self._date_before_apply = ()
+            self._close_calendar()
+            self._sync_date_button()
+
+    def _load_failure_notice(self, query, message, *, published):
+        if published or not self._date_before_apply:
+            return self._retained_notice(message)
+        self._restore_date_after_failure()
+        if not query.date or query.tag:
+            return self._retained_notice(message)
+        day = calendar_date.fromisoformat(query.date).isoformat()
+        retained = '（前の結果を表示中）' if self.page is not None else ''
+        detail = f' {message}' if message else ''
+        timing = f' {self._timed_order_label()}' if self.page is not None else ''
+        return f'指定日 {day} は取得できませんでした{retained}。{detail}{timing}'
 
     async def refresh(self):
         """「取得・更新」: 好みの集合を引き直してから取得する（元 _on_refresh, ranking_tab.py:1275-1277）。"""
@@ -390,11 +549,60 @@ class RankingView(RankingCardMenus):
             raise
         return pin, reader
 
-    async def load(self,*,append=False,refresh_preferences=False,own_once=False,borrow_only=False):
+    def _clear_ranking_choice(self):
+        controls = getattr(self, '_own_controls', None)
+        if controls is not None:
+            self._own_choice = None
+            controls.clear()
+            controls.set_visibility(False)
+
+    def _offer_ranking_choice(self, error, query):
+        from ..premium_read import WAIT_CODES
+        if (not error.may_use_own or (error.reason or error.code) in WAIT_CODES
+                or self._ranking_stop_notice or not hasattr(self, '_own_controls')):
+            return
+        epoch, page, source = self.epoch, self.page, self.services.ranking_source
+        reader, vault = source.reader, source.vault
+        auth_epoch = getattr(reader, '_auth_epoch', None)
+        visible_query = self.query()
+        self._own_choice = error
+
+        async def choose():
+            if (self._own_choice is not error or not self.active or self.closed or self.busy
+                    or self.epoch != epoch or self.page is not page or self.query() != visible_query
+                    or source is not self.services.ranking_source or source.reader is not reader
+                    or source.vault is not vault or getattr(reader, '_auth_epoch', None) != auth_epoch
+                    or self._sync_ranking_stop()):
+                return
+            self._clear_ranking_choice()
+            if query.date != visible_query.date:
+                self._date_before_apply = (self._ranking_date,)
+                self._ranking_date = calendar_date.fromisoformat(query.date) if query.date else None
+                self._sync_date_button()
+            await self.load(own_once=True)
+
+        with self._own_controls:
+            ui.label(error.own_note).classes('pv-subtitle')
+            ui.button('自分のアカウントで先頭から開く').on('click', choose).props(
+                'outline no-caps data-testid=ranking-own-once')
+        self._own_controls.set_visibility(True)
+
+    async def load(self,*,append=False,refresh_preferences=False,own_once=False,borrow_only=False,
+                   reuse_conditions=False):
         if not self.active or self.closed or self.busy:return
+        if self.services.ranking_source is None:
+            return
+        self._clear_ranking_choice()
         epoch=self.epoch
+        if self._ranking_stop_notice == UNCERTAIN_MESSAGE:
+            await self.reconcile_shared_get_recovery()
+            if self.closed or not self.active or self.busy or self.epoch != epoch:
+                return
+        if self._sync_ranking_stop():
+            return
         try:query=self.query()
         except ValueError:
+            self._restore_date_after_failure()
             self.notice.set_text(self._retained_notice('日付・モード・検索条件を確認してください。'))
             self._sync_result_controls();return
         if append and (self.page is None or self.page.query!=query or self.page.exhausted):return
@@ -408,38 +616,63 @@ class RankingView(RankingCardMenus):
         rebuild_preferences = refresh_preferences or not self._preferred_built
         published = False
         old_pin,old_page,old_images=self.pin,self.page,self.proxy.images
+        source = self.services.ranking_source
+        reader = getattr(source, 'reader', None)
+        auth_epoch = getattr(reader, '_auth_epoch', None)
+        vault = getattr(source, 'vault', None)
+        scope = (source, reader, vault, getattr(self.services, 'live_client', None),
+                 getattr(self.services, '_vault_images', None))
+        if (self._official_scope is None or self._official_scope[1] != auth_epoch
+                or any(a is not b for a, b in zip(scope, self._official_scope[0]))):
+            self._official_pages.clear()
+            self._official_scope = (scope, auth_epoch)
 
         def check_current():
-            if self.closed or not self.active or epoch!=self.epoch or getattr(self.services,'closing',False):
+            if (self.closed or not self.active or epoch!=self.epoch or getattr(self.services,'closing',False)
+                    or source is not self.services.ranking_source or getattr(source, 'reader', None) is not reader
+                    or getattr(reader, '_auth_epoch', None) != auth_epoch):
                 raise VaultError('stale-page')
 
         try:
-            candidate=await asyncio.to_thread(self._fetch_with_hidden,query,self.page.page+1 if append else 1,
-                read_checkpoint=check_current,
-                **({'previous':self.page} if append else {}), **({'own_once':True} if own_once else {}),
-                **({'borrow_only':True} if borrow_only else {}))
+            cached = self._official_pages.get(query) if reuse_conditions and not query.tag else None
+            if cached is None:
+                candidate=await asyncio.to_thread(self._fetch_with_hidden,query,self.page.page+1 if append else 1,
+                    read_checkpoint=check_current,
+                    **({'previous':self.page} if append else {}), **({'own_once':True} if own_once else {}),
+                    **({'borrow_only':True} if borrow_only else {}))
+            else:
+                candidate, fetched_at = cached
             if self.closed or not self.active or epoch!=self.epoch:return
+            check_current()
             require_current = getattr(self.services.ranking_source, 'require_current', None)
             if require_current is not None:
-                require_current(candidate)
-            merged=merge_pages(self.page if append else None,candidate)
+                try:
+                    require_current(candidate)
+                except VaultError:
+                    self._official_pages.pop(query, None)
+                    raise
+            merged=candidate if cached else merge_pages(self.page if append else None,candidate)
             records = {item.record.work_id: item.record for item in merged.items}
-            candidate_provider, reader = self._ranking_image_candidate(records)
+            # Restored pages can contain lazy thumbnails that were never requested.
+            candidate_provider, image_reader = self._ranking_image_candidate(records)
             if candidate_provider is not None:
                 self.pin = self.proxy.images = candidate_provider
             self.page=merged
             visible_items = self.render()
             if candidate_provider is not None and old_pin is not None:
                 old_pin.close()
-            self._image_records, self._image_reader = records, reader
+            self._image_records, self._image_reader = records, image_reader
             candidate_provider=None
             published = True
+            self._date_before_apply = ()
             # The mode change announces that R-18 cannot be selected for
             # monthly/rookie, but the async fetch used to overwrite that
             # explanation immediately. Keep the reason visible with results.
             r18_note=(' · このランキングでは R-18 指定を利用できません。日間・週間またはタグ検索で指定してください。'
                       if query.mode in ('monthly','rookie') and not query.tag else '')
-            if query.tag:
+            if cached:
+                self._fetched_at = fetched_at
+            elif query.tag:
                 self._fetched_at = None
             elif not append:
                 self._fetched_at = datetime.now()
@@ -447,6 +680,10 @@ class RankingView(RankingCardMenus):
                 previous_items = {item.record.work_id: item for item in old_page.items}
                 if any(previous_items.get(item.record.work_id) != item for item in visible_items or ()):
                     self._fetched_at = datetime.now()
+            if merged.route == 'own-once':
+                self._official_pages.pop(query, None)
+            elif not query.tag:
+                self._official_pages[query] = (merged, self._fetched_at)
             self.notice.set_text(f'{self._timed_order_label()} · {len(merged.items)} 件'
                 +(' · これ以上のページはありません' if merged.exhausted and not query.tag else '')
                 +r18_note + self._borrowed_ranking_note(merged))
@@ -458,19 +695,37 @@ class RankingView(RankingCardMenus):
                     self.gallery.refresh_hearts()
         except RankingUnavailable as error:
             if not self.closed and self.active and epoch==self.epoch:
-                self.notice.set_text(self._retained_notice(str(error)))
+                message = '' if self._date_before_apply and query.date and not query.tag and error.code is None else str(error)
+                self.notice.set_text(self._load_failure_notice(query, message, published=published))
         except Exception as error:
             if not self.closed and self.active and epoch==self.epoch:
                 from ..premium_read import unavailable_message
                 code = getattr(error, 'code', None)
-                if code == 'shared-get-outcome-uncertain':
-                    from .shared_get_recovery_view import UNCERTAIN_MESSAGE
+                display_error = error.display_refusal if isinstance(error, RankingReadFailed) else None
+                refusal = display_error if display_error is not None else error
+                kind = refusal_kind(refusal)
+                if is_network_stop(error):
+                    message = network_stop_message(error)
+                    if self.page is None:
+                        self.gallery.empty.set_text(message)
+                elif code == 'shared-get-outcome-uncertain':
                     message = UNCERTAIN_MESSAGE
+                elif isinstance(display_error, VaultError) and code == 'pixiv-network-stopped':
+                    # Borrowed transport can surface this code for a stop or an unreadable record.
+                    message = '取得できません。取得停止の状態を確認してください。'
+                elif (display_error is not None and kind) or kind == 'unknown':
+                    message = refusal_message(refusal)
                 elif isinstance(error,BorrowedReadUnavailable):
                     message = error.message()
                 else:
                     message = unavailable_message(code, reason=getattr(error, 'reason', None)) or '取得できませんでした。再試行してください。'
-                self.notice.set_text(self._retained_notice(message))
+                if (kind == 'unknown' or code == 'shared-get-outcome-uncertain'
+                        or (kind == 'stopped' and (getattr(refusal, 'status_code', None) in (403, 429)
+                                                  or code == 'pixiv-network-stopped'))):
+                    self._remember_ranking_stop(message)
+                self.notice.set_text(self._load_failure_notice(query, message, published=published))
+                if isinstance(error, BorrowedReadUnavailable) and not kind and not published:
+                    self._offer_ranking_choice(error, query)
         finally:
             if candidate_provider is not None:
                 self.pin,self.proxy.images=old_pin,old_images
@@ -480,7 +735,8 @@ class RankingView(RankingCardMenus):
             self.busy=False
             if not self.closed:
                 self.gallery.more_button.set_text('もっと見る')
-                self.fetch_button.enable();self._sync_result_controls()
+                self.fetch_button.set_enabled(not self._ranking_stop_notice)
+                self._sync_result_controls()
     def _fetch_with_hidden(self,*args,**kwargs):
         # 取得と同じ作業スレッドで、保存済みの「出さない」集合も読む（通信は取得の 1 回だけ）。
         value=self.services.ranking_source.fetch(*args,**kwargs)
@@ -554,19 +810,66 @@ class RankingView(RankingCardMenus):
                 return provider.prepare_artwork(work_id)
 
         try:artwork=await asyncio.to_thread(resolve)
-        except Exception:
-            if current():self.notice.set_text('作品のページ情報を取得できませんでした。')
+        except Exception as error:
+            if current():
+                self.notice.set_text(refusal_message(error) if refusal_kind(error) else
+                                     'ページ情報を取得できませんでした。通信状態を確認し、作品を選び直してください。')
             return
         if not current():return
+        if artwork is None or artwork.work_id != work_id:
+            self.notice.set_text('作品情報が変わりました。「取得・更新」から作品を選び直してください。')
+            return
         self.gallery.open_resolved_artwork(artwork)
+    async def reconcile_shared_get_recovery(self):
+        if self._ranking_stop_notice == UNCERTAIN_MESSAGE:
+            await self._refresh_ranking_stop(self.epoch, UNCERTAIN_MESSAGE)
+
+    async def _refresh_ranking_stop(self, epoch, previous):
+        def current():
+            return (not self.closed and self.active and self.epoch == epoch
+                    and self._ranking_stop_notice == previous)
+
+        for _ in range(20):
+            if not current():
+                return
+            message, busy = await asyncio.to_thread(self._observe_ranking_stop, previous)
+            if not current() or self._sync_process_stop():
+                return
+            if not (previous and busy):
+                break
+            await asyncio.sleep(0.25)
+        else:
+            return
+        self._remember_ranking_stop(message)
+        if previous and not message:
+            self.notice.set_text('取得停止は確認されませんでした。必要なら「取得・更新」で検索してください。')
+            if self.page is None:
+                self.gallery.empty.set_text('ランキングは未取得です。')
+            self.fetch_button.set_enabled(not self.busy)
+            self._sync_result_controls()
+        else:
+            self._sync_ranking_stop()
+        if not previous:
+            self._schedule_first_load()
+
     def set_viewer_active(self,active):self.set_active(active)
     def set_active(self,active):
+        reopening = bool(active) and not self.active and not self.closed
         if self.active!=bool(active):self.epoch+=1
         self.active=bool(active) and not self.closed;self.gallery.set_viewer_active(self.active)
         if not self.active:
+            self._clear_ranking_choice()
             self._condition_pending=False;self._close_calendar()
+            self._restore_date_after_failure()
         else:
-            self._schedule_first_load()
+            if reopening and hasattr(self, '_ranking_stop_notice') and not self._sync_process_stop():
+                try:
+                    self._stop_observation_task = asyncio.get_running_loop().create_task(
+                        self._refresh_ranking_stop(self.epoch, self._ranking_stop_notice))
+                except RuntimeError:
+                    pass
+            else:
+                self._schedule_first_load()
             self._schedule_hidden_refresh()
     def _schedule_hidden_refresh(self):
         # おすすめ側の「出さない」変更を、タブを開いたときに取り込む（保存済みの読み込みだけ）。
@@ -575,7 +878,7 @@ class RankingView(RankingCardMenus):
     def _schedule_first_load(self):
         # Original ranking_tab.on_tab_open: the first time the tab becomes
         # visible and nothing is cached, fetch once. Only with a live reader.
-        if (self._auto_loaded or self.page is not None or self.closed
+        if (self._sync_ranking_stop() or self._auto_loaded or self.page is not None or self.closed
                 or getattr(self.services,'live_client',None) is None
                 or (self._auto_task is not None and not self._auto_task.done())):return
         try:self._auto_task=asyncio.get_running_loop().create_task(self._first_load())
@@ -591,7 +894,7 @@ class RankingView(RankingCardMenus):
         # FL-A08: the readers still hold the launch Cookie after a browser
         # replacement. Do not send an automatic GET with the stale one.
         replaced=getattr(profile,'cookie_replaced_since_launch',None)
-        if callable(replaced) and replaced():return
+        if getattr(profile,'automatic_requests_deferred',False) or (callable(replaced) and replaced()):return
         if self.closed or not self.active or self.busy or self.page is not None:return
         self._auto_loaded=True
         await self.load()
@@ -599,6 +902,8 @@ class RankingView(RankingCardMenus):
     def close(self):
         if self.closed:return
         self.closed=True;self.active=False;self.epoch+=1;self._condition_pending=False
+        self._official_pages = {}
+        self._official_scope = None
         timer=getattr(self, '_local_revision_timer', None)
         if timer is not None:timer.cancel()
         self._close_calendar();self.gallery.close()

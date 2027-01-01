@@ -13,7 +13,7 @@ from threading import local
 from uuid import uuid4
 from .managed_ugoira import (
     ManagedUgoiraJobs, ManagedUgoiraError, _candidate, _gif_completion, _json,
-    _mp4_completion, MAX_INTENT_BYTES,
+    _mp4_completion, _require_job_owner_marker, MAX_INTENT_BYTES,
 )
 from .managed_downloads import _read_bounded, _safe_path, _write, _fsync_dir, _json_unique
 from .media_parity_policy import parse_ugoira_manifest
@@ -32,9 +32,15 @@ def digest(data): return hashlib.sha256(data).hexdigest()
 class PinnedUgoiraSource:
     def __init__(self, reader): self.reader=reader
     def describe(self,wid,aid):
-        identifier(wid); identifier(aid)
+        identifier(wid)
+        if aid != '':
+            identifier(aid)
         self.reader.require_identity()
-        body=self.reader.get_artwork_metadata_raw(wid,aid)
+        if aid == '':
+            body = self.reader.get_artwork_metadata_by_id(wid)
+            aid = identifier(str(body.get('userId')))
+        else:
+            body = self.reader.get_artwork_metadata_raw(wid,aid)
         if (str(body.get('id'))!=wid or str(body.get('userId'))!=aid or type(body.get('illustType')) is not int or body['illustType']!=2):
             raise ManagedUgoiraError()
         title=body.get('title'); author=body.get('userName')
@@ -47,6 +53,12 @@ class PinnedUgoiraSource:
         if type(revision) is str and revision:
             packet["update_date"] = revision
         return packet,manifest
+    def current_listing_revision(self,wid,aid):
+        revision = self.reader.get_artwork_update_revision(wid,aid,ugoira=True)
+        if revision['author_id'] != aid or revision['illustration_type'] != 2:
+            raise ManagedUgoiraError()
+        return revision['update_date']
+
     def archive(self,manifest): return self.reader.get_ugoira_archive(manifest)
     def close(self): self.reader.close()
 
@@ -56,10 +68,12 @@ class UgoiraSelection:
     saved: dict | None = field(repr=False,default=None)
 
 class PracticalUgoiraJobs(ManagedUgoiraJobs):
-    def __init__(self,root,source,*,codec_python=None):
+    retained_lookup = None
+    def __init__(self,root,source,*,codec_python=None,startup_checks=None,author_storage=None):
+        self.author_storage = author_storage
         self.source=source
         self._fetch_state=local()
-        super().__init__(root,codec_python=codec_python)
+        super().__init__(root,codec_python=codec_python,startup_checks=startup_checks)
     def _spec(self,key):
         if re.fullmatch(r'[a-f0-9]{64}',key or '') is None: raise ManagedUgoiraError()
         folder=self.requests/key
@@ -74,13 +88,17 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
         if obj['output'] not in FORMATS: raise ManagedUgoiraError()
         parse_ugoira_manifest(dict(originalSrc=f"https://i.pximg.net/img-zip-ugoira/offline/{obj['work_id']}_ugoira.zip",frames=obj['frames']),work_id=obj['work_id'])
         return obj
-    def preview(self,wid,aid,output):
+    def preview(self,wid,aid,output,*,listing_revision=None):
         if output not in FORMATS: raise ManagedUgoiraError()
         packet,_=self.source.describe(wid,aid)
+        if listing_revision and not packet.get('update_date'):
+            packet = dict(packet, update_date=listing_revision)
         saved=self.current(wid,output)
         spec=dict(version=2,**packet,output=output,predecessor=None if saved is None else saved['proof'])
+        if saved is None and self.retained_lookup is not None:
+            saved = self.retained_lookup(wid, aid, output, update_date=spec.get('update_date'))
         return UgoiraSelection(spec,saved)
-    def enqueue_selection(self,selection,operation_id,*,reuse_saved=False):
+    def enqueue_selection(self,selection,operation_id,*,reuse_saved=False,return_created=False):
         if type(selection) is not UgoiraSelection: raise ManagedUgoiraError()
         if type(operation_id) is not str or not 1<=len(operation_id)<=128 or any(ord(c)<32 for c in operation_id): raise ManagedUgoiraError()
         spec=deepcopy(selection.spec)
@@ -91,7 +109,7 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
             for job in self.jobs.snapshot():
                 if operation_id in self.jobs.operation_ids(job.job_id):
                     if job.target_id!=key: raise ManagedUgoiraError()
-                    return job
+                    return (job, False) if return_created else job
             current=self.current(spec['work_id'],spec['output'])
             if reuse_saved and current is not None:
                 previous = current['spec']
@@ -99,7 +117,8 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
                     raise ManagedUgoiraError()
                 if all(previous.get(key) == spec.get(key)
                        for key in (previous.keys() | spec.keys()) - {'predecessor'}):
-                    return self.jobs.retained_job(current['job_id'])
+                    job=self.jobs.retained_job(current['job_id'])
+                    return (job, False) if return_created and job is not None else job
             if (None if current is None else current['proof'])!=spec['predecessor']: raise ManagedUgoiraError()
             for job in self.jobs.snapshot():
                 other=self._spec(job.target_id)
@@ -116,7 +135,8 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
                     storage._publish_directory(stage,target)
                     _fsync_dir(self.requests)
             self._spec(key)
-            return self.jobs.enqueue('ugoira-'+spec['output'],key,
+            submit=self.jobs.enqueue_with_status if return_created else self.jobs.enqueue
+            return submit('ugoira-'+spec['output'],key,
                 title=f"うごイラ · {FORMATS[spec['output']]} · ID {spec['work_id']}",operation_id=operation_id)
     def _load(self,key,checkpoint=lambda:None):
         spec=self._spec(key)
@@ -127,12 +147,19 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
             packet,manifest=self.source.describe(spec['work_id'],spec['author_id'])
             keys=('work_id','author_id','title','author','frames')
             if {k:packet[k] for k in keys}!={k:spec[k] for k in keys}: raise ManagedUgoiraError()
-            if 'update_date' in spec and packet.get('update_date')!=spec['update_date']: raise ManagedUgoiraError()
+            def verified_revision(value):
+                direct = value.get('update_date')
+                if direct:
+                    return direct
+                lookup = getattr(self.source, 'current_listing_revision', None)
+                if lookup is None: raise ManagedUgoiraError()
+                return lookup(spec['work_id'],spec['author_id'])
+            if 'update_date' in spec and verified_revision(packet)!=spec['update_date']: raise ManagedUgoiraError()
             checkpoint()
             raw=self.source.archive(manifest)
             if "update_date" in spec:
                 after,_=self.source.describe(spec["work_id"],spec["author_id"])
-                if after!=packet: raise ManagedUgoiraError()
+                if after!=packet or verified_revision(after)!=spec['update_date']: raise ManagedUgoiraError()
             checkpoint()
             inspection=inspect_ugoira_archive(raw,manifest)
             with self._artifact:
@@ -149,6 +176,10 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
                 _fsync_dir(self.request_incomplete)
                 os_replace(temporary,pointer)
                 _fsync_dir(pointer.parent)
+        return self._read_stored_source(spec, pointer, checkpoint)
+
+    def _read_stored_source(self, spec, pointer, checkpoint=lambda: None):
+        """Read the sealed local source; never fetch, create or recover it."""
         proof=json.loads(_read_bounded(pointer,1024),object_pairs_hook=_json_unique)
         if set(proof)!={'folder','sha256'} or re.fullmatch(r'[a-f0-9]{32}',proof['folder']) is None: raise ManagedUgoiraError()
         folder=self.request_incomplete/proof['folder']
@@ -164,21 +195,31 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
             spec=self._spec(job.target_id)
             current=self.current(spec['work_id'],spec['output'])
             if (None if current is None else current['proof'])!=spec['predecessor']: raise ManagedUgoiraError()
-            result=super().run(job,context)
+            # Publish the verified mark only after this owner's own checks below.
+            result=self._run_generation(job,context)
             context.checkpoint()
             current=self.current(spec['work_id'],spec['output'])
             if (None if current is None else current['proof'])!=spec['predecessor']: raise ManagedUgoiraError()
+            storage_owner = getattr(self, 'author_storage', None)
+            if storage_owner is not None:
+                from dataclasses import replace
+                entry = self.entry(replace(job, state='done', result=result), _producing=True)
+                storage_owner.publish_media(job, 'ugoira', entry, context.cancel_checkpoint)
+            from .saved_media_guard import published_verified
+            published_verified(self, 'ugoira', job.job_id, result)
             return result
         finally:
             self._fetch_state.allowed=False
-    def entry(self,job):
+    def entry(self,job, *, _producing=False, checkpoint=lambda: None):
         if job.state!='done': return None
+        from .saved_media_guard import require_ugoira_generation
+        require_ugoira_generation(self, job.job_id, job.result, producing=_producing)
         spec=self._spec(job.target_id)
         allowed=getattr(self._fetch_state,'allowed',False)
         self._fetch_state.allowed=False
-        try: loaded=self._load(job.target_id)
+        try: loaded=self._load(job.target_id, checkpoint)
         finally: self._fetch_state.allowed=allowed
-        receipt=self._verified_result(job,loaded)
+        receipt=self._verified_result(job,loaded,checkpoint)
         if receipt is None or receipt!=job.result: raise ManagedUgoiraError()
         proof=dict(job_id=job.job_id,receipt=receipt,sha256=digest(_read_bounded(self.root/receipt,storage.MAX_RECEIPT_BYTES)))
         actual_output = 'gif' if receipt.startswith('gifs/') else spec['output']
@@ -187,6 +228,11 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
             packet = json.loads(_read_bounded(self.root / receipt, MAX_INTENT_BYTES), object_pairs_hook=_json_unique)
             if packet.get('version') == 4:
                 result['gif_receipt'] = packet['gif_receipt']
+        from .saved_media_guard import verification_state, UNTRACKED
+        status = require_ugoira_generation(self, job.job_id, job.result, producing=_producing)
+        verification = verification_state(self)
+        if status == UNTRACKED and verification is not None:
+            verification.admit_checked('ugoira', job.job_id, job.result)
         return result
     def _completed_jobs(self):
         # Durable accepted operation order identifies jobs after the display
@@ -197,7 +243,10 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
                 seen.add(jid);ordered.append(jid)
         for jid in reversed(ordered):
             job=self.jobs.retained_job(jid)
-            if job is not None and job.state=='done':yield job
+            if job is not None and job.state=='done':
+                from .saved_media_guard import media_status, PENDING, CORRUPT
+                if media_status(self, 'ugoira', job.job_id, generation=job.result) not in (PENDING, CORRUPT):
+                    yield job
     def current(self,wid,output):
         for job in self._completed_jobs():
             if job.state!='done': continue
@@ -209,31 +258,39 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
         if match is None or match.group(1) != _candidate(job):
             return False
         folder = self.root / 'gifs' / match.group(1)
-        receipt = _read_bounded(folder / 'receipt.json', MAX_INTENT_BYTES)
         try:
+            receipt = _read_bounded(folder / 'receipt.json', MAX_INTENT_BYTES)
             completion = _read_bounded(folder / storage.COMPLETION, 1024)
         except FileNotFoundError:
             return True
         return completion != _gif_completion(match.group(1), receipt)
-    def library(self):
+    def library(self, *, checkpoint=lambda: None, on_damaged=None):
         entries={}
         for job in self._completed_jobs():
+            checkpoint()
             if job.state!='done': continue
-            spec=self._spec(job.target_id)
-            key=(spec['work_id'],spec['output'])
-            if key not in entries:
-                try:
-                    entries[key]=self.entry(job)
-                except ManagedUgoiraError:
-                    if not self._damaged_gif_completion(job):
-                        raise
+            try:
+                spec=self._spec(job.target_id)
+                key=(spec['work_id'],spec['output'])
+                if key not in entries:
+                    entries[key]=self.entry(job, checkpoint=checkpoint)
+            except FileNotFoundError:
+                if on_damaged is None:
+                    raise
+                _require_job_owner_marker(self.root)
+                on_damaged()
+            except ManagedUgoiraError:
+                if not self._damaged_gif_completion(job):
+                    raise
+                if on_damaged is not None:
+                    on_damaged()
         distinct = {}
         for key, entry in entries.items():
             identity = (key[0], entry.get('gif_receipt', entry['proof']['receipt']))
             distinct.setdefault(identity, (key, entry))
         return tuple(entry for key, entry in sorted(distinct.values(), key=lambda pair: pair[0]))
-    def saved_work_keys(self):
-        """Count verified completion metadata without opening animation payloads."""
+    def saved_work_keys(self, *, metadata_only=False):
+        """Count completion metadata; startup summaries must never verify payloads."""
         keys, seen = set(), set()
         for job in self._completed_jobs():
             try:
@@ -241,6 +298,12 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
                 key = spec['work_id'], spec['output']
                 if key in seen:
                     continue
+                from .saved_media_guard import CORRUPT, PENDING, UNTRACKED, media_status
+                status = media_status(self, 'ugoira', job.job_id, generation=job.result)
+                if metadata_only and status in (CORRUPT, PENDING):
+                    continue
+                if status == UNTRACKED and not metadata_only:
+                    self.entry(job)
                 self._verify_count_receipt(job, spec)
             except (OSError, ValueError, TypeError):
                 # An unavailable or invalid generation affects only this work.
@@ -248,6 +311,9 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
             seen.add(key)
             keys.add((spec['author_id'], spec['work_id']))
         return keys
+
+    def saved_work_keys_metadata(self):
+        return self.saved_work_keys(metadata_only=True)
 
     def _verify_count_frames(self, path, spec, *, expected=None):
         match = re.fullmatch(r'frames/([a-f0-9]{32})/receipt[.]json', path or '')
@@ -331,6 +397,8 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
             _safe_path(folder / 'decoded_frames.zip', file=True)
 
     def playback(self,entry):
+        from .saved_media_guard import require_ugoira_generation
+        require_ugoira_generation(self, entry['job_id'], entry['proof']['receipt'])
         spec=entry['spec']
         if self.current(spec['work_id'],spec['output'])!=entry: raise ManagedUgoiraError()
         job=self.jobs.retained_job(entry['job_id'])
@@ -343,14 +411,18 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
         def add(data,delay,mime='image/png'):
             images.append(dict(src='data:'+mime+';base64,'+base64.b64encode(data).decode(),delay=delay))
         result_folder=(self.root/entry.get('gif_receipt',entry['proof']['receipt'])).parent
+        owner = getattr(self, 'author_storage', None)
+        read = owner.media_reader('ugoira', entry) if owner else _read_bounded
         if entry['actual_output']=='gif':
-            with Image.open(BytesIO(_read_bounded(result_folder/'animation.gif',MAX_ARCHIVE_BYTES))) as gif:
+            with Image.open(BytesIO(read(result_folder/'animation.gif',MAX_ARCHIVE_BYTES))) as gif:
                 for index in range(gif.n_frames):
                     gif.seek(index)
                     png=BytesIO()
                     gif.convert('RGBA').save(png,format='PNG')
                     add(png.getvalue(),gif.info.get('duration',0))
         elif output=='mp4':
+            if owner:
+                read(result_folder/'animation.mp4',MAX_ARCHIVE_BYTES)
             packet=json.loads(_read_bounded(result_folder/'receipt.json',MAX_INTENT_BYTES*2))
             data=_read_bounded(result_folder/'decoded_frames.zip',MAX_ARCHIVE_BYTES)
             with zipfile.ZipFile(BytesIO(data)) as archive:
@@ -360,7 +432,7 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
             source=self._find_source(job,inspection,lambda:None)
             folder=(self.frames.root/source.relative_receipt).parent
             for frame in inspection.frames:
-                data=_read_bounded(folder/frame.filename,storage.MAX_SINGLE_FRAME_BYTES)
+                data=read(folder/frame.filename,storage.MAX_SINGLE_FRAME_BYTES)
                 mime={'png':'image/png','webp':'image/webp'}.get(frame.filename.rsplit('.',1)[-1].lower(),'image/jpeg')
                 add(data,frame.delay_ms,mime)
         if self.current(spec['work_id'],spec['output'])!=entry: raise ManagedUgoiraError()

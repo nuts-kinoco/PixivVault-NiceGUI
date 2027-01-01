@@ -59,7 +59,7 @@ def check_tooltip(owner, phrase):
     ("uncertain", "novel_publication_unconfirmed", "保存結果"),
     ("known_success", "", ""),
 ])
-def test_actual_novel_save_and_recovery(tmp_path, monkeypatch, fault, code, phrase):
+def test_actual_novel_save_and_recovery(tmp_path, monkeypatch, fault, code, phrase, nicegui_unit_client):
     root = tmp_path / "generated-novels"
     calls = {"fetch": 0, "save": 0}
     original_fetch = FixtureNovelSource.fetch

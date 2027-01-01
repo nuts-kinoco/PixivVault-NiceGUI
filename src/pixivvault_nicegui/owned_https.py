@@ -11,6 +11,9 @@ from contextvars import ContextVar
 from functools import lru_cache
 import http.client
 import io
+from itertools import zip_longest
+from math import inf
+import re
 from select import select
 import socket
 import ssl
@@ -29,6 +32,21 @@ _context_lock = RLock()
 _trust_clock = time.monotonic
 _TRUST_REFRESH_SECONDS = 300
 _IDLE_SECONDS = 30
+_CONNECT_FALLBACK_SECONDS = 3.0
+
+
+def connect_candidates(addresses):
+    """Alternate families in resolver preference order, keeping each family's order."""
+    families = {}
+    for info in addresses:
+        families.setdefault(info[0], []).append(info)
+    pending = len(addresses)
+    for group in zip_longest(*families.values()):
+        for info in group:
+            if info is not None:
+                pending -= 1
+                # Only TCP connect is capped, and only while another address remains.
+                yield info, _CONNECT_FALLBACK_SECONDS if pending else inf
 
 
 def status_line_unverified(owner):
@@ -50,8 +68,12 @@ def _default_context(trust_epoch):
 
 class HTTPSOwner:
     """One connection lifetime with a refreshed watchdog for each attempt."""
-    def __init__(self, timeout, deadline, host, port):
+    def __init__(self, timeout, deadline, host, port, *, idle_timeout=None):
         self.timeout, self.deadline = timeout, deadline
+        self.idle_timeout = idle_timeout
+        self._idle_deadline = None
+        self._watchdog_lock = RLock()
+        self._stopped = False
         self.host, self.port = host, port
         self._http_status_observer = None
         self.status_line_status = None
@@ -69,6 +91,21 @@ class HTTPSOwner:
         self.connections, self.responses, self.sockets, self.registrations = [], [], [], []
         self.timer = None
 
+    def active_deadline(self):
+        with self._watchdog_lock:
+            if self._idle_deadline is None:
+                return self.deadline
+            return min(self.deadline, self._idle_deadline)
+
+    def note_progress(self):
+        if self.idle_timeout is None:
+            return
+        now = time.monotonic()
+        with self._watchdog_lock:
+            if self._idle_deadline is None or now >= min(self.deadline, self._idle_deadline):
+                return
+            self._idle_deadline = min(self.deadline, now + self.idle_timeout)
+
     def abort(self):
         try:
             self.fence.invalidate()
@@ -76,7 +113,7 @@ class HTTPSOwner:
             self.fence.mark_close_unverified(error)
 
     def check(self):
-        if time.monotonic() >= self.deadline:
+        if time.monotonic() >= self.active_deadline():
             self.abort()
             raise TimeoutError('HTTPS request interrupted')
         try:
@@ -86,13 +123,39 @@ class HTTPSOwner:
 
     def remaining(self):
         self.check()
-        return max(.001, min(self.timeout, self.deadline - time.monotonic()))
+        return max(.001, min(self.timeout, self.active_deadline() - time.monotonic()))
+
+    def _schedule_watchdog(self, target):
+        timer = Timer(
+            max(0, target - time.monotonic()),
+            self.abort if self.idle_timeout is None else self._watchdog_fire,
+        )
+        timer.daemon = True
+        self.timer = timer
+        timer.start()
+
+    def _watchdog_fire(self):
+        with self._watchdog_lock:
+            if self._stopped:
+                return
+            target = self.active_deadline()
+            if time.monotonic() < target:
+                self._schedule_watchdog(target)
+                return
+        self.abort()
 
     def start(self):
+        with self._watchdog_lock:
+            self._stopped = False
+            self._idle_deadline = (
+                None if self.idle_timeout is None
+                else min(self.deadline, time.monotonic() + self.idle_timeout)
+            )
+            target = self.active_deadline()
         self.check()
-        self.timer = Timer(max(0, self.deadline - time.monotonic()), self.abort)
-        self.timer.daemon = True
-        self.timer.start()
+        with self._watchdog_lock:
+            if not self._stopped:
+                self._schedule_watchdog(target)
 
     def addresses(self):
         # DNS cannot be interrupted through a socket we own. This resolver can
@@ -132,11 +195,16 @@ class HTTPSOwner:
             self.registrations.remove(registration)
 
     def stop_timer(self):
-        if self.timer is not None:
-            self.timer.cancel()
-            if self.timer.ident is not None and self.timer is not current_thread():
-                self.timer.join()
-            self.timer = None
+        while True:
+            with self._watchdog_lock:
+                self._stopped = True
+                timer = self.timer
+                self.timer = None
+            if timer is None:
+                break
+            timer.cancel()
+            if timer.ident is not None and timer is not current_thread():
+                timer.join()
         self._http_status_observer = None
 
     def prepare_idle(self):
@@ -205,6 +273,17 @@ class HTTPSOwner:
             raise TimeoutError('HTTPS request interrupted')
 
 
+class _CompleteHeaderReader:
+    def __init__(self, stream):
+        self._stream = stream
+
+    def readline(self, limit):
+        line = self._stream.readline(limit)
+        if len(line) < limit and not line.endswith(b'\r\n'):
+            raise ConnectionError('incomplete HTTPS response headers')
+        return line
+
+
 class _EarlyObservedHTTPResponse(http.client.HTTPResponse):
     """Report parsed numeric status before http.client parses headers.
 
@@ -220,6 +299,7 @@ class _EarlyObservedHTTPResponse(http.client.HTTPResponse):
         self._pixiv_stop = pixiv_stop
         self._deferred_stop = deferred_stop
         self._pending_stop = None
+        self._strict_403_framing = False
 
     def read1(self, size=-1):
         # The response file can still own the socket after http.client or
@@ -228,6 +308,53 @@ class _EarlyObservedHTTPResponse(http.client.HTTPResponse):
         if self.fp is not None:
             self._read_socket.settimeout(self._status_owner.remaining())
         return super().read1(size)
+
+    def begin(self):
+        stream = self.fp
+        try:
+            super().begin()
+        except OSError:
+            if self._strict_403_framing:
+                self._status_owner._single_work_403_headers_incomplete = True
+            raise
+        finally:
+            if self._strict_403_framing:
+                self.fp = stream
+        if self.status == 429:
+            from .retry_after import observe_retry_after
+            observe_retry_after(self.headers)
+        if (self._strict_403_framing and not self.chunked
+                and self.headers.get('Transfer-Encoding', '').strip().lower() == 'chunked'):
+            # Use the same optional whitespace as the 403 framing check.
+            self.chunked = True
+            self.chunk_left = None
+            self.length = None
+
+    def _get_chunk_left(self):
+        if self._strict_403_framing and self.chunk_left == 0:
+            if self._safe_read(2) != b'\r\n':
+                raise http.client.IncompleteRead(b'')
+            self.chunk_left = None
+        return super()._get_chunk_left()
+
+    def _read_next_chunk_size(self):
+        if not self._strict_403_framing:
+            return super()._read_next_chunk_size()
+        line = self.fp.readline(http.client._MAXLINE + 1)
+        if len(line) > http.client._MAXLINE:
+            raise http.client.LineTooLong("chunk size")
+        size = line[:-2].partition(b';')[0]
+        if not line.endswith(b'\r\n') or not re.fullmatch(rb'[0-9a-fA-F]+', size):
+            raise http.client.IncompleteRead(b'')
+        return int(size, 16)
+
+    def _read_and_discard_trailer(self):
+        if not self._strict_403_framing:
+            return super()._read_and_discard_trailer()
+        # http.client accepts EOF after a zero chunk. A 403 needs a
+        # positively complete response before clearing the deferred STOP.
+        if http.client._read_headers(self.fp)[-1] != b'\r\n':
+            raise http.client.IncompleteRead(b'')
 
     def _read_status(self):
         owner = self._status_owner
@@ -251,10 +378,18 @@ class _EarlyObservedHTTPResponse(http.client.HTTPResponse):
             owner.status_line_status = status
             try:
                 if self._pixiv_stop and status in STOP_STATUSES:
-                    deferred = status == self._deferred_stop
+                    self._strict_403_framing = (
+                        complete and status == 403 and getattr(owner, '_defer_single_work_403', False)
+                    )
+                    deferred = status == self._deferred_stop or self._strict_403_framing
                     if deferred:
                         self._pending_stop = status
-                    self._observe_stop(status, deferred=deferred)
+                    try:
+                        before_evidence = getattr(owner, '_before_stop_evidence', None)
+                        if before_evidence is not None:
+                            before_evidence(status, complete=complete)
+                    finally:
+                        self._observe_stop(status, deferred=deferred)
             finally:
                 # The caller still needs the status to translate I/O errors
                 # if persisting it interrupted the parser.
@@ -263,6 +398,8 @@ class _EarlyObservedHTTPResponse(http.client.HTTPResponse):
                     observer(status, complete=complete)
         if not complete:
             raise http.client.BadStatusLine('invalid or incomplete HTTPS status line')
+        if self._strict_403_framing:
+            self.fp = _CompleteHeaderReader(stream)
         return version, status, reason
 
     @staticmethod
@@ -306,7 +443,7 @@ class OwnedHTTPSConnection(ObservedHTTPSConnection):
             raise OSError('HTTPS destination unavailable')
         self.auto_open = 0  # One connection path; never replay a sent request.
         raw = None
-        for family, kind, protocol, unused, address in owner.addresses():
+        for (family, kind, protocol, unused, address), cap in connect_candidates(owner.addresses()):
             owner.check()
             candidate = socket.socket(family, kind, protocol)
             owner.sockets.append(candidate)
@@ -314,7 +451,7 @@ class OwnedHTTPSConnection(ObservedHTTPSConnection):
             registration.__enter__()
             owner.registrations.append(registration)
             try:
-                candidate.settimeout(owner.remaining())
+                candidate.settimeout(min(owner.remaining(), cap))
                 candidate.connect(address)
             except OSError:
                 owner.release_candidate(candidate, registration)
@@ -337,10 +474,10 @@ class OwnedHTTPSConnection(ObservedHTTPSConnection):
         before_send = self.owner._before_send
         if before_send is None:
             return super().send(data)
-        # Prepared GETs have no body. http.client supplies an assembled bytes
-        # header block, so only the checked GET needs this direct send path.
+        # Checked product requests use bounded bytes. For a checked POST
+        # the header and body can be sent in separate calls.
         if not isinstance(data, bytes):
-            raise TypeError('checked GET requires HTTP header bytes')
+            raise TypeError('checked request requires HTTP bytes')
         if self.sock is None:
             if not self.auto_open:
                 return super().send(data)
@@ -520,7 +657,7 @@ class OwnedHTTPSPool:
             self._discard_idle(idle)
 
     @contextmanager
-    def session(self, *, timeout, deadline, host, port, keep_alive=False):
+    def session(self, *, timeout, deadline, host, port, keep_alive=False, idle_timeout=None):
         with self._checkout_lock:
             owner = None
             with self._lock:
@@ -535,9 +672,12 @@ class OwnedHTTPSPool:
                 healthy = not self._closed and not self.revocation_unverified
                 if healthy:
                     if owner is None:
-                        owner = HTTPSOwner(timeout, deadline, host, port)
+                        owner = HTTPSOwner(timeout, deadline, host, port, idle_timeout=idle_timeout)
                     else:
                         owner.timeout, owner.deadline = timeout, deadline
+                        owner.idle_timeout = idle_timeout
+                        owner._idle_deadline = None
+                        owner._stopped = False
                         owner.reused_dispatch = False
                         owner.reused_disconnect = False
                         owner.response_started = False

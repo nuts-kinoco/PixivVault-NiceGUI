@@ -10,6 +10,11 @@ from collections import OrderedDict
 from concurrent.futures import Future
 from datetime import datetime
 from uuid import uuid4
+from ..crash_evidence import record_startup_phase
+from .artwork_status import DETAIL_UNCONFIRMED, RETAINED_SAVE_NOTICE
+from ..account_scope import AccountMismatch, AccountScope, observed_account
+from ..retained_save import RetainedAlreadySaved
+from ..pixiv_read_client import ArtworkDetailUnconfirmed
 from .view_lifetime import register_view_cleanup
 from ..learning_review import ReviewFilter, PAGE_SIZE, requeue_outcome, review_trace
 from ..learning_trend_layout import PreferenceCapacity, displayed_rows, layout_mode
@@ -20,12 +25,16 @@ from ..discovery_summary_fetch import fetch_summary, SummaryFetchFailed, Summary
 from nicegui import background_tasks, ui
 
 from .management_dialog import dismiss_focus_js
+from .action_controls import control_tooltip, label_compact_select, page_navigation
 
 from ..image_events import source_matches
 from ..learning import LearningState, MemoryJudgmentLedger, SaveCommand
+from ..library_media_registry import PinnedLibraryImages
 from ..services import ApplicationServices
 from ..viewer_metadata import pixiv_url
 from .learning_toast import LearningToast
+from ..acquisition_stop import stop_code
+from .network_stop_message import PROCESS_RATE_STOP_MESSAGE, stop_message
 from .image_failure import loading_image
 from .verified_image import VerifiedImage
 
@@ -34,6 +43,19 @@ from .verified_image import VerifiedImage
 EMPTY_TITLE = "表示できる候補がありません"
 EMPTY_BODY = ("作品を「見送る」「合わない」「いいね」「SuperLike」で判定していくと、\n"
               "好みの傾向を学習し、次第に精度の高いおすすめが表示されるようになります。")
+
+
+def _format_review_timestamp(value) -> str:
+    text = str(value or '').strip()
+    if not text:
+        return ''
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return text.replace('T', ' ', 1).partition('.')[0]
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone()
+    return parsed.strftime('%Y-%m-%d %H:%M:%S')
 
 
 class _ReviewSection:
@@ -69,6 +91,10 @@ class LearningView:
         self._artworks = tuple(services.artworks) if self.discovery is None else ()
         self._images = services.images
         self._discovery_pin = None
+        self._discovery_records = ()
+        self._discovery_scope = None
+        self._discovery_account = None
+        self._image_scope = None
         self._prefetch = None
         self._prefetch_pin = None
         self._shadow_image_source = None
@@ -83,6 +109,7 @@ class LearningView:
         self._initial_epoch = 0
         self._initial_task = None
         self._initial_done = False
+        self._discovery_open_requested = False
         self._managed_busy = False
         self._managed_operations = {}
         self._discovery_frames = {}
@@ -91,6 +118,7 @@ class LearningView:
         self._trend_mode = 'rail'
         self._trend_capacity = PreferenceCapacity()
         self._trend_snapshot = None
+        self._trend_save_revision = 0
         self._seed_watch_task = None
         self._tagger_rank_epoch = 0
         self._trend_visible_rows = 0
@@ -168,7 +196,7 @@ class LearningView:
         register_view_cleanup(self.client, self.close)
 
         with ui.column().classes("pv-learning pv-tone-learning pv-focus-ring w-full") as self.root:
-            if self.discovery is None:
+            if self.discovery is None and not self._offline_profile():
                 ui.label("学習（デモ）").classes("pv-library-heading pv-serif-heading")
             description = (
                 "判定はデモ専用フォルダーに保存します。Undoはこの画面での直前の判定だけが対象です。"
@@ -177,13 +205,14 @@ class LearningView:
             )
             if self.discovery is not None:
                 description = "発掘の判定は専用保存先に記録します。設定された取得元から初回候補を自動で読み込み、この画面を開いている間に候補を補充します。作品保存は明示操作で実行します。"
-            if self.discovery is None:
+            if self.discovery is None and not self._offline_profile():
                 ui.label(description).classes("pv-subtitle")
             stage_start = len(self.root.default_slot.children)
-            if self.discovery is not None:
+            if self.discovery is not None or self._offline_profile():
                 with ui.column().classes('pv-learning-intro w-full gap-1'):
                     ui.label('学習').classes('pv-library-heading pv-serif-heading')
-                    ui.label('判定は保存され、次に出す候補の並べ替えに反映されます。').classes('pv-subtitle')
+                    if self.discovery is not None:
+                        ui.label('判定は保存され、次に出す候補の並べ替えに反映されます。').classes('pv-subtitle')
             with ui.element('div').classes('pv-learning-candidate-heading w-full relative') as self.candidate_header:
                 with ui.row().classes('pv-learning-title-row w-full items-center no-wrap gap-2'):
                     self.title = ui.label().classes("pv-library-heading pv-serif-heading pv-learning-work-title")
@@ -205,7 +234,7 @@ class LearningView:
                 self.candidate_tags = ui.label().classes('pv-subtitle pv-learning-meta').props('data-testid=learning-candidate-tags')
                 with ui.card().classes('pv-learning-summary-board').props(
                         'role=region aria-label=作品の概要 data-testid=learning-summary-board').style(
-                        'position:absolute;right:0;top:34px;z-index:25;'
+                        'margin-top:4px;'
                         'width:min(276px,calc(100vw - 32px));max-width:calc(100vw - 32px);'
                         'background:var(--pv-raised);border:1px solid var(--pv-border);'
                         'overflow:hidden;box-sizing:border-box;padding:10px;gap:4px;') as self.summary_board:
@@ -228,6 +257,8 @@ class LearningView:
                             self.summary_next=ui.button(icon='chevron_right',
                                 on_click=lambda:self.step_summary(1)).props(
                                 'flat dense round aria-label=次の頁 data-testid=learning-summary-next')
+                            control_tooltip(self.summary_prev, '前の頁')
+                            control_tooltip(self.summary_next, '次の頁')
                 self.summary_board.set_visibility(False)
                 self.summary_pager.set_visibility(False)
             # 探索枠から出た候補にだけ添える小さなピル（元 discovery_tab.py:2918-2926）。確実枠・枠なし・画像失敗では出さない。
@@ -269,7 +300,7 @@ class LearningView:
                     self.tagger_settings_button=ui.button('設定を開く', on_click=on_open_preferences).props('flat dense data-testid=learning-tagger-settings')
                     self.tagger_settings_button.set_enabled(on_open_preferences is not None)
             self.empty_card.set_visibility(False)
-            with ui.row().classes("pv-learning-judgment-controls items-center gap-2") as self.judgment_controls:
+            with ui.row().classes("pv-learning-judgment-controls w-full items-center justify-center gap-2") as self.judgment_controls:
                 self.buttons = {}
                 arrow_keys = {
                     'arrowleft': ('ArrowLeft', '←'), 'arrowdown': ('ArrowDown', '↓'),
@@ -293,7 +324,8 @@ class LearningView:
                     "data-testid=learning-superlike-used")
             self.superlike_used_label.set_visibility(False)
             with ui.row().classes("pv-learning-secondary-actions items-center gap-2"):
-                self.undo_button = ui.button("ひとつ戻す（Undo）", color=None).props("flat dense no-caps").classes("pv-undo")
+                self.undo_button = ui.button("取り消す", icon='undo', color=None).props("flat dense no-caps").classes("pv-undo")
+                self.undo_button.tooltip('直前の判定を取り消す（Ctrl+Z）')
                 self.undo_button.on("click", self._on_undo, js_handler=self._click_js('block-open'))
                 self.retry_button = ui.button("画像を再読込", on_click=self.request_image).props("flat dense no-caps")
                 self.save_retry_button = ui.button("保存を再試行", on_click=self.retry_save).props("flat dense no-caps")
@@ -369,13 +401,17 @@ class LearningView:
         with self.root, ui.column().classes('w-full gap-3').props('data-testid=learning-review-dialog') as self.review_panel:
             self.review_dialog = _ReviewSection(self, self.review_panel)
             with ui.card().classes('w-full'):
-                ui.label('学習の振り返り').classes('pv-view-title')
-                ui.label(('専用発掘保存先' if self.discovery is not None else 'デモ専用保存先') + 'の判定です。取消した作品は学習候補へ戻り、元に戻す操作はこの画面を閉じるまで有効です。').classes('pv-subtitle')
+                ui.label('学習の振り返り').classes('pv-view-title pv-section-heading')
+                if self._offline_profile():
+                    ui.label('振り返る判定はありません。').classes('pv-subtitle')
+                else:
+                    ui.label(('専用発掘保存先' if self.discovery is not None else 'デモ専用保存先') + 'の判定です。取消した作品は学習候補へ戻り、元に戻す操作はこの画面を閉じるまで有効です。').classes('pv-subtitle')
                 with ui.row().classes('w-full'):
                     self.review_text = ui.input('タイトル・タグで検索', on_change=lambda _: self._review_filter_changed()).props('outlined dense data-testid=learning-review-query')
                     self.review_period = ui.select({'today':'今日','7d':'直近7日','30d':'直近30日','all':'すべて','session':'この学習セッション'},value='all',on_change=lambda _:self._review_filter_changed()).props('outlined dense data-testid=learning-review-period')
+                    label_compact_select(self.review_period, '学習の振り返り期間')
                 self.review_status = ui.label().props('role=status data-testid=learning-review-status')
-                self.review_columns, self.review_bodies = {}, {}
+                self.review_columns, self.review_bodies, self.review_pagers = {}, {}, {}
                 with ui.row().classes('w-full items-start no-wrap') as self.review_content:
                     for positive, label in ((True, '好意側（いいね／SuperLike）'), (False, '否定側（見送る／合わない）')):
                         with ui.column().classes('flex-1 min-w-0').style('max-height:calc(100dvh - 240px);overflow-y:auto').props('data-testid=learning-review-positive' if positive else 'data-testid=learning-review-negative') as column:
@@ -388,6 +424,10 @@ class LearningView:
                                 else:
                                     self.review_hate = ui.checkbox('合わないだけ',on_change=lambda _:self._review_column_filter_changed(False))
                             self.review_bodies[positive] = ui.column().classes('w-full gap-1 shrink-0')
+                            self.review_pagers[positive] = page_navigation(
+                                1, 0, lambda selected, positive=positive: self._review_page(
+                                    positive, selected - 1 - self._review_pages[positive]),
+                                hide_single=True, testid=f'learning-review-pager-{positive}', return_handle=True)
         self.review_panel.set_visibility(False)
         self._review_timer = ui.timer(1.0, self._poll_review_jobs)
         self._local_trend_revision = None
@@ -630,7 +670,7 @@ class LearningView:
             f'data-generation={self.state.generation} data-summary-epoch={self._summary_epoch}')
         self.summary_button.props(f"aria-expanded={'true' if opened else 'false'}")
         self.summary_button.set_enabled(
-            self.active and not self.state.closed and not self.services.closing
+            self._discovery_scope_current(self._discovery_scope)
             and self._storage_ready and not self._storage_busy and not self.state.saving
             and (state in ('ready', 'failed') or (state == 'unavailable' and live)))
         tooltips = {'ready':'概要を閉じる' if opened else '作品の概要を開く',
@@ -659,8 +699,8 @@ class LearningView:
                 'generation': self.state.generation, 'summary_epoch': self._summary_epoch}
 
     def _summary_click_current(self, payload):
-        return (self.discovery is not None and self.active and not self.state.closed
-                and not self.services.closing and not self.state.saving
+        return (self.discovery is not None and self._discovery_scope_current(self._discovery_scope)
+                and not self.state.saving
                 and not self._storage_busy and self._storage_ready
                 and isinstance(payload, dict) and
                 type(payload.get('generation')) is int and
@@ -687,8 +727,10 @@ class LearningView:
         self._summary_retrying = True
         self._summary_buttons()
         try:
-            from ..request_policy import interactive
-            raw = await asyncio.to_thread(interactive(fetch_summary), reader, *key)   # original discovery_tab.py:3928: interactive
+            from ..request_policy import interactive, read_operation_owner
+            with read_operation_owner(lambda: self._summary_click_current(payload)
+                    and getattr(self.discovery, 'reader', None) is reader):
+                raw = await asyncio.to_thread(interactive(fetch_summary), reader, *key)   # original discovery_tab.py:3928: interactive
             if not self._summary_click_current(payload):
                 return False
             self._summary_fetched[key] = raw
@@ -850,26 +892,34 @@ class LearningView:
         self._summary_page=max(0,min(self._summary_page,len(self._summary_pages)-1))
         lines=self._summary_pages[self._summary_page]
         self._summary_page_text='\n'.join(''.join(run.text for run in line) for line in lines)
-        self.summary_body.clear()
-        with self.summary_body:
-            with ui.row().classes('w-full items-start flex-nowrap gap-3'):
-                for col in range(self._summary_cols):
-                    with ui.column().classes('min-w-0 flex-1 gap-0'):
-                        for line in lines[col*self._summary_rows:(col+1)*self._summary_rows]:
-                            with ui.row().classes('w-full gap-0 items-start flex-nowrap').style(
-                                    'height:17px;overflow:hidden;'):
-                                if not line:
-                                    ui.label(' ').style('font-size:11.5px;line-height:17px')
-                                for run in line:
-                                    if run.url:
-                                        link = ui.link(run.text + (' ↗' if run.external else ''),
-                                            run.url, new_tab=True).classes('min-w-0').style(
+        render_key = (
+            self._summary_page, len(self._summary_pages), self._summary_cols,
+            self._summary_rows, self._summary_width, self._summary_height,
+            self._summary_page_text,
+        )
+        has_children = bool(getattr(getattr(self.summary_body, 'default_slot', None), 'children', ()))
+        if not (has_children and getattr(self, '_summary_render_key', None) == render_key):
+            self.summary_body.clear()
+            with self.summary_body:
+                with ui.row().classes('w-full items-start flex-nowrap gap-3'):
+                    for col in range(self._summary_cols):
+                        with ui.column().classes('min-w-0 flex-1 gap-0'):
+                            for line in lines[col*self._summary_rows:(col+1)*self._summary_rows]:
+                                with ui.row().classes('w-full gap-0 items-start flex-nowrap').style(
+                                        'height:17px;overflow:hidden;'):
+                                    if not line:
+                                        ui.label(' ').style('font-size:11.5px;line-height:17px')
+                                    for run in line:
+                                        if run.url:
+                                            link = ui.link(run.text + (' ↗' if run.external else ''),
+                                                run.url, new_tab=True).classes('min-w-0').style(
+                                                    'font-size:11.5px;line-height:17px;white-space:pre;')
+                                            link.props('rel=noopener noreferrer')
+                                            link.tooltip(run.url)
+                                        else:
+                                            ui.label(run.text).classes('min-w-0').style(
                                                 'font-size:11.5px;line-height:17px;white-space:pre;')
-                                        link.props('rel=noopener noreferrer')
-                                        link.tooltip(run.url)
-                                    else:
-                                        ui.label(run.text).classes('min-w-0').style(
-                                            'font-size:11.5px;line-height:17px;white-space:pre;')
+            self._summary_render_key = render_key
         total=len(self._summary_pages)
         self.summary_pager.set_visibility(total>1)
         self.summary_prev.set_visibility(total>1)
@@ -1028,16 +1078,27 @@ class LearningView:
                 self.close()
             elif self.state.complete_save(command):
                 saved_state = self.state
-                saved_generation = self.state.generation
+                self._trend_save_revision += 1
+                trend_revision = self._trend_save_revision
                 self._count_superlike(command.judgment.choice, undo=command.undo)
                 # Publish the committed next card before any background ranking.
                 self.refresh()
+                saved_generation = self.state.generation
                 if command.undo:
                     self.toast.hide()
                 else:
                     self._show_judgment_toast(command.judgment.choice, command)
                 if self.discovery is not None:
                     if not command.undo:self._set_trend_open(False)
+                    try:
+                        trend = await self.discovery.trend_snapshot()
+                        if (not self.state.closed and self.state is saved_state
+                                and self._trend_save_revision == trend_revision):
+                            self._render_trend(trend)
+                    except Exception:
+                        if (not self.state.closed and self.state is saved_state
+                                and self._trend_save_revision == trend_revision):
+                            self.trend_label.set_text('判定は保存済みです。傾向を読み込めませんでした。')
                     try:
                         # Keep the newly visible head and Undo prefix stable. Only
                         # rerank unseen tail against the committed preference counts.
@@ -1055,13 +1116,12 @@ class LearningView:
                         self._notice='判定は保存済みです。候補の並び替えを更新できませんでした。'
                 if self.state is not saved_state or self.state.generation != saved_generation or self._storage_busy:
                     return
-                self.refresh()
-                if self.discovery is not None:
-                    try:
-                        trend=await self.discovery.trend_snapshot()
-                        if not self.state.closed:self._render_trend(trend)
-                    except Exception:
-                        if not self.state.closed:self.trend_label.set_text('判定は保存済みです。傾向を読み込めませんでした。')
+                self._update_frame_badge()
+                if self.state.current_artwork is None and self._notice:
+                    self.status.set_text(self._resting_message() if self._empty_state_shown() else self._notice)
+                elif self.state.ready and not self.state.saving and self._notice:
+                    self.status.set_text(self._resting_message())
+                self.refresh_prefetch()
 
     def reset_superlike_count(self) -> None:
         """学習状況のリセット後は回数も0に戻す（元 discovery_tab.py:5669 §3-3-7）。"""
@@ -1200,17 +1260,16 @@ class LearningView:
             if self.discovery is not None:
                 self._artworks = tuple(self.discovery.artworks)
                 self._discovery_frames = dict(self.discovery.frames)
+                local = getattr(self.discovery, 'local_tag_view', None)
+                initial_local_revision = local.revision() if local is not None else None
                 self._summary_descriptions, records, trend = await self.discovery.restore_display_snapshot()
                 self._discovery_image_ids = frozenset(r.work_id for r in records)
-                if records and not self.state.closed and not self.services.closing:
-                    pin = self.services.acquire_ranking_images(records)
-                    self._stop_prefetch(close=True)
-                    old = self._discovery_pin
-                    self._discovery_pin = self._images = pin
-                    if old is not None: old.close()
+                self._replace_discovery_media(records)
                 if not self.state.closed:
                     self._render_trend(trend)
-                    self.watch_local_seeds()
+                    if initial_local_revision is not None:
+                        self._local_trend_revision = initial_local_revision
+                    self.watch_local_seeds(refresh_if_idle=False)
         except Exception:
             if snapshot is not None:
                 self.storage.release_session(snapshot.session_id)
@@ -1271,9 +1330,13 @@ class LearningView:
         self._render_review()
         self._start_initial_load()
 
-    def set_active(self, active: bool) -> None:
+    def set_active(self, active: bool, *, discovery_requested=True) -> None:
         was_active = self.active
         self.active = bool(active) and not self.state.closed
+        self._discovery_open_requested = self.active and discovery_requested
+        if (self._discovery_open_requested and self.discovery is not None
+                and not getattr(self, '_initial_done', False)):
+            record_startup_phase('learning_requested')
         self.root.props(f"data-active={'true' if self.active else 'false'}")
         self.root.set_visibility(self.active)
         if not self.active:
@@ -1285,21 +1348,30 @@ class LearningView:
             self.close_summary()
             self._summary_epoch += 1
             self._summary_retrying = False
-            self._stop_prefetch()
-            self._stop_candidate_refill()
-            self._stop_initial_load()
+            if self.discovery is not None:
+                self._retire_discovery_open(keep_picture=self.state.ready and not self.state.saving
+                                            and self._storage_ready and not self._storage_busy)
+            else:
+                self._stop_prefetch()
+                self._stop_candidate_refill()
+                self._stop_initial_load()
         elif not was_active and self._refill.armed:
             self._refill.resume(self._refill_clock())
         if not self.active and self._review_open:
             self.review_dialog.close()
         if not self.active and self.discovery is not None and self._settings_open:
             self._close_settings()
-        self._update_buttons()
-        self._summary_buttons()
+        reuse_picture = False
+        if self.active and not was_active and self.discovery is not None and self._image_url:
+            reuse_picture = self._can_resume_picture()
+            if not reuse_picture:
+                self._hide_discovery_image()
+                self._release_refill_pins(close=True)
         if self.active and self.discovery is not None:
-            self.request_image()
+            self.refresh(reuse_picture=reuse_picture)
             self._start_initial_load()
-            self._kick_candidate_refill()
+        else:
+            self._update_buttons()
         if self.active and self.client.has_socket_connection:
             self.client.run_javascript(
                 f"""requestAnimationFrame(() => {{
@@ -1307,13 +1379,14 @@ class LearningView:
                     if (node?.isConnected && node.getAttribute('data-active') === 'true' &&
                         node.getClientRects().length &&
                         !node.closest('[inert], [aria-hidden="true"]'))
-                        node.focus({{preventScroll:true}});
+                        node.focus({{preventScroll:true, focusVisible:false}});
                 }})"""
             )
             self.client.run_javascript(
                 f"""requestAnimationFrame(() => {{
                   const root=document.getElementById('{self.root.html_id}');
-                  if (!root || root.__pvSummaryResize) return;
+                  if (!root) return;
+                  if (root.__pvSummaryResize) {{ root.__pvSummaryResize(); return; }}
                   const resize=() => {{
                     if (!root.isConnected) {{
                       window.removeEventListener('resize',resize);
@@ -1330,7 +1403,7 @@ class LearningView:
                         const layoutTop=layout.getBoundingClientRect().top-rect.top+root.scrollTop;
                         const stageHeight=Math.max(0,Math.floor(root.clientHeight-layoutTop));
                         const stage=stageHeight+'px';
-                        if (layout.style.getPropertyValue('--pv-learning-stage-height')!==stage)
+                        if (stageHeight > 0 && layout.style.getPropertyValue('--pv-learning-stage-height')!==stage)
                           layout.style.setProperty('--pv-learning-stage-height',stage);
                         const heading=layout.querySelector('.pv-learning-trend-heading');
                         const side=layout.querySelector('.pv-trend-side');
@@ -1363,9 +1436,13 @@ class LearningView:
                       }}
                       const image=root.querySelector('.pv-view-art img[data-pv-displayed="true"]');
                       const aspect=image?.naturalWidth && image?.naturalHeight ? image.naturalWidth/image.naturalHeight : 1;
-                      root.dispatchEvent(new CustomEvent('trend-measure', {{detail: {{
-                        width:rect.width,height:rect.height,viewport:available,aspect
-                      }}}}));
+                      const measureKey=[rect.width,rect.height,available,aspect,layout?.dataset.mode || ''].join(',');
+                      if (root.__pvLastTrendMeasure !== measureKey) {{
+                        root.__pvLastTrendMeasure=measureKey;
+                        root.dispatchEvent(new CustomEvent('trend-measure', {{detail: {{
+                          width:rect.width,height:rect.height,viewport:available,aspect
+                        }}}}));
+                      }}
                     }}
                   }};
                   root.__pvSummaryResize=resize;
@@ -1376,7 +1453,7 @@ class LearningView:
                   if (viewport) observer.observe(viewport);
                   const stage=root.querySelector('.pv-trend-layout');
                   const stageObserver=new MutationObserver(resize);
-                  if (stage) stageObserver.observe(stage,{{attributes:true,attributeFilter:['data-stage']}});
+                  if (stage) stageObserver.observe(stage,{{attributes:true,attributeFilter:['data-stage','data-mode']}});
                   resize();
                   root.addEventListener('summary-dispose',()=>{{
                     window.removeEventListener('resize',resize);
@@ -1486,10 +1563,27 @@ class LearningView:
                     'flat dense no-caps data-testid=learning-candidate-retry')
         self.candidate_status_stage.set_visibility(False)
 
+    @property
+    def _rate_stopped(self):
+        return getattr(self.services, 'process_rate_stopped', False) is True
+
+    @property
+    def _stop_notice(self):
+        if self._rate_stopped:
+            return PROCESS_RATE_STOP_MESSAGE
+        return getattr(self, '_discovery_stop', '')
+
+    def _remember_stop(self, error):
+        code = stop_code(error)
+        if code:
+            self._discovery_stop = stop_message(code, getattr(error, 'status_code', None))
+
     def _render_candidate_status(self) -> None:
         policy = self._refill
         judged = self._judged_before_session + self.state.index
-        failed = policy.last_failed
+        rate_stop = self._rate_stopped
+        stop_notice = self._stop_notice
+        failed = policy.last_failed or bool(stop_notice)
         no_candidate = self._empty_state_shown()
         show_status = no_candidate and (failed or judged > 0 or bool(self.state.artworks))
         self.empty_card.set_visibility(no_candidate and not show_status)
@@ -1500,14 +1594,14 @@ class LearningView:
         for element in (self.candidate_header, self.progress, self.judgment_controls, self.judgment_help,
                         self.retry_button, self.bookmark_button, self.managed_button):
             element.set_visibility(not no_candidate)
-        self.fetch_button.set_visibility(not show_status and (policy.gave_up or policy.last_failed))
+        self.fetch_button.set_visibility(not rate_stop and not show_status and (policy.gave_up or policy.last_failed))
         self.refill_status.set_visibility(not show_status)
         if not show_status:
             self.candidate_status_retry.set_visibility(False)
             return
 
         # 元 discovery_tab.py:4381-4488 と discovery_display_state.py:71-88。
-        stopped = policy.gave_up
+        stopped = policy.gave_up or bool(stop_notice)
         if failed:
             title = '候補を取りにいけませんでした'
             body = '通信に失敗しました。30秒ごとにもう一度試しています。'
@@ -1515,15 +1609,20 @@ class LearningView:
             title = 'しばらく新しい候補が見つかりませんでした' if stopped else '次の候補を探しています'
             body = 'いま出せる候補はすべて判定しました。新しい候補が見つかると続きから始まります。'
         self.candidate_status_title.set_text(title)
-        self.candidate_status_body.set_text('自動での再取得は止まっています。' if stopped else body)
+        self.candidate_status_body.set_text(stop_notice or (
+            '自動での再取得は止まっています。' if stopped else body))
         self.candidate_status_judged.set_text(f'これまでの判定: {judged}枚')
         self.candidate_status_spinner.set_visibility(not stopped)
         self.candidate_status_icon.props('name=cloud_off' if failed else 'name=search_off')
         self.candidate_status_icon.set_visibility(stopped)
-        self.candidate_status_retry.set_visibility(failed or stopped)
+        self.candidate_status_retry.set_visibility(not rate_stop and (failed or stopped))
         self.candidate_status_retry.set_enabled(self.fetch_button.enabled and not policy.running)
 
-    def refresh(self) -> None:
+    def _offline_profile(self) -> bool:
+        return self.discovery is None and (getattr(self.services, 'profile_root', None) is not None
+                                           or getattr(self.services, 'native_profile', None) is not None)
+
+    def refresh(self, *, reuse_picture=False) -> None:
         item = self.state.current_artwork
         self._summary_sync()
         if self.discovery is not None:
@@ -1531,7 +1630,8 @@ class LearningView:
             self._sync_pixiv_link(item)
             self._render_candidate_status()
         self.title.props['title'] = item.title if item else None
-        self.title.set_text(item.title if item else ("現在の候補がありません" if self._refill.armed else "初回候補を読み込んでいます") if self.discovery is not None else "判定が完了しました")
+        self.title.set_text(item.title if item else ("現在の候補がありません" if self._refill.armed else
+                            self._initial_discovery_title()) if self.discovery is not None else "判定が完了しました")
         for label, text in ((self.candidate_author, item.author if item else ''),
                             (self.candidate_tags, '・'.join(item.tags[:4]) if item else '')):
             label.set_text(text or '')
@@ -1539,10 +1639,14 @@ class LearningView:
             label.set_visibility(bool(text))
         self.progress.set_text(f"{self._baseline_count + self.state.index} / {len(self._artworks)} 件判定済み")
         if item is None:
+            if self.discovery is not None and self._image_url:
+                self._hide_discovery_image()
+                self._release_refill_pins()
             self._image_token = None
             self._image_url = ""
             self.picture.set_visibility(False)
-            message = (("現在の候補が尽きました。" if self._refill.armed else "設定された取得元から初回候補を読み込みます。") if self.discovery is not None else "すべての判定が完了しました。")
+            message = (("現在の候補が尽きました。" if self._refill.armed else self._initial_discovery_notice())
+                       if self.discovery is not None else "すべての判定が完了しました。")
             if self.state.can_undo:
                 message += "Undo で戻せます。"
             if self._empty_state_shown():
@@ -1550,10 +1654,21 @@ class LearningView:
             else:
                 self.status.set_text(self._notice or message)
         else:
-            self.picture.set_visibility(True)
-            self.request_image()
+            allowed = self.discovery is None or self._current_discovery_open() is not None
+            self.picture.set_visibility(allowed)
+            if not allowed:
+                self._hide_discovery_image()
+                self.status.set_text(self._initial_discovery_notice())
+            elif not reuse_picture:
+                self.request_image()
         self._update_buttons()
         self._kick_candidate_refill()
+        if self._offline_profile():
+            self.empty_card.set_visibility(True)
+            self.candidate_header.set_visibility(False)
+            self.progress.set_visibility(False)
+            self.judgment_controls.set_visibility(False)
+            self.status.set_text('')
 
     def _stop_prefetch(self,*,close=False):
         if self._prefetch is not None:
@@ -1569,7 +1684,8 @@ class LearningView:
     def _start_prefetch(self):
         preferences=getattr(self.services,'preferences',None)
         pin=self._discovery_pin
-        if (self.discovery is None or preferences is None or pin is None
+        if (self.discovery is None or preferences is None or pin is None or self._stop_notice
+                or not self._discovery_scope_current(self._discovery_scope)
                 or getattr(self.services.images,'shared_cache',None) is None
                 or not self.active or self.state.closed or self.services.closing):return
         if self._prefetch is None or self._prefetch_pin is not pin:
@@ -1586,11 +1702,17 @@ class LearningView:
         if self._prefetch_task is None or self._prefetch_task.done():
             worker=self._prefetch
             async def run_prefetch():
-                try:await worker.run()
-                except Exception:
-                    # Prefetch failure never substitutes for the current image's
-                    # own decode/retry state, and never starts an automatic retry.
-                    return
+                try:
+                    await worker.run()
+                    stop = worker.terminal_stop
+                    if self._prefetch is worker and self.active and not self.state.closed and stop:
+                        self._discovery_stop = stop_message(stop.status, stop.stop_status)
+                        self._render_refill_status()
+                except Exception as error:
+                    if self._prefetch is worker and self.active and not self.state.closed:
+                        self._remember_stop(error)
+                        if self._stop_notice:
+                            self._render_refill_status()
                 finally:
                     if self._prefetch is not None and self._prefetch is not worker:
                         self._prefetch_task=None
@@ -1605,20 +1727,41 @@ class LearningView:
             self.request_image()  # browser decode is still required before judging
 
     def request_image(self) -> None:
-        if self.discovery is not None and not self.active: return
+        scope = None
+        if self.discovery is not None:
+            scope = self._current_discovery_open()
+            if scope is None:
+                self._hide_discovery_image()
+                return
         item = self.state.current_artwork
         if item is None or self.state.closed or self.services.closing or self.state.saving or not self._storage_ready or self._storage_busy:
             return
+        if scope is not None and self._discovery_pin is None:
+            self._replace_discovery_media(self._discovery_records)
+            if self._discovery_pin is None:
+                self._hide_discovery_image()
+                return
         self._image_token = self.state.begin_load()
+        self._image_scope = scope
         self._shadow_image_source = self._discovery_pin
         self._release_refill_pins()
-        self._image_url = (self._images.url(item.work_id, 0, "view")
-                           + f"#learning-{self._image_token.generation}")
+        try:
+            self._image_url = (self._images.url(item.work_id, 0, "view")
+                               + f"#learning-{self._image_token.generation}")
+        except (ValueError, RuntimeError):
+            if scope is None or self._discovery_scope_current(scope):
+                raise
+            self._hide_discovery_image()
+            return
         self.picture.set_source(self._image_url)
+        if scope is not None:
+            self.picture.set_visibility(True)
         self.status.set_text("")
         self._update_buttons()
 
     def _on_loaded(self, event) -> None:
+        if self.discovery is not None and not self._discovery_scope_current(self._image_scope):
+            return
         if not self._storage_ready or self._storage_busy or self.state.closed or self.services.closing:
             return
         if self._image_token is not None and source_matches(event.args, self._image_url):
@@ -1635,13 +1778,15 @@ class LearningView:
                 self._update_buttons()
 
     def _on_failed(self, event) -> None:
+        if self.discovery is not None and not self._discovery_scope_current(self._image_scope):
+            return
         if not self._storage_ready or self._storage_busy or self.state.closed or self.services.closing:
             return
         if self._image_token is not None and source_matches(event.args, self._image_url):
             self.state.finish_load(self._image_token, success=False)
             self._update_frame_badge()
             if self.state.last_error:
-                self.status.set_text("画像を読み込めませんでした。再読込してください。")
+                self.status.set_text(self._stop_notice or "画像を読み込めませんでした。再読込してください。")
                 self._update_buttons()
 
     async def open_review(self):
@@ -1666,6 +1811,9 @@ class LearningView:
             self._review_session_id = session.session_id
             packet = await self.storage.review_snapshot(session.session_id)
             if self._review_valid(epoch):
+                # A resumed picture needs no new catalog until a thumbnail or next card is requested.
+                if self.discovery is not None and self._discovery_pin is None:
+                    self._replace_discovery_media(self._discovery_records)
                 self._review_rows = tuple(packet['rows'])
                 self._review_undone.clear(); self._review_outcomes.clear()
                 self._review_operations.clear()
@@ -1792,7 +1940,6 @@ class LearningView:
 
     def _render_review(self, only=None):
         if not self._review_open:return
-        from ..library_media_registry import PinnedLibraryImages
 
         filters = ReviewFilter(str(self.review_text.value or ''),self.review_period.value,
                                bool(self.review_unsaved.value),bool(self.review_superlike.value),bool(self.review_hate.value))
@@ -1854,7 +2001,7 @@ class LearningView:
                             title_label.props['title'] = review_title
                             with title_label:
                                 ui.tooltip(review_title)
-                            ui.label(row.get('judged_at','')).classes('pv-subtitle').style('font-size:9.5px')
+                            ui.label(_format_review_timestamp(row.get('judged_at', ''))).classes('pv-subtitle').style('font-size:9.5px')
                             if wid in self._review_detail_failed and (detail is not None or wid in self._discovery_image_ids):
                                 ui.button('取得失敗（タップで再取得）',
                                           on_click=lambda _,w=wid:self._review_retry_detail(w)).props('flat no-caps')
@@ -1871,12 +2018,7 @@ class LearningView:
                         with button:
                             ui.tooltip('取り消す')
                         button.set_enabled(not self._review_busy and not self._review_refresh_busy and not self._storage_busy and not self.state.saving)
-                with ui.row():
-                    previous=ui.button('前',on_click=lambda _,positive=positive:self._review_page(positive,-1)).props('flat')
-                    previous.set_enabled(page>0)
-                    ui.label(f'{page+1} / {max(1,(len(rows)+PAGE_SIZE-1)//PAGE_SIZE)}')
-                    following=ui.button('次',on_click=lambda _,positive=positive:self._review_page(positive,1)).props('flat')
-                    following.set_enabled((page+1)*PAGE_SIZE<len(rows))
+            self.review_pagers[positive].update(page + 1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
 
     async def _on_learning_bookmark(self, event):
         payload = self._payload(event)
@@ -2058,7 +2200,7 @@ class LearningView:
                         raise RuntimeError('review selection changed')
 
                 def read():
-                    with request_scope(checkpoint=checkpoint):
+                    with request_scope(checkpoint=checkpoint, wait_for_local_read_gate=True):
                         checkpoint()
                         return reader.get_discovery_work(wid)
 
@@ -2094,6 +2236,8 @@ class LearningView:
                 pin.close()
                 return
             old_pin = self._review_image_pin
+            if isinstance(pin, PinnedLibraryImages):
+                pin.reuse_list_thumbnails(old_pin)
             self._review_records = records
             self._review_image_pin = pin
             self._review_details = {key:(item.as_artwork(), pin) for key, item in records.items()}
@@ -2295,6 +2439,9 @@ class LearningView:
         mode = layout_mode(width, height, aspect, self._trend_mode)
         rows = self._trend_capacity.update(viewport) if viewport else (self._trend_capacity.rows or 1)
         changed = mode != self._trend_mode or rows != getattr(self, '_trend_rail_rows', None)
+        if not changed and getattr(self, '_trend_measured_once', False):
+            return
+        self._trend_measured_once = True
         if mode != self._trend_mode:
             if mode == 'fold':
                 actions = self.buttons['like'].parent_slot.parent
@@ -2332,7 +2479,8 @@ class LearningView:
             state = self.state
             generation = state.generation
             revision = self._refill_merge_revision
-            prefix, pending = state.artworks[:state.index], state.artworks[state.index:]
+            # The card on screen stays put; a judgment must apply to what the user sees.
+            prefix, pending = state.artworks[:state.index+1], state.artworks[state.index+1:]
             if not pending:
                 return
             try:
@@ -2354,7 +2502,7 @@ class LearningView:
                 self.refresh()
             return
 
-    def watch_local_seeds(self):
+    def watch_local_seeds(self, *, refresh_if_idle: bool = True):
         if self.state.closed or getattr(self.discovery, '_seed_executor', None) is None:
             return
         if self._local_revision_task is None or self._local_revision_task.done():
@@ -2363,7 +2511,8 @@ class LearningView:
         if self._seed_watch_task is not None and not self._seed_watch_task.done():
             self._seed_watch_task.cancel()
         if future is None:
-            self._seed_watch_task = background_tasks.create(self._refresh_local_trend(), name='learning local seed refresh')
+            if refresh_if_idle:
+                self._seed_watch_task = background_tasks.create(self._refresh_local_trend(), name='learning local seed refresh')
         else:
             self._seed_watch_task = background_tasks.create(self._watch_local_seeds(future), name='learning local seeds')
 
@@ -2391,6 +2540,7 @@ class LearningView:
 
     async def _watch_local_seeds(self, future):
         wrapped = asyncio.wrap_future(future)
+        local = getattr(getattr(self, 'discovery', None), 'local_tag_view', None)
         while not self.state.closed and not self.services.closing:
             try:
                 await asyncio.wait_for(asyncio.shield(wrapped), timeout=3.0)
@@ -2400,11 +2550,17 @@ class LearningView:
                 return
             if self.state.closed or self.services.closing:
                 return
+            done = future.done()
+            if not done:
+                if not self.active:
+                    continue
+                if local is not None and local.revision() == self._local_trend_revision:
+                    continue
             try:
                 self._render_trend(await self.discovery.trend_snapshot())
             except Exception:
                 return
-            if future.done():
+            if done:
                 self.refresh_tagger_order()
                 return
 
@@ -2415,11 +2571,16 @@ class LearningView:
             trend = dict(trend, rows=(), local_seed_rows=(), local_revision=None)
             background_tasks.create(self._refresh_local_trend(), name='learning stale trend recheck')
         self._trend_snapshot = trend
-        self.trend_content.clear()
-        self.trend_label.set_text(f"これまでの判定: {trend['judged']}枚")
+        has_children = bool(getattr(getattr(self.trend_content, 'default_slot', None), 'children', ()))
         if not trend['ready']:
             seed_limit = max(1, min(6, getattr(self, '_trend_rail_rows', 6))) if getattr(self, '_trend_mode', 'rail') == 'rail' else 6
             seed_rows = trend.get('local_seed_rows', ())[:seed_limit]
+            render_key = (False, trend['judged'], tuple((row['display'], row['count']) for row in seed_rows))
+            if has_children and getattr(self, '_trend_render_key', None) == render_key:
+                self._trend_visible_rows = len(seed_rows)
+                return
+            self.trend_content.clear()
+            self.trend_label.set_text(f"これまでの判定: {trend['judged']}枚")
             with self.trend_content:
                 ui.label('いまはあなたの保存から出しています').classes('pv-subtitle')
                 for row in seed_rows:
@@ -2430,8 +2591,22 @@ class LearningView:
                             ui.tooltip(row['display']).props(f'target=#{seed_label.html_id}')
                         ui.label(f'保存 {row["count"]} 件').classes('pv-subtitle shrink-0')
             self._trend_visible_rows = len(seed_rows)
+            self._trend_render_key = render_key
             return
-        shown = displayed_rows(trend['rows'], self._trend_mode, getattr(self, '_trend_rail_rows', 1))
+        shown = displayed_rows(trend['rows'], getattr(self, '_trend_mode', 'rail'), getattr(self, '_trend_rail_rows', 1))
+        render_key = (
+            True,
+            trend['judged'],
+            tuple(
+                (row['display'], bool(row.get('at_cap')), ratio, row['like_count'], row['shown_count'])
+                for row, ratio in shown
+            ),
+        )
+        if has_children and getattr(self, '_trend_render_key', None) == render_key:
+            self._trend_visible_rows = len(shown)
+            return
+        self.trend_content.clear()
+        self.trend_label.set_text(f"これまでの判定: {trend['judged']}枚")
         self._trend_visible_rows = len(shown)
         with self.trend_content:
             if not shown:
@@ -2447,10 +2622,149 @@ class LearningView:
                         ui.label('MAX' if row.get('at_cap') else '').classes('pv-trend-cap')
                         ui.linear_progress(value=ratio,show_value=False).classes('pv-trend-bar flex-1')
                         ui.label(f"いいね{row['like_count']}・表示{row['shown_count']}").classes('pv-subtitle pv-trend-count')
+        self._trend_render_key = render_key
 
-    def _initial_current(self,epoch):
-        return (self.discovery is not None and self.active and not self.state.closed
-                and not self.services.closing and epoch==self._initial_epoch)
+    def _verified_discovery_scope(self):
+        reader = getattr(self.services, 'live_client', None)
+        if getattr(self.discovery, 'reader', reader) is not reader:
+            return None
+        try:
+            scope = AccountScope(observed_account(reader), reader)
+            scope.verify_current(self.services)
+        except AccountMismatch:
+            return None
+        return scope
+
+    def _discovery_scope_current(self, scope):
+        if (scope is None or scope is not self._discovery_scope or not self.active
+                or not self._discovery_open_requested or self.state.closed or self.services.closing):
+            return False
+        try:
+            scope.verify_current(self.services)
+        except AccountMismatch:
+            return False
+        return True
+
+    def _current_discovery_open(self):
+        if not self.active or not self._discovery_open_requested or self.state.closed or self.services.closing:
+            return None
+        scope = self._discovery_scope
+        if scope is None:
+            scope = self._verified_discovery_scope()
+            if scope is None or self._discovery_account not in (None, scope.account_id):
+                return None
+            self._discovery_account = scope.account_id
+            self._discovery_scope = scope
+        return scope if self._discovery_scope_current(scope) else None
+
+    def _hide_discovery_image(self):
+        if self._image_token is not None or self.state.ready:
+            self.state._invalidate()
+        if self._image_url:
+            self.picture.set_source('')
+        self._image_token = self._image_scope = self._shadow_image_source = None
+        self._image_url = ''
+        self.picture.set_visibility(False)
+
+    def _can_resume_picture(self):
+        item = self.state.current_artwork
+        pin = self._shadow_image_source
+        if (not self.state.ready or item is None or self._image_token is None
+                or self._image_token.work_id != item.work_id or self.picture.props['src'] != self._image_url
+                or pin is None or getattr(pin, 'closed', False)
+                or isinstance(pin, PinnedLibraryImages) and (pin.registry is not self.services.images or pin.registry.closed)
+                or self._current_discovery_open() is None or self._image_scope is None):
+            return False
+        try:
+            self._image_scope.verify_current(self.services)
+        except AccountMismatch:
+            return False
+        return True
+
+    def _retire_discovery_open(self, *, keep_picture=False):
+        self._discovery_scope = None
+        displayed = self._shadow_image_source if keep_picture else None
+        if displayed is None:
+            self._hide_discovery_image()
+        else:
+            # The load already finished. Retire old button events without clearing src.
+            self.state.generation += 1
+            self.picture.set_visibility(False)
+        self._stop_prefetch(close=True)
+        self._stop_candidate_refill()
+        self._stop_initial_load()
+        self._release_refill_pins(close=True, keep=displayed)
+        if displayed is not None and self._discovery_pin is displayed:
+            self._refill_retired_pins.append((displayed, self.state.generation))
+        elif self._discovery_pin is not None:
+            self._discovery_pin.close()
+        self._discovery_pin = None
+        self._images = self.services.images
+
+    def _replace_discovery_media(self, records, *, retain=False):
+        self._discovery_records = tuple(records)
+        scope = self._current_discovery_open()
+        if scope is None or not self._discovery_records:
+            return
+        pin = self.services.acquire_ranking_images(
+            self._discovery_records, is_current=lambda: self._discovery_scope_current(scope))
+        old = self._discovery_pin
+        if isinstance(pin, PinnedLibraryImages):
+            pin.reuse_list_thumbnails(old)
+        self._stop_prefetch(close=True)
+        self._discovery_pin = self._images = pin
+        if old is not None:
+            if retain:
+                self._refill_retired_pins.append((old, self.state.generation))
+                if self._prefetch_task is not None and not self._prefetch_task.done():
+                    self._prefetch_task.add_done_callback(lambda _: self._release_refill_pins())
+            else:
+                old.close()
+
+    def _initial_discovery_title(self):
+        if not self._discovery_open_requested:
+            return '候補の取得はまだ始めていません'
+        if self._current_discovery_open() is None:
+            return 'ログイン状態の確認待ち'
+        return '初回候補を読み込んでいます'
+
+    def _initial_discovery_notice(self):
+        if not self._discovery_open_requested:
+            return '「候補を取得」で始められます。'
+        if self._current_discovery_open() is None:
+            return 'ログイン状態が確認できるまで自動取得は行いません。'
+        return '設定された取得元から初回候補を読み込みます。'
+
+    def request_discovery_on_open(self):
+        if self._discovery_open_requested and self._current_discovery_open() is not None:
+            return
+        self._retire_discovery_open()
+        self.set_active(True, discovery_requested=True)
+        if self._refill.armed and self._current_discovery_open() is not None:
+            self._refill.resume(self._refill_clock())
+            self._kick_candidate_refill()
+
+    def discovery_auth_changed(self):
+        # A header update can wake an intentional open but is not itself
+        # authority: the existing application reader must be verified.
+        if self.active and self.discovery is not None and self._discovery_open_requested:
+            if self._current_discovery_open() is None:
+                if self._discovery_scope is not None:
+                    # Keep a failed lease until a new click or tab opening.
+                    old_scope = self._discovery_scope
+                    self._retire_discovery_open()
+                    self._discovery_scope = old_scope
+                self.refresh()
+                return
+            if self._image_token is None and self.state.current_artwork is not None:
+                self.request_image()
+            self._start_initial_load()
+
+    def _initial_current(self,epoch,scope):
+        if (self.discovery is None or not self.active or not self._discovery_open_requested
+                or self.state.closed or self.services.closing or epoch != self._initial_epoch):
+            return False
+        return self._discovery_scope_current(scope)
 
     def _stop_initial_load(self):
         self._initial_epoch+=1
@@ -2459,36 +2773,60 @@ class LearningView:
         self._initial_task=None
 
     def _start_initial_load(self):
-        if (self.discovery is None or self._initial_done or not self.active or self.state.closed
-                or self.services.closing or self._storage_busy or not self._storage_ready):return
+        if (self.discovery is None or self._initial_done or not self.active or not self._discovery_open_requested
+                or self.state.closed or self.services.closing or self._storage_busy or not self._storage_ready
+                or getattr(getattr(self.services, 'native_profile', None), 'automatic_requests_deferred', False)):
+            return
         if self._initial_task is not None and not self._initial_task.done():return
+        scope = self._current_discovery_open()
+        if scope is None:
+            return
         epoch=self._initial_epoch
-        self._initial_task=background_tasks.create(self._load_initial_candidates(epoch),name='discovery initial load')
+        self._initial_task=background_tasks.create(self._load_initial_candidates(epoch,scope),name='discovery initial load')
+        if self.state.current_artwork is None:
+            self.title.set_text(self._initial_discovery_title())
+            self.status.set_text(self._initial_discovery_notice())
         self._update_buttons()
 
-    async def _load_initial_candidates(self,epoch):
+    async def _load_initial_candidates(self,epoch,scope):
         try:
+            if not self._initial_current(epoch,scope):
+                return
+            record_startup_phase('learning_fetch_begin')
             result=await self.discovery.initialize_once(getattr(self.services,'refresh_discovery_context',None),
-                    is_current=lambda:self._initial_current(epoch))
-            if not self._initial_current(epoch) or result is None:return
+                    is_current=lambda:self._initial_current(epoch,scope))
+            if not self._initial_current(epoch,scope) or result is None:
+                record_startup_phase('learning_initial_interrupted')
+                return
             self._initial_done=True
             self._refill.arm(self._refill_clock())
             self._refill.active=self.active
             self._refill.last_failed=bool(result.failed)
             batch,records=await self.discovery.refill_snapshot()
-            if not self._initial_current(epoch):return
-            self._append_refill(batch,records,self._refill_epoch)
+            if not self._initial_current(epoch,scope):
+                record_startup_phase('learning_initial_interrupted')
+                return
+            artworks = getattr(batch, 'artworks', None)
+            record_startup_phase('learning_fetch_end', count=len(artworks) if type(artworks) is tuple else None)
+            record_startup_phase('learning_apply_begin')
+            added = self._append_refill(batch,records,self._refill_epoch)
             if self.state.current_artwork is None:
                 self.refresh()
             else:self._kick_candidate_refill()
+            record_startup_phase('learning_apply_end', count=added)
         except asyncio.CancelledError:
+            record_startup_phase('learning_initial_interrupted')
             raise
-        except Exception:
-            if self._initial_current(epoch):
+        except Exception as error:
+            record_startup_phase('learning_initial_interrupted')
+            if self._initial_current(epoch,scope):
+                self._remember_stop(error)
                 self._initial_done=True
                 self._refill.arm(self._refill_clock())
                 self._refill.last_failed=True
-                if self.state.current_artwork is not None:
+                if self._stop_notice:
+                    self._notice = self._stop_notice
+                elif self.state.current_artwork is not None:
                     self._notice='初回候補を取得できませんでした。'
                     self.toast.show_gave_up('初回の候補を取得できませんでした',
                                             '「候補を取得」でもう一度探せます。', heavy=True, key='initial')
@@ -2509,20 +2847,21 @@ class LearningView:
         self._refill_task=None
 
     def _refill_current(self,epoch):
-        return (self.discovery is not None and self._refill.armed and self.active
-                and not self.state.closed and not self.services.closing and epoch==self._refill_epoch)
+        return (self.discovery is not None and self._refill.armed and epoch==self._refill_epoch
+                and self._discovery_scope_current(self._discovery_scope))
 
     def _remaining_candidates(self):
         return max(0,len(self.state.artworks)-self.state.index)
 
     def _topup_has_room(self):
-        stats=getattr(self._discovery_pin,'prefetch_stats',None)
+        stats=getattr(self._discovery_pin or self._shadow_image_source,'prefetch_stats',None)
         return not callable(stats) or not stats()['full']
 
     def _kick_candidate_refill(self):
         self._refill_wake.set()
-        if (self.discovery is None or not self._refill.armed or not self.active or self.state.closed
-                or self.services.closing or self._storage_busy or not self._storage_ready):return
+        if (self.discovery is None or not self._initial_done or not self._refill.armed or not self.active
+                or not self._discovery_scope_current(self._discovery_scope)
+                or self._storage_busy or not self._storage_ready):return
         self._render_refill_status()
         if self._remaining_candidates()>0 and not self._topup_has_room():return
         if self._refill_task is not None and not self._refill_task.done():return
@@ -2539,13 +2878,19 @@ class LearningView:
         if (not self._refill_current(self._refill_epoch) or self.state.current_artwork is not None
                 or not self.candidate_status_retry.visible or not self.candidate_status_retry.enabled):
             return
+        if self._stop_notice:
+            background_tasks.create(self.fetch_discovery(), name='manual candidate retry')
+            return
         self._refill.resume(self._refill_clock())
         self._kick_candidate_refill()
 
     def _render_refill_status(self):
         if self.discovery is None:return
         policy=self._refill
-        if not policy.armed:text='設定された取得元から初回候補を読み込んでいます。'
+        if self._stop_notice:
+            policy.gave_up = True
+            text = self._stop_notice
+        elif not policy.armed:text=self._initial_discovery_notice()
         elif not self.active:text=''
         elif policy.gave_up:
             text=('候補の取得に失敗しました。' if policy.failed_rounds else 'しばらく新しい候補が見つかりませんでした。')+' 自動補充は停止しています。「候補を取得」で再開できます。'
@@ -2562,10 +2907,10 @@ class LearningView:
     def _sync_refill_notice(self):
         """仕入れが止まったことを、消えない通知枠で一度だけ知らせる（元 discovery_tab.py:896-901, 1137-1151）。"""
         policy=self._refill
-        stopped=policy.armed and policy.gave_up and not self.candidate_status_stage.visible
+        stopped=policy.armed and policy.gave_up and not self.candidate_status_stage.visible and not self._stop_notice
         if stopped and not self._refill_notice_shown:
             self._refill_notice_shown=self.toast.show_gave_up(
-                '候補を取りにいけませんでした' if policy.failed_rounds else 'しばらく新しい候補が見つかりませんでした',
+                f'候補を取りにいけませんでした（{policy.failed_rounds}回とも失敗）' if policy.failed_rounds else 'しばらく新しい候補が見つかりませんでした',
                 '通信を確かめてから、「候補を取得」で再開できます。' if policy.failed_rounds else '「候補を取得」で再開できます。',
                 heavy=True,key='refill')
         elif not stopped and self._refill_notice_shown:
@@ -2574,6 +2919,7 @@ class LearningView:
     async def _run_candidate_refill(self,epoch):
         try:
             while self._refill_current(epoch):
+                if self._stop_notice:return
                 if self._storage_busy or not self._storage_ready:
                     self._refill_wake.clear()
                     await self._refill_wake.wait()
@@ -2613,15 +2959,17 @@ class LearningView:
                     if not self._refill_current(epoch):return
                     if self._storage_busy:continue
                     added=self._append_refill(cached,records,epoch)
-                except Exception:
+                except Exception as error:
                     if not self._refill_current(epoch):return
+                    self._remember_stop(error)
                     added=0;failed=True
                 self._refill.complete(added,failed,self._refill_clock())
                 self._render_refill_status()
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as error:
             if self._refill_current(epoch):
+                self._remember_stop(error)
                 self._refill.gave_up=True
                 self._refill.failed_rounds+=1
                 self._render_refill_status()
@@ -2643,13 +2991,7 @@ class LearningView:
         additions=tuple(a for a in batch.artworks if a.work_id not in existing)
         if not additions:return 0
         old_current=self.state.current_artwork
-        pin=self.services.acquire_ranking_images(records)
-        old=self._discovery_pin
-        self._stop_prefetch(close=True)
-        self._discovery_pin=self._images=pin
-        if old is not None:self._refill_retired_pins.append((old,self.state.generation))
-        if self._prefetch_task is not None and not self._prefetch_task.done():
-            self._prefetch_task.add_done_callback(lambda _:self._release_refill_pins())
+        self._replace_discovery_media(records, retain=True)
         self.state.artworks+=additions
         self._refill_merge_revision+=1
         known={a.work_id for a in self._artworks}
@@ -2664,40 +3006,72 @@ class LearningView:
             self._start_prefetch()
         return len(additions)
 
-    def _release_refill_pins(self,*,close=False):
-        retained=[]
-        prefetch_running=self._prefetch_task is not None and not self._prefetch_task.done()
-        for pin,generation in self._refill_retired_pins:
-            if close or (self.state.generation>generation and not prefetch_running):pin.close()
-            else:retained.append((pin,generation))
-        self._refill_retired_pins=retained
+    def _release_refill_pins(self, *, close=False, keep=None):
+        retained = []
+        prefetch_running = self._prefetch_task is not None and not self._prefetch_task.done()
+        for pin, generation in self._refill_retired_pins:
+            if pin is keep:
+                retained.append((pin, self.state.generation))
+            elif close or (self.state.generation > generation and not prefetch_running):
+                pin.close()
+            else:
+                retained.append((pin, generation))
+        self._refill_retired_pins = retained
 
     async def fetch_discovery(self):
+        if self._rate_stopped:
+            self._render_refill_status()
+            return
         if self._initial_task is not None and not self._initial_task.done():return
         if not self.active or self.state.closed or self._storage_busy or self.state.saving or self._managed_busy:return
+        self._discovery_open_requested = True
+        if self._current_discovery_open() is None:
+            self.status.set_text(self._initial_discovery_notice())
+            return
         self._stop_candidate_refill()
+        # Manual action only. The reader still enforces its existing stop gate.
+        self._discovery_stop = ''
         self._refill.arm(self._refill_clock())
         epoch=self._refill_epoch
         self._storage_busy=True
         self._update_buttons()
         try:
             refresh_context=getattr(self.services,'refresh_discovery_context',None)
-            if callable(refresh_context):await refresh_context()
+            if callable(refresh_context):
+                from ..request_policy import read_operation_owner
+                with read_operation_owner(lambda: self._refill_current(epoch)):
+                    await refresh_context()
             if not self._refill_current(epoch):return
             batch=await self.discovery.fetch_candidates(is_current=lambda:self._refill_current(epoch))
-            if not self._refill_current(epoch) or batch is None:return
+            if not self._refill_current(epoch):return
+            # A still-owned manual attempt takes the place of this view's
+            # first automatic batch. An abandoned attempt cannot do so.
+            self._initial_done = True
+            if batch is None:return
             self._refill.last_failed=bool(batch.failed)
             notice=('候補を取得できませんでした。再試行できます。' if batch.nothing_and_failed else
                     '一部の候補ソースを取得できませんでした。' if batch.failed else
                     '候補を取得しました。' if batch.artworks else '新しい候補はありません。')
             if not batch.artworks and self.state.current_artwork is None:
                 notice=''
-        except Exception:
+        except Exception as error:
+            if not self._refill_current(epoch):return
+            self._initial_done = True
+            self._remember_stop(error)
             self._refill.last_failed=True
             notice='候補を取得できませんでした。再試行できます。' if self.state.current_artwork is not None else ''
         finally:
             self._storage_busy=False
-        if self._refill_current(epoch):self.reload_storage(notice=notice)
+            if self.active and not self.state.closed:
+                # The fetch owns this busy flag until it returns. A tab change
+                # invalidates its result, but the current controls still need to recover.
+                self._update_buttons()
+                if epoch != self._refill_epoch:
+                    self._start_initial_load()
+                    self._kick_candidate_refill()
+                    self._render_refill_status()
+        if self._refill_current(epoch):
+            self.reload_storage(notice=self._stop_notice or notice)
 
     def _on_managed_save(self,event):
         data=self._payload(event)
@@ -2723,10 +3097,21 @@ class LearningView:
             if not self.state.closed:
                 self._notice='保存をキューに追加しました。完了・失敗・再試行はダウンロード画面で確認できます。'
                 self.status.set_text(self._notice)
-        except Exception:
+        except RetainedAlreadySaved:
+            self._managed_operations.pop(wid, None)
             if self._review_open and self.active:
-                self.review_status.set_text('保存を受け付けられませんでした。同じ操作で再試行できます。')
-            if not self.state.closed:self.status.set_text('保存を受け付けられませんでした。同じ操作で再試行できます。')
+                self.review_status.set_text(RETAINED_SAVE_NOTICE)
+            if not self.state.closed:
+                self._notice = RETAINED_SAVE_NOTICE
+                self.status.set_text(self._notice)
+        except Exception as error:
+            self._remember_stop(error)
+            text = self._stop_notice or (
+                DETAIL_UNCONFIRMED if isinstance(error, ArtworkDetailUnconfirmed) else
+                '保存を受け付けられませんでした。同じ操作で再試行できます。')
+            if self._review_open and self.active:
+                self.review_status.set_text(text)
+            if not self.state.closed:self.status.set_text(text)
         finally:
             self._managed_busy=False
             if self.state.closed or self.services.closing:
@@ -2736,6 +3121,7 @@ class LearningView:
     def close(self) -> None:
         if self.state.closed:
             return
+        self._discovery_scope = None
         if self.client.has_socket_connection:
             self.client.run_javascript(
                 f"""document.getElementById('{self.root.html_id}')
@@ -2779,6 +3165,7 @@ class LearningView:
 
     def _can_open_learning_work(self) -> bool:
         return (self.active and not self.state.closed and not self.services.closing
+                and (self.discovery is None or self._discovery_scope_current(self._discovery_scope))
                 and self._storage_ready and not self._review_open and not self._storage_busy
                 and not self._review_mutating and not self._settings_busy and not self.state.saving
                 and self._failed_command is None and self.state.last_error != 'image load failed')

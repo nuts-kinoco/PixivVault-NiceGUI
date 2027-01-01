@@ -6,7 +6,7 @@ from pixivvault_nicegui.preferences import SPECS
 from pixivvault_nicegui.ui.preferences_view import PreferencesView
 
 
-def test_version_label_sits_above_the_buttons_row():
+def test_version_label_sits_above_the_buttons_row(nicegui_unit_client):
     store = SimpleNamespace(snapshot=lambda: SimpleNamespace(values={s.key: s.default for s in SPECS}))
     view = PreferencesView(store)
     view.open()

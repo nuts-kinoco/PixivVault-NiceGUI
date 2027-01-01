@@ -18,6 +18,7 @@ def test_viewer_reports_sanitized_distinct_failure(code, caplog):
     with caplog.at_level(logging.WARNING), pytest.raises(BorrowedReadUnavailable) as caught:
         ViewerRead(vault, object(), WORK, AUTHOR, restriction=0).details()
     assert caught.value.code == code
-    assert code in caught.value.message()
+    assert code not in caught.value.message()
+    assert '取得' in caught.value.message() or '確認' in caught.value.message()
     records = [json.loads(record.message) for record in caplog.records if record.name == 'pixivvault_nicegui.viewer_metadata']
-    assert records == [{'event': 'borrowed_viewer_read_failed', 'reason': code}]
+    assert records == [{'event': 'borrowed_viewer_read_failed', 'reason': code, 'check': 'public-detail-envelope'}]

@@ -14,14 +14,15 @@ from pixivvault_nicegui.pixiv_read_client import HTTPStatusRejected
 
 
 @pytest.mark.asyncio
-async def test_startup_recovery_page_keeps_shared_view(recovery, monkeypatch):
+@pytest.mark.parametrize('status', [401, 403, 429])
+async def test_startup_recovery_page_keeps_shared_view(recovery, monkeypatch, status):
     from nicegui import app
     from nicegui.page import page as Page
     from pixivvault_nicegui import native_startup
     from pixivvault_nicegui.ui import shared_get_recovery_view
 
-    _, _, shared, _, _, _, _, _ = recovery
-    shared.gate.trip(401)
+    binding, _, shared, _, _, _, _, _ = recovery
+    shared.gate.trip(status)
     pages, views = {}, []
     class Capture(SharedGetRecoveryView):
         def __init__(self, *args, **kwargs):
@@ -31,8 +32,7 @@ async def test_startup_recovery_page_keeps_shared_view(recovery, monkeypatch):
     monkeypatch.setattr(ui, 'page', lambda route: lambda fn: pages.setdefault(route, fn))
     monkeypatch.setattr(app, 'get', lambda *args, **kwargs: lambda fn: fn)
     monkeypatch.setattr(app, 'on_shutdown', lambda fn: None)
-    binding = SimpleNamespace(shared_network_stop_scope=shared, close=lambda: None,
-        create_view=lambda **kwargs: SimpleNamespace(build=lambda: None, close=lambda: None))
+    # The recovery page now builds the top shell and needs the real profile binding.
     native_startup.register_profile_recovery(binding, stop_get_uncertain=True)
     client = Client(Page('/_startup_banner_401'))
     try:
@@ -41,6 +41,11 @@ async def test_startup_recovery_page_keeps_shared_view(recovery, monkeypatch):
             view, = views
             await view.inspect_summary()
             assert view.summary.visible and '選択したCookieの認証を確認' not in view.summary.text
+            await view.open()
+            for label in (view.summary_reason, view.summary, view.notice):
+                assert '閲覧できます' not in label.text and '前回の一覧' not in label.text
+            assert f'HTTP {status}' in view.notice.text and '解除できません' in view.notice.text
+            assert shared.gate.snapshot().status_code == status
         client.delete()
         assert view.closed and view._initial_check._is_canceled
     finally:

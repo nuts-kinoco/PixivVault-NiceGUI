@@ -19,13 +19,14 @@ from threading import RLock
 from uuid import uuid4
 
 from .job_service import JobService, UNFINISHED
-from .job_failure import JobFailure
+from .acquisition_stop import stop_code
+from .job_failure import JobFailure, job_failure_code
 from .managed_downloads import _json_unique, _read_bounded
-from .pixiv_read_client import read_saved_image
+from .pixiv_read_client import AuthenticationMissing, HTTPStatusRejected, read_saved_image
 from .media_parity_policy import parse_novel_detail
 from .novel_storage import (
     NovelExportStore, NovelStoragePublicationUncertain, SavedNovel,
-    NovelStorageIOError, NovelStorageIntegrityError,
+    NovelStorageDiskFull, NovelStorageIOError, NovelStorageIntegrityError,
     _fsync_dir, _safe, _write_new,
 )
 
@@ -39,9 +40,29 @@ _MAX_ENTRIES = 10000
 KIND = "novel-export"
 
 
+def valid_novel_id(value):
+    return type(value) is str and _ID.fullmatch(value) is not None
+
+
 class ManagedNovelError(JobFailure, ValueError):
-    def __init__(self, *, reason_code="runner_failed"):
+    def __init__(self, *, reason_code="runner_failed", lookup_reason=None, lookup_status=None):
         super().__init__("managed novel operation failed", reason_code=reason_code)
+        # Transient UI reason only; the durable job code stays unchanged.
+        self.lookup_reason = lookup_reason
+        self.lookup_status = lookup_status if lookup_status in (401, 403, 429) else None
+
+
+def novel_lookup_reason(error):
+    if type(error) is ManagedNovelError and type(error.lookup_reason) is str:
+        return error.lookup_reason
+    stopped = stop_code(error)
+    if stopped:
+        return stopped
+    if type(error) is HTTPStatusRejected:
+        return {401: "http_401", 403: "http_403", 404: "http_404", 429: "http_429"}.get(error.status_code)
+    if type(error) is AuthenticationMissing:
+        return "authentication_missing"
+    return None
 
 
 def _require(condition):
@@ -56,6 +77,28 @@ def _canonical(value):
 
 def _hash(value):
     return hashlib.sha256(value).hexdigest()
+
+
+def _rev20_novel_source_pin(body):
+    ignored = frozenset(('viewCount', 'bookmarkCount', 'likeCount'))
+    return _hash(_canonical({key: value for key, value in body.items() if key not in ignored}))
+
+
+def novel_source_pin(body):
+    """Pin validated saved fields, not evolving presentation or counter data."""
+    series = body.get('seriesNavData')
+    embedded = body.get('textEmbeddedImages') or {}
+    pins = {
+        'id': body.get('id'), 'userId': body.get('userId'), 'userName': body.get('userName'),
+        'title': body.get('title'), 'content': body.get('content'), 'coverUrl': body.get('coverUrl') or '',
+        'seriesId': series.get('seriesId') if isinstance(series, dict) else series,
+        'textEmbeddedImages': {
+            key: value.get('urls', {}).get('original')
+            if isinstance(value, dict) and isinstance(value.get('urls'), dict) else value
+            for key, value in embedded.items()
+        } if isinstance(embedded, dict) else embedded,
+    }
+    return _hash(_canonical(pins))
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,7 +185,11 @@ class PinnedNovelSource:
             _require(type(work_id) is str and _ID.fullmatch(work_id) and
                      type(author_id) is str and _ID.fullmatch(author_id))
             _require(work_id not in self._authors or self._authors[work_id] == author_id)
-            _require(work_id in self._authors or len(self._authors) < 256)
+            # Keep the most recent UI selections, including reselected chapters.
+            # Accepted jobs already carry their own author in NovelJobIntent.
+            self._authors.pop(work_id, None)
+            if len(self._authors) == 256:
+                del self._authors[next(iter(self._authors))]
             self._authors[work_id] = author_id
 
     @property
@@ -171,8 +218,13 @@ class PinnedNovelSource:
             return deepcopy(body)
         except (JobCancelled, JobRequestPaused):
             raise
-        except Exception:
-            raise ManagedNovelError() from None
+        except Exception as error:
+            lookup_reason = novel_lookup_reason(error)
+            if isinstance(error, HTTPStatusRejected) or stop_code(error):
+                raise ManagedNovelError(reason_code=job_failure_code(error),
+                                        lookup_reason=lookup_reason,
+                                        lookup_status=getattr(error, 'status_code', None)) from None
+            raise ManagedNovelError(lookup_reason=lookup_reason) from None
 
 
     def catalog(self, author_id=None, rest='show', *, include_account=False):
@@ -212,18 +264,20 @@ class PinnedNovelSource:
 
     def bundle(self, body, intent, context):
         from .novel_practical_export import NovelAsset, render_practical_bundle
+        from .pixiv_read_client import LARGE_MEDIA_MAX_SECONDS
         import time
-        deadline = time.monotonic() + 90
+        chapter_deadline = time.monotonic() + 90
         assets, cover = {}, None
         documents = []
         payloads = [body]
         for wid in intent.chapter_ids[1:]:
             context.checkpoint()
             self.select(wid, intent.author_id)
-            _require(time.monotonic() < deadline)
+            _require(time.monotonic() < chapter_deadline)
             payloads.append(self.fetch(wid))
             _require(sum(len(p['content']) for p in payloads) <= 2_000_000)
-            _require(time.monotonic() < deadline)
+            _require(time.monotonic() < chapter_deadline)
+        asset_deadline = time.monotonic() + LARGE_MEDIA_MAX_SECONDS
         used = 0
         for payload in payloads:
             doc = parse_novel_detail(payload, work_id=payload['id'], expected_author_id=intent.author_id)
@@ -234,18 +288,18 @@ class PinnedNovelSource:
                 _require(len(assets) < 100 and type(item.get('urls')) is dict)
                 url = item['urls'].get('original')
                 context.checkpoint()
-                _require(time.monotonic() < deadline)
+                _require(time.monotonic() < asset_deadline)
                 data = read_saved_image(self._reader, url)
                 context.checkpoint()
                 used += len(data)
-                _require(used <= 32 * 1024 * 1024 and time.monotonic() < deadline)
+                _require(used <= 32 * 1024 * 1024 and time.monotonic() < asset_deadline)
                 assets[(doc.work_id, iid)] = NovelAsset(iid, data)
             if len(documents) == 1 and payload.get('coverUrl'):
                 context.checkpoint()
-                _require(time.monotonic() < deadline)
+                _require(time.monotonic() < asset_deadline)
                 data = read_saved_image(self._reader, payload['coverUrl'])
                 used += len(data)
-                _require(used <= 32 * 1024 * 1024 and time.monotonic() < deadline)
+                _require(used <= 32 * 1024 * 1024 and time.monotonic() < asset_deadline)
                 cover = NovelAsset('cover', data)
         context.checkpoint()
         title = intent.series_title if len(documents) > 1 else documents[0].title
@@ -265,7 +319,8 @@ class ManagedNovelJobs:
     illustration/ugoira/legacy root. Run enqueue/current off the UI loop.
     """
 
-    def __init__(self, root: Path, source: FixtureNovelSource):
+    def __init__(self, root: Path, source: FixtureNovelSource, *, author_storage=None):
+        self.author_storage = author_storage
         _require(type(source) in (FixtureNovelSource, PinnedNovelSource))
         self.root = Path(root)
         _require(self.root.is_absolute() and self.root.parent != self.root)
@@ -305,8 +360,14 @@ class ManagedNovelJobs:
             _require(not self.jobs.snapshot())
             return {"version": 1, "intents": {}, "jobs": {}, "active": {}}
         try:
-            value = json.loads(_read_bounded(self._journal_path, _MAX_LEDGER),
-                               object_pairs_hook=_json_unique)
+            return self._decode_journal(_read_bounded(self._journal_path, _MAX_LEDGER))
+        except Exception:
+            raise ManagedNovelError() from None
+
+    @classmethod
+    def _decode_journal(cls, raw):
+        try:
+            value = json.loads(raw, object_pairs_hook=_json_unique)
             _require(type(value) is dict and value.keys() == {"version", "intents", "jobs", "active"})
             _require(type(value["version"]) is int and value["version"] == 1)
             for name in ("intents", "jobs", "active"):
@@ -319,13 +380,13 @@ class ManagedNovelJobs:
                          and row.keys() == {"fingerprint", "pending"})
                 _require(type(row["fingerprint"]) is str and _SHA.fullmatch(row["fingerprint"]))
                 if row["pending"] is not None:
-                    self._validate_proof(row["pending"])
+                    cls._validate_proof(row["pending"])
             for target, row in value["active"].items():
                 _require(type(target) is str and re.fullmatch(r"[1-9][0-9]{0,19}:(TXT|EPUB|BOTH)(:series:[a-f0-9]{16})?", target))
                 _require(type(row) is dict and row.keys() == {"job_id", "fingerprint", "proof"})
                 _require(type(row["job_id"]) is str and _JID.fullmatch(row["job_id"]))
                 _require(type(row["fingerprint"]) is str and _SHA.fullmatch(row["fingerprint"]))
-                self._validate_proof(row["proof"])
+                cls._validate_proof(row["proof"])
                 accepted = value["jobs"].get(row["job_id"])
                 _require(accepted is not None and accepted["fingerprint"] == row["fingerprint"]
                          and accepted["pending"] == row["proof"])
@@ -370,9 +431,12 @@ class ManagedNovelJobs:
         self._journal = value
 
     def _intent(self, job):
-        identifiers = self.jobs.operation_ids(job.job_id)
+        return self.accepted_intent(self._journal, job, self.jobs.operation_ids(job.job_id))
+
+    @staticmethod
+    def accepted_intent(journal, job, identifiers):
         _require(bool(identifiers) and job.kind == KIND and job.title == "")
-        specs = [self._journal["intents"].get(_hash(op.encode("utf-8"))) for op in identifiers]
+        specs = [journal["intents"].get(_hash(op.encode("utf-8"))) for op in identifiers]
         _require(specs[0] is not None and all(spec == specs[0] for spec in specs))
         intent = NovelJobIntent(**specs[0])
         _require(intent.target == job.target_id)
@@ -432,13 +496,16 @@ class ManagedNovelJobs:
             "job_id": job.job_id, "fingerprint": row["fingerprint"], "proof": proof}
         self._write(value)
 
+    @staticmethod
+    def publication_within_attempt(job, pending):
+        return pending is None or pending['attempt'] <= job.attempt
+
     def _restore(self):
         for job in self.jobs.snapshot():
             intent = self._intent(job)
             self._bind(job, intent)
             pending = self._journal["jobs"][job.job_id]["pending"]
-            if pending is not None:
-                _require(pending["attempt"] <= job.attempt)
+            _require(self.publication_within_attempt(job, pending))
             if job.state == "done":
                 _require(pending is not None and job.result == pending["relative_receipt"])
                 _require(self._verified(intent, pending) is not None)
@@ -447,6 +514,14 @@ class ManagedNovelJobs:
                 # explicit Stop never enters this path and never becomes done.
                 try:
                     saved = self._verified(intent, pending) if pending is not None else None
+                    if saved is not None and self.author_storage:
+                        binding = self.author_storage.binding(saved.author_id, saved.receipt_sha256)
+                        if not binding:
+                            saved = None
+                        else:
+                            for number, row in enumerate(json.loads(_read_bounded(
+                                    self.store.root / saved.relative_receipt, 65536))['outputs']):
+                                self.author_storage.read(binding, number, row)
                     if saved is not None:
                         self._activate(job, intent, pending)
                 except Exception:
@@ -457,7 +532,11 @@ class ManagedNovelJobs:
                                                 page_count=(1 if saved else None))
 
     def enqueue_failed_retry(self, intent: NovelJobIntent, operation_id: str):
-        """Legacy-list acceptance cannot bypass an existing publication proof.
+        job, _ = self.enqueue_if_needed(intent, operation_id)
+        return job
+
+    def enqueue_if_needed(self, intent: NovelJobIntent, operation_id: str):
+        """Explicit queue clicks cannot bypass an existing publication proof.
 
         Return the existing job for running/saved/unconfirmed results. Only a
         terminal failure with no pending proof admits a new explicit attempt.
@@ -477,6 +556,7 @@ class ManagedNovelJobs:
             with self._lock:
                 _require(not self._closing and not self._closed and not self._faulted)
                 existing = []
+                replay = None
                 for jid, identifiers in operations.items():
                     specs = [self._journal["intents"].get(_hash(op.encode("utf-8")))
                              for op in identifiers]
@@ -494,13 +574,20 @@ class ManagedNovelJobs:
                             and (active is None or active["job_id"] != job.job_id)):
                         # Even a different output format must not bypass an
                         # unresolved publication for this same work.
-                        return job
+                        return job, False
+                    # A repeated click keeps the originally accepted format.
+                    if operation_id in identifiers and (job.state in UNFINISHED or job.state == 'done'):
+                        replay = job
                     if prior.target == intent.target and (job.state in UNFINISHED or
                             (active is not None and active["job_id"] == job.job_id)):
                         existing.append(job)
+                if replay is not None:
+                    return replay, False
                 if existing:
-                    return existing[0]
-            return self.enqueue(intent, operation_id)
+                    return existing[0], False
+            # The same acceptance mutex covers the inventory and enqueue.
+            job = self.enqueue(intent, operation_id)
+            return job, job.job_id not in operations
 
     def enqueue(self, intent: NovelJobIntent, operation_id: str):
         _require(type(intent) is NovelJobIntent)
@@ -547,8 +634,12 @@ class ManagedNovelJobs:
                 # Source/transport errors are not evidence of storage I/O.
                 # Keep JobService's existing safe built-in classification.
                 raise
-            reason = ("novel_publication_unconfirmed" if pending is not None
-                      else "novel_storage_io")
+            if pending is not None:
+                reason = "novel_publication_unconfirmed"
+            elif isinstance(error, NovelStorageDiskFull):
+                reason = "disk_full"
+            else:
+                reason = "novel_storage_io"
             raise ManagedNovelError(reason_code=reason) from None
 
     def _run_checked(self, job, context):
@@ -575,7 +666,9 @@ class ManagedNovelJobs:
             else:
                 body = self._source.fetch(intent.work_id)
             if intent.expected_source_sha256 is not None:
-                _require(_hash(_canonical(body)) == intent.expected_source_sha256)
+                # The complete-body form keeps requests accepted by older builds valid.
+                _require(intent.expected_source_sha256 in (novel_source_pin(body), _rev20_novel_source_pin(body),
+                                                           _hash(_canonical(body))))
             document = parse_novel_detail(body, work_id=intent.work_id,
                                           expected_author_id=intent.author_id)
             _require(type(self._source) is PinnedNovelSource or not body.get("textEmbeddedImages"))
@@ -614,6 +707,8 @@ class ManagedNovelJobs:
         with self._lock:
             proof = deepcopy(self._journal["jobs"][job.job_id]["pending"])
         _require(saved == self._verified(intent, proof))
+        if self.author_storage:
+            self.author_storage.publish_media(job, 'novel', saved, context.cancel_checkpoint)
 
         def activate():
             with self._lock:
@@ -658,6 +753,19 @@ class ManagedNovelJobs:
             result.append(saved)
         return tuple(result)
 
+    @staticmethod
+    def active_intent(journal,target,active, *, specs=None):
+        row = journal["jobs"][active["job_id"]]
+        accepted = None
+        for spec in journal["intents"].values() if specs is None else specs:
+            candidate = NovelJobIntent(**spec)
+            fingerprint = _hash(active["job_id"].encode("ascii") + b"\0" + _canonical(spec))
+            if candidate.target == target and fingerprint == row["fingerprint"]:
+                accepted = candidate
+                break
+        _require(accepted is not None)
+        return accepted
+
     def current(self, work_id: str, output_format: str = "TXT", *, chapter_ids=()) -> SavedNovel | None:
         with self._lock:
             _require(not self._closing and not self._closed and not self._faulted)
@@ -671,15 +779,7 @@ class ManagedNovelJobs:
             active = deepcopy(self._journal["active"].get(target))
             if active is None:
                 return None
-            row = self._journal["jobs"][active["job_id"]]
-            accepted = None
-            for spec in self._journal["intents"].values():
-                candidate = NovelJobIntent(**spec)
-                fingerprint = _hash(active["job_id"].encode("ascii") + b"\0" + _canonical(spec))
-                if candidate.target == target and fingerprint == row["fingerprint"]:
-                    accepted = candidate
-                    break
-            _require(accepted is not None)
+            accepted = ManagedNovelJobs.active_intent(self._journal,target,active)
         # Never wait for the storage writer while holding the journal lock:
         # save's pre-rename hook needs the journal while owning storage.
         saved = self._verified(accepted, active["proof"])

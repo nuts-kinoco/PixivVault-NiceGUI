@@ -1,11 +1,10 @@
 """Append shadow observations and embed already acquired bytes on CUDA."""
 from collections import OrderedDict, deque
-from contextlib import ExitStack
 from hashlib import sha256
 import logging
 import struct
 from threading import Condition, Event, Lock, Thread, current_thread
-from time import monotonic, time
+from time import monotonic
 
 from .egara_inference import (
     EGARA_BB_SHA256, STYLE, EgaraInference, EgaraInferenceError, EgaraInvalidImage,
@@ -34,27 +33,21 @@ _VARIANTS = {
 _VARIANT_RANK = {'thumb': 0, 'thumb_fallback': 1, 'view': 2}
 
 
-class _LeaseRefreshRequired(Exception):
-    """Refresh a lease before spending its reserved cleanup window."""
-
-
 class VisualPreferenceWorker:
     """Opt-in observer. Inference begins only after an explicit start().
 
     The services owner can attach this observer for metadata-only recording.
-    The services owner supplies the shared GPU lease and a local account fence.
+    CUDA uses the central arbiter; the services owner supplies the local account fence.
     A fresh start resumes an explicit stop, shared GPU release or CUDA failure.
     """
 
     def __init__(self, store, model_path, *, model_sha=EGARA_BB_SHA256, gpu_arbiter=None,
-                 shared_lease=None, scope_current=None, saved_ids=None, provider='cuda'):
+                 scope_current=None, saved_ids=None, provider='cuda'):
         self.store = store
-        self._lease = shared_lease
         self.provider = provider
         self._scope_current = scope_current
         self._saved_ids = saved_ids
         self._retired = Event()
-        self._waiting_for_lease = False
         self._lease_release_unconfirmed = False
         self._in_flight = False
         self._idle_seconds = 0
@@ -89,7 +82,9 @@ class VisualPreferenceWorker:
             return dict(phase=self._phase, error=self._error, indexed=self._indexed,
                         reused=self._reused, invalid_images=self._invalid_images,
                         dropped=self._dropped, pending=len(self._queue) + self._in_flight,
-                        waiting_for_lease=self._waiting_for_lease, automatic=self._idle_seconds > 0,
+                        waiting_for_lease=(self._in_flight and self.provider == 'cuda' and
+                                           self._arbiter.waiting_for_shared_lease),
+                        automatic=self._idle_seconds > 0,
                         analyzing=self._in_flight, pause_reason=self._pause_reason,
                         capture_gaps=self._capture_gaps)
 
@@ -426,24 +421,21 @@ class VisualPreferenceWorker:
 
     def _run(self, unsubscribe):
         predictor = None
-        resources = ExitStack()
-        expires = None
         phase, error = 'stopped', None
 
         def checkpoint():
             if not self._check_running():
                 raise GpuInferenceStopped()
-            if expires is not None and time() + 60 >= expires:
-                raise _LeaseRefreshRequired()
 
         try:
             while True:
-                if self._lease is not None and predictor is not None:
+                if self.provider == 'cuda' and predictor is not None:
                     with self._condition:
                         release = not self._queue or self._last_image + self._idle_seconds > monotonic()
-                    if release or time() + 60 >= expires:
-                        resources.close()
+                    if release:
+                        predictor.close()
                         predictor = None
+                        self._arbiter.return_unused_shared_lease()
                 with self._condition:
                     self._in_flight = False
                     while self._check_running():
@@ -471,34 +463,17 @@ class VisualPreferenceWorker:
                         self._reused += 1
                     continue
                 try:
-                    while True:
-                        try:
-                            if predictor is None and self._lease is not None:
-                                with self._condition:
-                                    self._waiting_for_lease = True
-                                try:
-                                    expires = resources.enter_context(self._lease.acquire(self._cancel))
-                                finally:
-                                    with self._condition:
-                                        self._waiting_for_lease = False
-                            with self._arbiter.stop_scope(cancel=self._cancel, checkpoint=checkpoint):
-                                if predictor is None:
-                                    checkpoint()
-                                    predictor = EgaraInference(self._model_path, provider=self.provider,
-                                        expected_sha256=self._model_sha, allow_runtime_fallback=False,
-                                        gpu_arbiter=self._arbiter, gpu_priority=_GPU_PRIORITY)
-                                    resources.callback(predictor.close)
-                                checkpoint()
-                                vectors, provider = predictor.infer_with_meta(data)
-                                if provider != self.provider or len(vectors.get(STYLE, b'')) != 4096:
-                                    raise EgaraInferenceError('invalid visual style output')
-                                vector = struct.unpack('<1024f', vectors[STYLE])
-                            break
-                        except _LeaseRefreshRequired:
-                            resources.close()
-                            predictor, expires = None, None
-                            if purge_epoch != self.store.capture_event_epoch():
-                                raise VisualPreferenceFenceChanged()
+                    with self._arbiter.stop_scope(cancel=self._cancel, checkpoint=checkpoint):
+                        if predictor is None:
+                            checkpoint()
+                            predictor = EgaraInference(self._model_path, provider=self.provider,
+                                expected_sha256=self._model_sha, allow_runtime_fallback=False,
+                                gpu_arbiter=self._arbiter, gpu_priority=_GPU_PRIORITY)
+                        checkpoint()
+                        vectors, provider = predictor.infer_with_meta(data)
+                        if provider != self.provider or len(vectors.get(STYLE, b'')) != 4096:
+                            raise EgaraInferenceError('invalid visual style output')
+                        vector = struct.unpack('<1024f', vectors[STYLE])
                 except VisualPreferenceFenceChanged:
                     with self._condition:
                         self._dropped += 1
@@ -538,7 +513,10 @@ class VisualPreferenceWorker:
             _LOG.warning('visual preference worker failed')
         finally:
             try:
-                resources.close()
+                if predictor is not None:
+                    predictor.close()
+                    if self.provider == 'cuda':
+                        self._arbiter.return_unused_shared_lease()
             except SharedGpuLeaseReleaseError:
                 phase, error = 'failed', 'lease_release_failure'
                 self._lease_release_unconfirmed = True

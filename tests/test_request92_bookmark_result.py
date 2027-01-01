@@ -8,6 +8,37 @@ from test_original_author_follow import action_stack
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('status,state', [('confirmed', True), ('already', True), ('confirmed', False), ('already', False)])
+async def test_follow_success_message_includes_verified_state(monkeypatch, status, state):
+    class Actions:
+        cached_verified_account_id = '999'
+        def state(self, *args):
+            return SimpleNamespace(pending=False, unknown=False, observed=not state)
+
+    class Request:
+        def __init__(self, services, current):
+            self.actions = services.pixiv_actions
+            self.account = '999'
+            self.cancelled = lambda: not current()
+        async def verify_account(self):
+            return '999'
+        async def submit(self, intent, **kwargs):
+            return SimpleNamespace(status=status, remote_state=state, local_warning=False, reason=None)
+
+    monkeypatch.setattr(module, 'PixivActionRequest', Request)
+    client = Client(ui.page('/_follow_success_message'))
+    try:
+        with client:
+            controls = module.PixivActionButtons(SimpleNamespace(closing=False, pixiv_actions=Actions()))
+            controls.bind('123', '456')
+            assert await controls.click('follow', controls.follow.props['data-action-token'])
+            assert ('フォロー中' if state else '未フォロー') in controls.notice.text
+            controls.close()
+    finally:
+        client.delete()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('result', ['success', 'failure'])
 async def test_bookmark_result_updates_button_and_releases_busy(monkeypatch, result):
     class Actions:
@@ -41,6 +72,7 @@ async def test_bookmark_result_updates_button_and_releases_busy(monkeypatch, res
         with client:
             controls = module.PixivActionButtons(services)
             controls.bind('123', '456')
+            assert 'ブックマークします' in controls._tooltips['bookmark'].text
             token = controls.bookmark.props['data-action-token']
             assert await controls.click('bookmark', token) is (result == 'success')
             assert controls.bookmark.enabled
@@ -113,6 +145,8 @@ async def test_indeterminate_bookmark_reconciles_without_resending(action_stack,
             controls.bind('123', '456')
             assert not await controls.click('bookmark', controls.bookmark.props['data-action-token'])
             assert controls._selections['bookmark'].action == 'reconcile'
+            assert 'ブックマーク結果を確認' in controls._tooltips['bookmark'].text
+            assert controls.bookmark.text in controls.notice.text
             assert posts == ['/ajax/illusts/bookmarks/add']
             before = len(reads)
             present[0] = True
@@ -120,6 +154,7 @@ async def test_indeterminate_bookmark_reconciles_without_resending(action_stack,
             assert len(reads) > before
             assert posts == ['/ajax/illusts/bookmarks/add']
             assert controls.bookmark.text == '\u30d6\u30af\u30de\u89e3\u9664'
+            assert 'ブックマークを解除' in controls._tooltips['bookmark'].text
             controls.close()
     finally:
         client.delete()

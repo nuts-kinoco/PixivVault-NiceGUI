@@ -23,6 +23,10 @@ class DesktopActionRejected(RuntimeError):
     pass
 
 
+class ExternalViewerError(DesktopActionRejected):
+    """Configured external viewer is invalid, missing, or failed to launch."""
+
+
 def protocol_command(executable, script=None):
     """Original HKCU pixivvault command, using the current packaged/development entry."""
     parts=[str(executable)] + ([str(script)] if script is not None else [])
@@ -410,7 +414,7 @@ class WindowsLauncher:
 class DesktopIntegration:
     """Only saved targets in explicitly configured roots can be launched."""
     def __init__(self, *, allowed_roots=(), launcher=None, protocol=None, environment=None, exists=None,
-                 legacy_image_root=None):
+                 legacy_image_root=None, external_viewer=None):
         roots=tuple(native_io_path(p) for p in allowed_roots)
         legacy_root = native_io_path(legacy_image_root) if legacy_image_root is not None else None
         checked_roots = roots if legacy_root is None or legacy_root in roots else (*roots, legacy_root)
@@ -423,7 +427,12 @@ class DesktopIntegration:
         self.launcher=launcher
         self.protocol=protocol
         self.environment=dict(os.environ if environment is None else environment)
+        self._custom_exists=exists is not None
         self.exists=exists or (lambda p:Path(p).is_file())
+        self.external_viewer=external_viewer
+
+    def set_external_viewer(self,viewer):
+        self.external_viewer=viewer
 
     def set_uri_registration(self,enabled,*,confirmed=False):
         if type(enabled) is not bool or confirmed is not True:
@@ -445,7 +454,58 @@ class DesktopIntegration:
                 if self.exists(path): return path
         return None
 
-    def open_saved(self,target,*,original_quarantine=False):
+    def _configured_viewer_raw(self):
+        viewer=self.external_viewer
+        if callable(viewer):
+            try:
+                return viewer()
+            except Exception:
+                raise ExternalViewerError('外部ビューアの設定を読み込めませんでした。設定画面で確認してください。') from None
+        return viewer
+
+    def _resolve_external_viewer(self):
+        raw=self._configured_viewer_raw()
+        if raw is None:
+            return None
+        if isinstance(raw,Path):
+            raw=str(raw)
+        if type(raw) is not str:
+            raise ExternalViewerError('外部ビューアの指定が不正です。実行ファイルのパスを設定し直してください。')
+        text=raw.strip()
+        if not text:
+            return None
+        if any(c in text for c in ('\0','\r','\n')):
+            raise ExternalViewerError('外部ビューアの指定が不正です。実行ファイルのパスを設定し直してください。')
+        path=Path(text)
+        if not path.is_absolute() or '..' in path.parts:
+            raise ExternalViewerError('外部ビューアには実行ファイルの絶対パスを指定してください。')
+        if self._custom_exists:
+            if not self.exists(path):
+                raise ExternalViewerError('指定された外部ビューアが見つかりません。実行ファイルのパスを設定し直してください。')
+            if os.name=='nt' and path.suffix.lower() not in {'.exe','.com','.bat','.cmd'}:
+                raise ExternalViewerError('指定されたファイルは実行ファイル（.exe など）ではありません。外部ビューアの実行ファイルを指定してください。')
+            return path
+        io_path=native_io_path(path)
+        for node in (io_path,*io_path.parents):
+            try:
+                meta=node.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                raise ExternalViewerError('指定された外部ビューアを確認できませんでした。パスとアクセス権限を設定し直してください。') from None
+            if node.is_symlink() or getattr(meta,'st_file_attributes',0)&0x400:
+                raise ExternalViewerError('外部ビューアにリンクは使用できません。実行ファイルを直接指定してください。')
+        if not io_path.exists():
+            raise ExternalViewerError('指定された外部ビューアが見つかりません。実行ファイルのパスを設定し直してください。')
+        if io_path.is_dir():
+            raise ExternalViewerError('外部ビューアにはフォルダではなく実行ファイル（.exe など）を指定してください。')
+        if not io_path.is_file():
+            raise ExternalViewerError('指定された外部ビューアは実行できるファイルではありません。設定を確認してください。')
+        if os.name=='nt' and path.suffix.lower() not in {'.exe','.com','.bat','.cmd'}:
+            raise ExternalViewerError('指定されたファイルは実行ファイル（.exe など）ではありません。外部ビューアの実行ファイルを指定してください。')
+        return logical_path(io_path.resolve())
+
+    def open_saved(self,target,*,original_quarantine=False,retained_selection=None):
         if self.launcher is None: raise DesktopUnavailable('外部ビューアの接続がありません。')
         original=native_io_path(target)
         if any(node.is_symlink() or (node.exists() and getattr(node.lstat(),'st_file_attributes',0)&0x400) for node in (original,*original.parents)):
@@ -456,17 +516,47 @@ class DesktopIntegration:
         if original_quarantine:
             if target != self._original_quarantine or not io_target.is_dir():
                 raise DesktopActionRejected('旧ごみ箱の保存場所を確認できません。')
+        elif getattr(self, 'author_storage', None) and self.author_storage.can_open(target):
+            pass
+        elif retained_selection is not None and self._retained_saved_target(target, retained_selection):
+            pass
         elif not any(target==root or target.is_relative_to(root) for root in self.allowed_roots):
             raise DesktopActionRejected('保存先の範囲外です。')
         if not io_target.exists(): raise DesktopActionRejected('保存場所が見つかりませんでした。')
         if not io_target.is_dir() and target.suffix.lower() not in {'.zip','.jpg','.jpeg','.png','.gif','.webp','.bmp','.tif','.tiff'}:
             raise DesktopActionRejected('対応する保存画像ではありません。')
-        viewer=self._honeyview() if io_target.is_file() and target.suffix.lower()=='.zip' else None
+        custom=False
+        viewer=None
+        if io_target.is_file():
+            configured=self._resolve_external_viewer()
+            if configured is not None:
+                viewer=configured
+                custom=True
+            elif target.suffix.lower()=='.zip':
+                viewer=self._honeyview()
         try:
             if viewer is not None: self.launcher.open_with(viewer,target)
             else: self.launcher.open_default(target)
-        except Exception:
+        except PermissionError:
+            if custom:
+                raise ExternalViewerError('指定された外部ビューアを実行する権限がありません。設定を確認してください。') from None
             raise DesktopActionRejected('ファイルを開けませんでした。') from None
+        except FileNotFoundError:
+            if custom:
+                raise ExternalViewerError('指定された外部ビューアが見つかりません。実行ファイルのパスを設定し直してください。') from None
+            raise DesktopActionRejected('ファイルを開けませんでした。') from None
+        except Exception:
+            if custom:
+                raise ExternalViewerError('指定された外部ビューアを起動できませんでした。実行ファイルを確認して設定し直してください。') from None
+            raise DesktopActionRejected('ファイルを開けませんでした。') from None
+
+
+    @staticmethod
+    def _retained_saved_target(target, selection):
+        from .native_saved_artworks import _PinnedArtworkRoutes
+        return (type(selection) is tuple and len(selection) == 2
+                and type(selection[0]) is _PinnedArtworkRoutes
+                and selection[0].can_open_retained(target, selection[1]))
 
 
 class TrayController:
@@ -597,11 +687,11 @@ class PystrayFactory:
     def __call__(self,on_show,on_exit):
         try:
             import pystray
-            from PIL import Image, ImageDraw
+            from PIL import Image
         except ImportError:
             raise DesktopUnavailable('タスクトレイの実行依存がありません。') from None
-        image=Image.new('RGB',(64,64),(52,152,219))
-        ImageDraw.Draw(image).rectangle((16,16,48,48),fill=(41,128,185))
+        with Image.open(Path(__file__).parent / 'assets' / 'icon.png') as source:
+            image = source.convert('RGBA')
         ready = Event()
         startup_lock = Lock()
         class DiagnosticIcon(pystray.Icon):

@@ -13,7 +13,7 @@ from .desktop_integration import TrayController, PystrayFactory, _tray_failure, 
 from .native_tray_exit import (
     configure_owned_tray_exit, release_owned_tray_exit, send_owned_tray_exit,
     send_owned_tray_restore, send_owned_window_exit,
-    send_owned_vault_close_ready,
+    send_owned_vault_close_ready, send_owned_network_close_ready,
 )
 
 
@@ -27,6 +27,10 @@ class NativeTrayBridge:
         self._exit_lock=RLock()
         self.exit_unconfirmed=False
         self._from_window=False
+        self._window_offer = None
+        self._last_window_serial = 0
+        self._close_generation = 0
+        self._network_fence=None
         self.restore_unconfirmed=False
         self.failed=not configure_owned_tray_exit(app.native,self._exit_token,self._sender)
         self.controller=TrayController(preferences,show=self.restore,hide=self.hide,
@@ -40,7 +44,7 @@ class NativeTrayBridge:
 
     @property
     def available(self):
-        return not self.closed and self.controller.icon is not None
+        return not self.closed and not self.failed and self.controller.icon is not None
 
     def _tray_failed(self):
         self.failed = True
@@ -50,7 +54,7 @@ class NativeTrayBridge:
         _tray_event('shown')
         try:self.controller.start()
         except Exception as error:
-            self.failed=True
+            self._tray_failed()
             _tray_failure('factory', error)
 
     def minimized(self,*_):
@@ -86,6 +90,72 @@ class NativeTrayBridge:
             for owner in owners:owner._native_exit_freeze=True
         return owners
 
+    def hold_jobs_for_folder_switch(self, *, queued_owner=None, recovery_jobs=()):
+        """Fence new work and return the sole running item, if one can finish safely.
+
+        Queued jobs may be fenced only for one explicitly supported durable
+        owner. Paused or ineligible rows remain with the original generation.
+        """
+        from .job_service import FOLDER_RESTORED, STATES, UNFINISHED
+
+        with self._exit_lock:
+            if self.closed or self._native_closed:
+                return (), None, ()
+            owners = self._job_owners()
+            if not owners:
+                return (), None, ()
+            with ExitStack() as stack:
+                for owner in owners:
+                    stack.enter_context(owner._condition)
+                active = None
+                queued = []
+                for owner in owners:
+                    if owner._closing or owner._closed or owner._fatal or owner._native_exit_freeze:
+                        return (), None, ()
+                    if any(job.state not in STATES for job in owner._jobs.values()):
+                        return (), None, ()
+                    running_here = False
+                    for job in owner._jobs.values():
+                        if job.state not in UNFINISHED:
+                            continue
+                        if (owner is queued_owner and job.job_id in recovery_jobs
+                                and (job.state, job.paused_from, job.error_code) ==
+                                    ('paused', 'queued', FOLDER_RESTORED)):
+                            queued.append(job)
+                            continue
+                        if (owner is queued_owner
+                                and (job.state, job.paused_from) in (('queued', None), ('paused', 'queued'))
+                                and job.attempt == 1 and not any((job.done, job.total, job.error_code, job.result))):
+                            queued.append(job)
+                            continue
+                        if active is not None or job.state != 'running' or owner._active != (job.job_id, job.attempt):
+                            return (), None, ()
+                        active = owner, job
+                        running_here = True
+                    if owner._active is not None and not running_here:
+                        return (), None, ()
+                for owner in owners:
+                    owner._native_exit_freeze = True
+            return owners, active, tuple(queued)
+
+    @staticmethod
+    def folder_switch_ready(owners):
+        """True only once a durable terminal state is confirmed for every owner."""
+        from .job_service import STATES, UNFINISHED
+
+        with ExitStack() as stack:
+            for owner in owners:
+                stack.enter_context(owner._condition)
+            if any(owner._closing or owner._closed or owner._fatal or not owner._native_exit_freeze
+                   or any(job.state not in STATES or job.state in {'paused', 'queued'}
+                          for job in owner._jobs.values()) for owner in owners):
+                # If the user pauses an active save, release the switch fence
+                # so the original job can be resumed rather than deadlocked.
+                return None
+            return all(owner._active is None
+                       and not any(job.state in UNFINISHED for job in owner._jobs.values())
+                       for owner in owners)
+
     def hold_idle_jobs(self):
         with self._exit_lock:
             if self.closed or self._native_closed:
@@ -120,7 +190,8 @@ class NativeTrayBridge:
         else:
             return ()
         if not owners or len({id(owner) for owner in owners}) != len(owners):return ()
-        return tuple(sorted(owners,key=id))
+        draining = getattr(self.services, '_draining_save_queues', ())
+        return tuple(sorted(set(owners).union(draining), key=id))
 
     def _window_activity(self):
         owners=self._job_owners()
@@ -142,7 +213,9 @@ class NativeTrayBridge:
 
     def request_exit(self):
         with self._exit_lock:
-            if self.closed or self.failed:return False
+            # A tray factory/thread failure must not suppress the owned
+            # window's ordinary confirmation and drain round-trip.
+            if self.closed or (self.failed and not self._from_window):return False
             if not self._child_ready:
                 self.exit_unconfirmed=True
                 return False
@@ -151,12 +224,20 @@ class NativeTrayBridge:
                 self._idle_lease=self._try_idle_lease()
                 vault=getattr(self.services, 'external_vault', None)
                 options={'prepare_vault': True} if callable(getattr(vault, 'begin_shutdown', None)) else {}
+                if getattr(self.services, 'managed_network_stop', None) is not None:
+                    options['prepare_network'] = True
                 if self._from_window:
                     state = 'idle' if self._idle_lease else self._window_activity()
-                    accepted=send_owned_window_exit(self.app,self._exit_token,state,**options) is True
+                    accepted=send_owned_window_exit(
+                        self.app, self._exit_token, state, window_serial=self._window_offer,
+                        close_generation=self._close_generation, **options
+                    ) is True
                 else:
                     state = False if self._idle_lease else ('active' if self._window_activity() == 'active' else True)
-                    accepted=send_owned_tray_exit(self.app,self._exit_token,state,**options) is True
+                    accepted=send_owned_tray_exit(
+                        self.app, self._exit_token, state,
+                        **({'close_generation': self._close_generation} if self._close_generation else {}), **options
+                    ) is True
             except Exception:
                 accepted=False
             if not accepted:
@@ -176,6 +257,23 @@ class NativeTrayBridge:
                         self.failed=True;self.exit_unconfirmed=True
                         self.last_exit_result='unconfirmed'
                 return
+            if (type(result) is tuple and len(result) == 2 and result[0] == 'prepare_network_close'
+                    and type(result[1]) is int and result[1] > 0):
+                from .native_get_drain import freeze_and_drain, release
+                try:
+                    fence = freeze_and_drain()
+                except Exception:
+                    fence = None
+                with self._exit_lock:
+                    if self.closed:
+                        release(fence)
+                        return
+                    if fence is not None:
+                        self._network_fence = fence
+                    if not send_owned_network_close_ready(self.app, self._exit_token, result[1], fence is not None):
+                        release(fence)
+                        self._network_fence = None
+                continue
             if result=='prepare_vault_close':
                 with self._exit_lock:
                     if self.closed:return
@@ -187,7 +285,34 @@ class NativeTrayBridge:
                 finally:
                     send_owned_vault_close_ready(self.app,self._exit_token)
                 continue
-            if result not in ('ready','cancelled','failed','closed','close_request'):continue
+            if type(result) is tuple and len(result) == 3:
+                kind, second, third = result
+                with self._exit_lock:
+                    if self.closed:
+                        return
+                    if (kind == 'close_request' and type(second) is int and second > self._last_window_serial
+                            and type(third) is int and third == self._close_generation):
+                        self._last_window_serial = second
+                        self._from_window = True
+                        self._window_offer = second
+                        try:
+                            self.controller.exit_from_tray()
+                        finally:
+                            self._window_offer = None
+                            self._from_window = False
+                    elif (kind == 'window_fallback_result' and type(second) is int
+                          and second > self._close_generation and third in ('cancelled', 'failed', 'closed')):
+                        self._close_generation = second
+                        self.last_exit_result = third
+                        self.exit_unconfirmed = third != 'cancelled'
+                        if third != 'closed':
+                            # The child invalidated the queued generation before
+                            # confirming. A live drain cannot have owned its gate.
+                            self._release_idle_lease(self._idle_lease)
+                            self._idle_lease = ()
+                            self.controller.exit_request_unconfirmed()
+                continue
+            if result not in ('ready','cancelled','failed','network_busy','closed'):continue
             with self._exit_lock:
                 if self.closed:return
                 if result=='ready':
@@ -196,15 +321,13 @@ class NativeTrayBridge:
                     # EOF reveal child/channel loss instead of waiting forever.
                     self._sender.close()
                     continue
-                if result=='close_request':
-                    self._from_window=True
-                    try:self.controller.exit_from_tray()
-                    finally:self._from_window=False
-                    continue
                 self.last_exit_result=result
-                if result in ('cancelled','failed'):
+                if result in ('cancelled','failed','network_busy'):
+                    from .native_get_drain import release
+                    release(self._network_fence)
+                    self._network_fence = None
                     self._release_idle_lease(self._idle_lease);self._idle_lease=()
-                    self.exit_unconfirmed=result=='failed'
+                    self.exit_unconfirmed=result!='cancelled'
                     self.controller.exit_request_unconfirmed()
 
     def _on_closed(self,*_):

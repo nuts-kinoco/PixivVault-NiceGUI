@@ -30,7 +30,7 @@ def services(root, following, reader, ledger):
     svc.author_media = AuthorMediaService(svc)
     svc.batch_runs = BatchRunEngine(ServicesPort(svc), ledger, following=following)
     svc.batch_run_ledger = ledger
-    for name in ("start_batch_run", "resume_batch_run", "discard_batch_run", "unified_download_authors",
+    for name in ("_require_save_admission", "start_batch_run", "resume_batch_run", "discard_batch_run", "unified_download_authors",
                  "unified_download_author_snapshot",
                  "author_media_preview_owned"):
         setattr(svc, name, getattr(ApplicationServices, name).__get__(svc))

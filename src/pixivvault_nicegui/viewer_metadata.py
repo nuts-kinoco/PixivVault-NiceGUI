@@ -17,6 +17,9 @@ class _PlainText(HTMLParser):
 
 
 def pixiv_url(identity, *, author=False):
+    if not author and type(identity) is str and identity.startswith('novel:'):
+        value = positive_id(identity.removeprefix('novel:'))
+        return f'https://www.pixiv.net/novel/show.php?id={value}' if value else None
     value=positive_id(identity)
     return ('https://www.pixiv.net/users/' if author else 'https://www.pixiv.net/artworks/')+value if value else None
 
@@ -162,7 +165,8 @@ class BorrowedAuthorRead:
             offset = previous.next_offset if previous is not None else 0
             session = previous.session if previous is not None else None
             with (read_deadline_scope(time.monotonic() + MAX_OPERATION_SECONDS),
-                  request_scope(checkpoint=checkpoint, before_send=self.require_current, allow_retry=False)):
+                  request_scope(checkpoint=checkpoint, before_send=self.require_current,
+                                allow_retry=False, wait_for_local_read_gate=True)):
                 packet = self.vault.user_illusts(self.author_id, offset=offset,
                                                 page_session=session, with_page_session=True)
             checkpoint()
@@ -278,6 +282,7 @@ class ViewerRead:
         self.author = None
         self.thumbnail_url = None
         self._epoch = None
+        self._validation = None
 
     def _check(self):
         from .premium_read import VaultError
@@ -288,14 +293,16 @@ class ViewerRead:
             if self._epoch != snapshot():
                 raise VaultError('stale-session')
 
-    def _run(self, operation):
+    def _run(self, operation, *, max_seconds=None):
         import time
         from .pixiv_read_client import MAX_OPERATION_SECONDS, read_deadline_scope
         from .premium_read import (VaultError, borrow_enabled, borrow_failure, own_read_scope,
                                    require_borrow_ready)
         from .request_policy import request_scope
-        with self._lock, read_deadline_scope(time.monotonic() + MAX_OPERATION_SECONDS):
+        seconds = MAX_OPERATION_SECONDS if max_seconds is None else max_seconds
+        with self._lock, read_deadline_scope(time.monotonic() + seconds):
             self._check()
+            self._validation = None
             try:
                 if not self.own_once and self._epoch is None:
                     if not borrow_enabled(self.vault):
@@ -303,7 +310,7 @@ class ViewerRead:
                     require_borrow_ready(self.vault)
                     snapshot = getattr(self.vault, 'viewer_read_epoch', None)
                     self._epoch = snapshot() if snapshot is not None else None
-                with (request_scope(checkpoint=self._check, allow_retry=False),
+                with (request_scope(checkpoint=self._check, allow_retry=False, wait_for_local_read_gate=True),
                       own_read_scope(self.vault, explicit=self.own_once)):
                     value = operation()
                     self._check()
@@ -318,6 +325,7 @@ class ViewerRead:
                     import logging
                     logging.getLogger(__name__).warning(json.dumps({
                         'event': 'borrowed_viewer_read_failed', 'reason': error.code,
+                        'check': self._validation or 'route',
                     }, separators=(',', ':')))
                 raise borrow_failure(self.vault, error, self.own_reader, '',
                                      extra_codes=diagnostic_codes) from None
@@ -336,6 +344,7 @@ class ViewerRead:
             app = False
         elif not app:
             try:
+                self._validation = 'public-detail-envelope'
                 raw = self.vault.public_illust(self.work_id)
                 if (raw is None or raw == {} or (type(raw) is dict
                         and (raw.get('isMasked') is True or raw.get('xRestrict') in (1, 2)
@@ -348,13 +357,18 @@ class ViewerRead:
                     raise
                 app = True
         if app:
+            self._validation = 'app-detail-envelope'
             raw = self.vault.illust_detail(self.work_id)
-        if type(raw) is not dict or positive_id(raw.get('id')) != self.work_id:
+        self._validation = 'work-id'
+        if (type(raw) is not dict
+                or positive_id(raw.get('id') if app else raw.get('id', raw.get('illustId'))) != self.work_id
+                or not app and 'illustId' in raw and positive_id(raw['illustId']) != self.work_id):
             raise VaultError('invalid-response')
         if app and borrowed_work_unavailable(raw):
             raise VaultError('borrow-unsupported')
         author = raw.get('user') if app else {'id': raw.get('userId'), 'name': raw.get('userName')}
         aid = positive_id(author.get('id')) if type(author) is dict else None
+        self._validation = 'author-id'
         if self.author_id is not None and aid is not None and aid != self.author_id:
             raise VaultError('invalid-response')
         self.author_id = aid or self.author_id
@@ -388,12 +402,16 @@ class ViewerRead:
         if self._pages is not None:
             return
         if self.own_once:
+            if self.known_animation or self.kind == 2:
+                self.kind = 2
+                return
             self._pages = self.own_reader.get_artwork_pages(self.work_id)
             return
         count = None
         if self.known_multiple and self.restriction == 0 and not self.known_animation and self._raw is None:
             # The page response already contains the first image and every
             # subsequent URL. Leave description/counters to the details pane.
+            self._validation = 'public-pages-envelope'
             rows = self.vault.public_illust(self.work_id, pages=True)
             url_key, view_key = 'urls', 'regular'
         else:
@@ -417,24 +435,36 @@ class ViewerRead:
             else:
                 count = _optional_number(raw.get('pageCount'))
                 url_key, view_key = 'urls', 'regular'
-                rows = (self.vault.public_illust(self.work_id, pages=True) if count != 1
-                        else [raw])
+                # A detail can have only thumbnail variants. The original
+                # viewer reads /pages for the regular image even for one page.
+                self._validation = 'public-pages-envelope'
+                if count == 1 and _first_valid_image(raw.get('urls'), 'regular', 'original'):
+                    rows = [raw]
+                else:
+                    rows = self.vault.public_illust(self.work_id, pages=True)
+        self._validation = 'page-count'
         if (type(rows) is not list or not 1 <= len(rows) <= MAX_ARTWORK_PAGES
                 or count is not None and len(rows) != count):
             raise VaultError('invalid-response')
         pages, originals = [], []
         for row in rows:
+            self._validation = 'page-shape'
             urls = row.get(url_key) if type(row) is dict else None
             if type(urls) is not dict:
                 raise VaultError('invalid-response')
             self._remember_thumbnail(urls)
             original = _first_valid_image(urls, 'original')
             view = _first_valid_image(urls, view_key) or original
+            self._validation = 'page-url'
             if view is None:
                 raise VaultError('invalid-response')
             pages.append(view)
             originals.append(original)
-        if len(set(pages)) != len(pages) or self.first_page is not None and pages[0] != self.first_page:
+        self._validation = 'duplicate-page'
+        if len(set(pages)) != len(pages):
+            raise VaultError('invalid-response')
+        self._validation = 'first-page'
+        if self.first_page is not None and pages[0] != self.first_page:
             raise VaultError('invalid-response')
         self._pages = tuple(pages)
         self._originals = tuple(originals)
@@ -492,6 +522,7 @@ class ViewerRead:
         def read():
             if self.own_once:
                 return self.own_reader.get_ugoira_manifest(work_id)
+            self._validation = 'animation-manifest'
             raw = self.vault.ugoira_metadata(work_id)
             urls = raw.get('zip_urls') if type(raw) is dict else None
             for variant in ('original', 'medium'):
@@ -511,11 +542,14 @@ class ViewerRead:
         return self._run(read)
 
     def get_ugoira_archive(self, manifest):
+        from .pixiv_read_client import LARGE_MEDIA_MAX_SECONDS
         if manifest.work_id != self.work_id:
             raise ValueError('viewer work identity changed')
         if self.own_once:
-            return self._run(lambda: self.own_reader.get_ugoira_archive(manifest))
-        return self._run(lambda: self.images.get_ugoira_archive(manifest.archive_url))
+            return self._run(lambda: self.own_reader.get_ugoira_archive(manifest),
+                             max_seconds=LARGE_MEDIA_MAX_SECONDS)
+        return self._run(lambda: self.images.get_ugoira_archive(manifest.archive_url),
+                         max_seconds=LARGE_MEDIA_MAX_SECONDS)
 
     def require_current_view(self):
         self._check()

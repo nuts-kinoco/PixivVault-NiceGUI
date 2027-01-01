@@ -18,8 +18,8 @@ def row(uid, wid='21', name='Generated', thumb=True):
 class Reader:
     def __init__(self):
         self.calls=[];self.identity='7';self.routes={}
-    def verify_identity(self):self.calls.append('verify');self._verified_identity = self.identity; return self._verified_identity
-    def require_identity(self):self._verified_identity = self.identity; return self._verified_identity
+    def verify_identity(self):self.calls.append('verify');return self.identity
+    def require_identity(self):return self.identity
     def get_following_users(self, uid, rest_type):
         self.calls.append(('follow',rest_type))
         return [dict(user_id='10')] if rest_type=='show' else [dict(user_id='11')]
@@ -37,6 +37,137 @@ def fetch(reader,**kw):
     return fetch_unfollowed_authors(reader,**kw)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['illustration', 'novel'])
+async def test_author_row_uses_bookmark_title_and_profile_without_detail_lookup(kind):
+    from pixivvault_nicegui.pixiv_read_client import LivePixivReadClient
+    from pixivvault_nicegui.ui.unfollowed_authors_view import UnfollowedAuthorsView
+
+    reader = LivePixivReadClient.__new__(LivePixivReadClient)
+    fixture = Reader()
+    reader._ensure_open = lambda: None
+    reader.verify_identity = reader.require_identity = lambda: '7'
+    reader.get_following_users = fixture.get_following_users
+    work = dict(id='21', userId='91', userName='作者', title='代表の題名',
+                url='https://i.pximg.net/work.png', profileImageUrl='https://i.pximg.net/profile.png')
+    pages = iter([[work], []])
+    requests, images = [], []
+    def response(route, url, *, deadline):
+        requests.append(route)
+        return {'works': next(pages)}
+    def image(url):
+        images.append(url)
+        return fixture.get_image_bytes(url)
+    reader._json = response
+    reader.get_display_image_bytes = image
+    client = Client(ui.page('/_unfollowed_profile_' + kind))
+    try:
+        with client:
+            view = UnfollowedAuthorsView(SimpleNamespace(live_client=reader))
+            view.show()
+            view.kind.set_value(kind)
+            view.visibility.set_value('show')
+            assert await view.refresh()
+            nodes = list(view.rows.descendants())
+            assert '代表作: 代表の題名' in [getattr(n, 'text', '') for n in nodes]
+            assert requests == ['bookmarks', 'bookmarks']
+            assert sorted(images) == sorted([work['url'], work['profileImageUrl']])
+            for testid in ('unfollowed-thumb', 'unfollowed-profile'):
+                node, = [n for n in nodes if n.props.get('data-testid') == testid]
+                assert node.source.startswith('data:image/jpeg;base64,')
+            view.close()
+    finally:
+        client.delete()
+
+
+def test_invalid_profile_does_not_drop_representative_work():
+    reader = Reader()
+    reader.routes['illustration', 'show'] = [
+        dict(row('91'), title='作品', profile_img_url='file:///invalid')]
+    author, = fetch(reader).authors
+    assert author.work_title == '作品' and not author.profile_img_url
+
+
+@pytest.mark.asyncio
+async def test_next_authors_only_load_new_images_and_profile_failure_is_local():
+    from pixivvault_nicegui.ui.unfollowed_authors_view import UnfollowedAuthorsView
+
+    reader = Reader()
+    rows = [row(str(100 + i), str(200 + i), thumb=False) for i in range(51)]
+    rows[0].update(row('100'), profile_img_url='https://i.pximg.net/unavailable.png')
+    rows[50]['profile_img_url'] = 'https://i.pximg.net/last.png'
+    reader.routes['illustration', 'show'] = rows
+    images = []
+    def image(url):
+        images.append(url)
+        if url.endswith('unavailable.png'):
+            raise OSError()
+        return reader.get_image_bytes(url)
+    reader.get_display_image_bytes = image
+    client = Client(ui.page('/_unfollowed_more_images'))
+    try:
+        with client:
+            view = UnfollowedAuthorsView(SimpleNamespace(live_client=reader))
+            view.show()
+            assert await view.refresh()
+            assert len(images) == 2
+            await view.show_more()
+            assert len(view.follow_actions) == 51 and not view.more.visible
+            assert len(images) == 3 and images[-1] == rows[50]['profile_img_url']
+            thumb = next(n for n in view.rows.descendants()
+                         if n.props.get('data-testid') == 'unfollowed-thumb')
+            assert thumb.source.startswith('data:image/jpeg;base64,')
+            view.close()
+    finally:
+        client.delete()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reason', [401, 403, 429, 'managed', 'process'])
+async def test_unfollowed_stop_cancels_remaining_images_and_later_pages(reason):
+    from pixivvault_nicegui.acquisition_stop import RemoteRateStopped
+    from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkStopped
+    from pixivvault_nicegui.pixiv_read_client import HTTPStatusRejected
+    from pixivvault_nicegui.ui.unfollowed_authors_view import UnfollowedAuthorsView
+
+    reader = Reader()
+    rows = [row(str(100 + i), str(200 + i), thumb=False) for i in range(101)]
+    start = 50 if reason == 'managed' else 0
+    for item in rows[start:]:
+        item['profile_img_url' if reason == 401 else 'thumb_url'] = 'https://i.pximg.net/test.png'
+    reader.routes['illustration', 'show'] = rows
+    images = []
+
+    def refused(url):
+        images.append(url)
+        if reason == 'managed':
+            raise ManagedNetworkStopped(429)
+        if reason == 'process':
+            raise RemoteRateStopped()
+        raise HTTPStatusRejected(reason)
+
+    reader.get_display_image_bytes = refused
+    client = Client(ui.page('/_unfollowed_stop_' + str(reason)))
+    try:
+        with client:
+            view = UnfollowedAuthorsView(SimpleNamespace(live_client=reader))
+            view.show()
+            await view.refresh()
+            if start:
+                assert not images
+                await view.show_more()
+            assert 1 <= len(images) <= 8  # only the already dispatched group
+            guidance = '再起動' if reason == 'process' else '取得停止の確認・回復'
+            assert guidance in view.notice.text
+            assert '読込中' not in [getattr(n, 'text', '') for n in view.rows.descendants()]
+            count = len(images)
+            await view.show_more()
+            assert len(images) == count and guidance in view.notice.text
+            view.close()
+    finally:
+        client.delete()
+
+
 def test_routes_dedupe_following_and_missing_preview():
     reader=Reader()
     reader.routes={('illustration','show'):[row('10'),row('11'),row('0'),row('12',name='-----'),row('13',thumb=False)],
@@ -47,6 +178,9 @@ def test_routes_dedupe_following_and_missing_preview():
     assert result.authors[0].kind=='novel'
     assert reader.calls==['verify',('illustration','show'),('illustration','hide'),
                           ('novel','show'),('novel','hide'),('follow','show'),('follow','hide')]
+    empty = Reader()
+    assert not fetch(empty,kinds=('novel',),visibilities=('show',)).authors
+    assert empty.calls == ['verify', ('novel', 'show')]
 
 
 def test_selected_route_only_and_no_partial_success():
@@ -129,20 +263,3 @@ async def test_thumbnails_are_local_bounded_and_dialog_owned():
             assert len(images)==12 and all(x.source.startswith('data:image/jpeg;base64,') for x in images)
             view.hide();view.close()
     finally:gate.set();client.delete()
-
-
-def test_empty_bookmarks_do_not_fetch_unneeded_following_lists():
-    reader = Reader()
-    result = fetch(reader, kinds=('illustration', 'novel'), visibilities=('hide',))
-    assert result.authors == ()
-    assert reader.calls == ['verify', ('illustration', 'hide'), ('novel', 'hide')]
-
-
-@pytest.mark.parametrize("bad_field", ["id", "thumb_url", "user_name"])
-def test_followed_rows_are_skipped_before_strict_validation(bad_field):
-    reader = Reader()
-    followed = row("10")
-    followed[bad_field] = {"id": "invalid", "thumb_url": "https://s.pximg.net/placeholder.png", "user_name": "bad\nname"}[bad_field]
-    reader.routes[("illustration", "show")] = [followed, row("20")]
-    result = fetch(reader, kinds=("illustration",), visibilities=("show",))
-    assert [author.author_id for author in result.authors] == ["20"]

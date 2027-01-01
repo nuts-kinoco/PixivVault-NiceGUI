@@ -4,8 +4,14 @@ import sqlite3
 from dataclasses import replace
 from uuid import uuid4
 from nicegui import ui
+from .artwork_status import DETAIL_UNCONFIRMED
+from ..pixiv_read_client import ArtworkDetailUnconfirmed
 from ..author_media import AuthorMediaCandidate, AuthorTargetChanged, AuthorZipSettingChanged
 from .job_views import _accepted_call, _browser_event
+from .action_controls import label_compact_select
+
+LABELS={'new':'新規','updated':'更新','restored':'復帰','missing':'実物欠損','unknown':'判定保留','skipped':'保存済み'}
+PREVIEWING='差分を確認しています…'
 
 
 class AuthorMediaView:
@@ -48,6 +54,7 @@ class AuthorMediaView:
             self.zip_revision=None
             with ui.row():
                 self.zip_choice=ui.select({'inherit':'ZIP: 全体設定に従う','on':'ZIP: この作者を有効','off':'ZIP: この作者を無効'},value='inherit').props('data-testid=author-zip-choice')
+                label_compact_select(self.zip_choice, 'この作者のZIP保存設定')
                 self.zip_save=ui.button('ZIP設定を保存').props('data-testid=author-zip-save')
             with ui.row().classes('items-center'):
                 self.setting_status=ui.label().classes('pv-subtitle').props('role=status data-testid=author-media-setting-status')
@@ -217,16 +224,26 @@ class AuthorMediaView:
         generation=self.generation
         snapshot=self._snapshot()
         self.rows=(); self.selected.clear(); self.selection_snapshot=None
+        self.status.set_text(PREVIEWING)
         self.render()
+        def is_current():
+            # Leaving this author stops the remaining reads as well.
+            return self._valid() and self.generation==generation and self._snapshot()==snapshot
         try:
             rows=[]
             setting_source=getattr(getattr(self.services,'author_media',None),'author_target',None)
+            preview = self.services.author_media_preview
+            save_read = getattr(self.services, '_run_save_read', None)
+            reader = getattr(self.services, 'live_client', None)
             for author in snapshot[1]:
                 setting_before=(await asyncio.to_thread(setting_source,author.user_id)
                                 if snapshot[2]=='author' and callable(setting_source) else None)
-                found=await asyncio.to_thread(self.services.author_media_preview,author.user_id,
-                    target_type=None if snapshot[2]=='author' else snapshot[2],
-                    novel_format=snapshot[3],ugoira_format=snapshot[4])
+                options = dict(target_type=None if snapshot[2] == 'author' else snapshot[2],
+                               novel_format=snapshot[3], ugoira_format=snapshot[4])
+                if save_read is None:
+                    found = await asyncio.to_thread(preview, author.user_id, **options)
+                else:
+                    found = await save_read(reader, preview, author.user_id, is_current=is_current, **options)
                 if not self._valid() or self.generation!=generation or self._snapshot()!=snapshot:
                     return False
                 if setting_before is not None:
@@ -244,15 +261,26 @@ class AuthorMediaView:
             self.rows=tuple(rows); self.shown=50
             self.selected={c.key for c in rows if c.eligible}
             self.selection_snapshot=snapshot
-            self.status.set_text(('作者別設定で' if snapshot[2]=='author' else '今回指定した共通対象で')
+            counts={value:0 for value in LABELS}
+            for c in rows:
+                counts[c.difference.value]+=1
+            self.status.set_text('・'.join(f'{LABELS[value]} {counts[value]} 件' for value in ('new','updated','restored','missing'))
+                +f"（保存済み {counts['skipped']} 件・判定保留 {counts['unknown']} 件）。"
+                +('作者別設定で' if snapshot[2]=='author' else '今回指定した共通対象で')
                 +f'差分 {len(rows)} 件・選択 {len(self.selected)} 件。表示は50件ずつ、受付は全選択分を対象にします')
             return True
-        except Exception:
-            if self._valid(): self.status.set_text('全件確認に失敗しました。受付はしていません。再確認できます')
+        except Exception as error:
+            if is_current() and self._snapshot()==snapshot:
+                from ..comm_diagnostics import record_ui_failure
+                record_ui_failure('media_preview', error, self.services)
+                self.status.set_text('全件確認に失敗しました。受付はしていません。再確認できます')
             return False
         finally:
             self.busy=False
-            if not self.closed: self.render()
+            if not self.closed:
+                if is_current() and self.status.text==PREVIEWING:
+                    self.status.set_text('')
+                self.render()
 
     def _select(self,key,value,generation):
         if not self._valid() or self.busy or generation!=self.generation or self.selection_snapshot!=self._snapshot(): return
@@ -287,7 +315,6 @@ class AuthorMediaView:
         self._sync_author_settings()
         self.setting_author.set_enabled(self._valid() and not self.busy and bool(choices))
         self.list.clear()
-        labels={'new':'新規','updated':'更新','restored':'復帰','missing':'実物欠損','unknown':'判定保留','skipped':'保存済み'}
         kinds={'illustration':'イラスト','ugoira':'うごイラ','novel':'小説'}
         with self.list:
             for c in self.rows[:self.shown]:
@@ -295,7 +322,7 @@ class AuthorMediaView:
                     choice=ui.checkbox(f'{kinds[c.kind]} · {c.title} · {c.work_id}',value=c.key in self.selected)
                     choice.on_value_change(lambda e,key=c.key,gen=self.generation:self._select(key,e.value,gen))
                     choice.set_enabled(self._valid() and not self.busy and c.eligible and self.selection_snapshot==self._snapshot())
-                    ui.label(labels[c.difference.value]).classes('pv-counter')
+                    ui.label(LABELS[c.difference.value]).classes('pv-counter')
             if len(self.rows)>self.shown:
                 ui.button('差分をもっと見る',on_click=lambda gen=self.generation:self._more(gen)).props('flat no-caps')
         self._render_setting_controls()
@@ -324,6 +351,7 @@ class AuthorMediaView:
                 or self.selection_snapshot!=self._snapshot()): return False
         self.busy=True
         accepted=0; failed=False; setting_changed=False
+        unconfirmed=False
         generation=self.generation
         origins={a.user_id:a.origin for a in self.selection_snapshot[1]}
         self.render()
@@ -339,6 +367,9 @@ class AuthorMediaView:
                 try:
                     await _accepted_call(self.services.enqueue_author_media,candidate,operation,
                                          origin=origins[candidate.author_id])
+                except ArtworkDetailUnconfirmed:
+                    unconfirmed=True; failed=True
+                    break
                 except AuthorTargetChanged:
                     setting_changed=True; failed=True
                     self._changed()
@@ -348,7 +379,9 @@ class AuthorMediaView:
                 self.selected.discard(candidate.key); accepted+=1
                 self.operations.pop(signature,None)
             if self._valid():
-                if setting_changed:
+                if unconfirmed:
+                    self.status.set_text(f'{accepted} 件を受付しました。' + DETAIL_UNCONFIRMED)
+                elif setting_changed:
                     self.status.set_text(
                         f'{accepted} 件を受付しました。別の画面で作者設定が変更されました。'
                         '差分を再確認してから未受付分を選んでください')

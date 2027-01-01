@@ -11,6 +11,8 @@ from pixivvault_nicegui.ui.external_vault_view import ExternalVaultView
 from test_external_vault import FixtureTransport
 from test_required_vault_controls import event
 
+pytestmark = pytest.mark.usefixtures("synthetic_vault_device_settings")
+
 
 class EnabledGate:
     def status(self):

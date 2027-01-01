@@ -10,6 +10,7 @@ import json,os,re,logging
 from .fs_paths import native_io_path
 from .managed_downloads import _read_bounded,_write,_safe_path,_fsync_dir
 from .legacy_zip_export import _INVALID_FILENAME
+from .job_failure import TargetExistsConflict
 from . import ugoira_storage
 from .managed_ugoira import MAX_GIF_BYTES, MAX_INTENT_BYTES
 
@@ -99,8 +100,8 @@ def destinations(identity,title,author,relative):
     return (mirror,) if 'author_folder' in identity and identity['author_folder'] is None else (Path(master)/suffix,mirror)
 
 
-def novel_snapshot(services,wid,fmt):
-    saved=services.novel_jobs.current(wid,fmt)
+def novel_snapshot(services,wid,fmt,*,saved=None):
+    if saved is None:saved=services.novel_jobs.current(wid,fmt)
     if saved is None:raise ValueError('saved novel unavailable')
     root=native_io_path(services.novel_jobs.store.root);folder=(root/saved.relative_receipt).parent
     raw=_read_bounded(root/saved.relative_receipt,65536)
@@ -119,9 +120,14 @@ def novel_snapshot(services,wid,fmt):
     return dict(proof=saved.receipt_sha256,author_id=receipt['author_id'],title=title,author=author,files=files)
 
 
-def ugoira_snapshot(services,wid,fmt,use_work_folder=False):
-    owner=services.ugoira;entry=owner.current(wid,fmt)
+def ugoira_snapshot(services,wid,fmt,use_work_folder=False,*,entry=None,_producing=False):
+    owner=services.ugoira
+    if entry is None:entry=owner.current(wid,fmt)
     if entry is None:raise ValueError('saved ugoira unavailable')
+    from .saved_media_guard import require_ugoira_generation, UNTRACKED
+    status = require_ugoira_generation(owner, entry['job_id'], entry['proof']['receipt'], producing=_producing)
+    if status == UNTRACKED and not _producing and owner.current(wid, fmt) != entry:
+        raise ValueError('saved ugoira generation changed')
     spec=entry['spec'];proof=entry['proof'];receipt_path=owner.root/proof['receipt']
     folder=receipt_path.parent
     title=spec['title'];safe=_INVALID_FILENAME.sub('_',title)+'('+wid+')';files=[]
@@ -222,8 +228,13 @@ def export_media(exports,identity,context,manifest):
             target=base/relative
             exports._io_operation='media_projection_hardlink';_safe_path(target.parent);target.parent.mkdir(parents=True,exist_ok=True)
             if target.exists():
-                exports._owned_bytes(target,projected_sha)
-                if not os.path.samefile(body,target):raise ValueError('unowned media projection collision')
+                try:exports._owned_bytes(target,projected_sha)
+                except PermissionError:
+                    raise TargetExistsConflict('unowned media projection collision') from None
+                except ValueError as error:
+                    if str(error)=='projection bytes changed':raise TargetExistsConflict('unowned media projection collision') from None
+                    raise
+                if not os.path.samefile(body,target):raise TargetExistsConflict('unowned media projection collision')
             else:
                 os.link(body,target)
                 _fsync_dir(target.parent)

@@ -13,6 +13,7 @@ the job states. Tests supply a fake port; the app supplies `ServicesPort`.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import Condition, RLock, Thread
 from types import MappingProxyType
@@ -23,16 +24,18 @@ from uuid import uuid4
 
 from .account_scope import AccountMismatch, AccountScope, OwnedListing, require_same_account
 from .author_download import Difference
+from .retained_save import RetainedAlreadySaved, retained_save
 from .batch_runs import COUNTERS, BatchRunError, RunHandle
-from .managed_network_stop_gate import (ManagedNetworkGateBusy, ManagedNetworkGateStorageError,
-                                        ManagedNetworkStopped)
+from .acquisition_stop import is_gate_lock_contention, stop_code
+from .request_policy import SAVE_GATE_WAIT_SECONDS, check_read_gate, request_scope, wait_on_request_pause
 
 BETWEEN_AUTHORS = (4.0, 6.0)          # original core.py:2269 random.uniform(4.0, 6.0)
 MAX_IN_FLIGHT = 16                    # unfinished jobs the engine itself keeps queued
 RETIRE_EVERY = 500                    # finished jobs after which the capped ledgers are freed
 RETIRE_WAIT_SECONDS = 60.0            # how long to hold back new work for that, at most
 SETTLE_EVERY = 16                     # finished jobs between proof-binding passes (job window is 50)
-_ADMISSION_PAUSES = {'admission_blocked': 'network_stopped',
+_ADMISSION_PAUSES = {'verification_pending': 'verification_pending', 'retry_pending': 'retry_pending',
+                     'admission_blocked': 'network_stopped',
                      'admission_unavailable': 'network_gate_unavailable'}
 POLL_SECONDS = 0.25
 _TERMINAL_JOBS = ('done', 'error', 'stopped')
@@ -83,8 +86,12 @@ def _queue_full(error):
     return 'queue capacity reached' in text or text == 'job queue is full'
 
 
-def _gate_error(error):
-    return isinstance(error, (ManagedNetworkStopped, ManagedNetworkGateStorageError))
+def _propagate_stop(error):
+    if isinstance(error, GateClosed):
+        raise
+    code = stop_code(error)
+    if code:
+        raise GateClosed(code) from None
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +113,7 @@ class RunResult:
 class BookmarkRunInput:
     scope: AccountScope | None
     records: tuple
+    scoped: bool = False
 
 
 class ServicesPort:
@@ -119,9 +127,13 @@ class ServicesPort:
         return bool(getattr(self.s, 'closing', False))
 
     def require_allowed(self):
+        from .home_verification import require_open
+        require_open()
         integration = getattr(self.s, 'managed_network_stop', None)
         if integration is not None:
             integration.require_allowed()
+        if getattr(self.s, 'process_rate_stopped', False):
+            raise GateClosed('process_rate_stopped')
 
     def author_target(self, author_id):
         media = getattr(self.s, 'author_media', None)
@@ -145,8 +157,55 @@ class ServicesPort:
 
     def enqueue(self, candidate, operation_id):
         record = getattr(candidate, 'record', None)
-        if record is not None:        # a bookmark: the managed illustration path, as the old screen does
-            job, created = self.s.enqueue_managed_download(record, operation_id, return_created=True)
+        if record is not None:
+            storage = getattr(self.s.managed_downloads, 'author_storage', None)
+            scope = candidate.scope
+            if scope is not None:
+                self.verify_author_scope(scope)
+            from .bookmark_run import media_format
+            fmt = media_format(self.s, candidate.kind) if candidate.kind != 'illustration' else None
+            from .retained_save import has_accepted_operation
+            accepted = has_accepted_operation(getattr(self.s, 'jobs', None), operation_id)
+            if not accepted and retained_save(self.s, candidate.kind, candidate.work_id, candidate.author_id,
+                    page_count=getattr(candidate, 'page_count', None),
+                    illustration_type=getattr(candidate, 'work_type', None), output_format=fmt) is not None:
+                raise RetainedAlreadySaved()
+            if storage or candidate.kind != 'illustration':
+                if scope is None:
+                    scope = AccountScope(self.s.save_exports.account, self.s.live_client)
+                    self.verify_author_scope(scope)
+                if storage:
+                    require_same_account(scope.account_id, self.s.save_exports.account)
+                    storage.remember_bookmark(operation_id, candidate.author_id, candidate.kind, candidate.work_id)
+                if candidate.kind != 'illustration':
+                    with request_scope(checkpoint=self.s._save_read_checkpoint, wait_for_save_gate=True):
+                        if candidate.kind == 'novel':
+                            from .novel_save_presentation import NovelSavePresentation
+                            presentation = NovelSavePresentation(self.s)
+                            presentation.select(candidate.work_id, candidate.author_id)
+                            selection = presentation.preview(candidate.work_id, fmt)
+                            self.verify_author_scope(scope)
+                            if not accepted and getattr(selection, 'saved', None) is not None:
+                                raise RetainedAlreadySaved()
+                            job = self.s.enqueue_novel_export(selection.intent, operation_id)
+                        else:
+                            selection = self.s.ugoira.preview(candidate.work_id, candidate.author_id, fmt)
+                            self.verify_author_scope(scope)
+                            if not accepted and getattr(selection, 'saved', None) is not None:
+                                raise RetainedAlreadySaved()
+                            job = self.s.enqueue_ugoira_selection(selection, operation_id)
+                    return job.job_id, True
+            if candidate.scope is not None:
+                # A scoped listing is not a full cache refresh. Bind only the
+                # selected work for the duration of admission.
+                owner = uuid4().hex
+                self.s.remember_managed_work_id(owner, record)
+                try:
+                    job, created = self.s.enqueue_managed_download(record, operation_id, owner=owner, return_created=True)
+                finally:
+                    self.s.release_managed_owner(owner)
+            else:
+                job, created = self.s.enqueue_managed_download(record, operation_id, return_created=True)
             return job.job_id, bool(created)
         job, created, _ = self.s.enqueue_author_media(candidate, operation_id, origin='follow')
         return job.job_id, bool(created)
@@ -155,6 +214,10 @@ class ServicesPort:
         """Classify one visibility of this execution’s frozen bookmark input."""
         from .bookmark_run import classify
         owner = self.s.managed_downloads
+        if (getattr(owner, 'author_storage', None) or
+                getattr(self.s, 'author_media', None)):
+            from .bookmark_run import classify_native
+            return classify_native((r for r in records if r.visibility == visibility), self.s)
 
         def saved(work_id):
             try:
@@ -162,6 +225,22 @@ class ServicesPort:
             except Exception:
                 return False
         return classify((r for r in records if r.visibility == visibility), is_saved=saved)
+
+    def project_local_bookmark(self, candidate, scope, check):
+        from .bookmark_local import project
+        storage = getattr(self.s.managed_downloads, 'author_storage', None)
+        if storage is None:
+            raise ValueError('bookmark storage unavailable')
+        scope = scope or AccountScope(self.s.save_exports.account, self.s.live_client)
+
+        def checkpoint():
+            check()
+            self.verify_author_scope(scope)
+            require_same_account(scope.account_id, self.s.save_exports.account)
+
+        checkpoint()
+        project(storage, account=scope.account_id, aid=candidate.author_id, wid=candidate.work_id,
+                count=candidate.page_count, layout=candidate.local_projection, check=checkpoint)
 
     def _owner(self, kind):
         media = getattr(self.s, 'author_media', None)
@@ -259,6 +338,11 @@ class BatchRunEngine:
         self._next_drain_at = retire_every
         self._monotonic = monotonic
         self._cond = Condition(RLock())
+        self._pause_generation = 0
+        self._profile_transition = False
+        self._profile_admission_sealed = False
+        self._profile_shutdown = False
+        self._download_state = None
         self._stop = False
         self._paused = False
         self._current = None
@@ -273,9 +357,27 @@ class BatchRunEngine:
     def active(self):
         return self.state in ('running', 'paused', 'stopping')
 
+    @contextmanager
+    def reserve_idle_for_profile(self, *, allow_active=False):
+        """Reserve batch admission while native settings switch, including empty-queue waits."""
+        with self._cond:
+            reserved = (allow_active or not self.active) and not self._profile_transition
+            if reserved:
+                self._profile_transition = True
+        try:
+            yield reserved
+        finally:
+            if reserved:
+                with self._cond:
+                    self._profile_transition = False
+
     @property
     def run_id(self):
         return self._handle.run_id if self._handle is not None else None
+
+    def seal_profile_admission(self):
+        # Called while a profile reservation already excludes another _begin.
+        self._profile_admission_sealed = True
 
     def active_run(self, account_id):
         with self._cond:
@@ -311,6 +413,7 @@ class BatchRunEngine:
                 return False
             self._set_run(handle, 'paused', reason if reason != 'user' else '')
             self._paused, self.pause_reason, self.state = True, reason, 'paused'
+            self._pause_generation += 1
             self._cond.notify_all()
             return True
 
@@ -343,6 +446,7 @@ class BatchRunEngine:
         with self._cond:
             handle = self._handle
             if handle is not None:
+                self._profile_shutdown = self._profile_admission_sealed and self.active
                 self._stop_run(handle)
         return self.join(timeout)
 
@@ -386,6 +490,24 @@ class BatchRunEngine:
                               preflight=bookmark_refresh, account_id=handle.account_id,
                               verified_bookmark_account=verified, resume_from=handle)
 
+    def restore_save_drain(self, run):
+        """Continue the original durable acceptance under the old root owner."""
+        with self._cond:
+            if self.active or self._handle is not None:
+                raise BatchRunError()
+            handle = run.handle
+            self._verify_owner(handle)
+            authors = self.ledger.reopen_save_drain(handle)
+            self._handle = handle
+            self.kind, self.target_type = run.kind, run.target_type
+            self.state = 'running'
+            self._started = self._monotonic()
+            self._dispatch = None
+            self._profile_admission_sealed = True
+            self._thread = Thread(target=self._execute, args=(handle, authors),
+                                  name='pixivvault-batch', daemon=True)
+            self._thread.start()
+
     def join(self, timeout=None, *, handle: RunHandle | None = None):
         with self._cond:
             thread = self._thread if handle is None or self._handle == handle else None
@@ -398,16 +520,20 @@ class BatchRunEngine:
 
     def _check_state(self, *, inflight=None):
         """Wait for resume and hold this run's jobs if the user paused it."""
+        def is_paused():
+            if self._stop or self.port.closing:
+                raise RunStopped()
+            return self._paused
+
         jobs_held = False
         while True:
             with self._cond:
-                if self._stop or self.port.closing:
-                    raise RunStopped()
-                if not self._paused:
+                if not is_paused():
                     return jobs_held
-                if jobs_held or not inflight or self.pause_reason != 'user':
-                    self._cond.wait(0.5)
-                    continue
+                hold_jobs = not jobs_held and inflight and self.pause_reason == 'user'
+            if not hold_jobs:
+                wait_on_request_pause(self._cond, is_paused, timeout=0.5)
+                continue
             # Job controls use their own locks, so release the engine condition first.
             self._hold_jobs([ref for ref, _ in inflight.values()])
             jobs_held = True
@@ -443,9 +569,20 @@ class BatchRunEngine:
                                           verified_bookmark_account=verified_bookmark_account,
                                           resume_from=resume_from, stamp_following=stamp_following)
             self._dispatch = dispatch
-            self._thread = Thread(target=self._execute, args=(handle, authors, preflight, on_finish, bookmarks),
-                                  name='pixivvault-batch', daemon=True)
-            self._thread.start()
+            try:
+                self._thread = Thread(target=self._execute, args=(handle, authors, preflight, on_finish, bookmarks),
+                                      name='pixivvault-batch', daemon=True)
+                self._thread.start()
+            except BaseException as error:
+                self._thread = None
+                self._dispatch = None
+                self._paused = False
+                self.state = 'failed'
+                try:
+                    self._set_run(handle, 'failed', type(error).__name__)
+                except Exception:
+                    pass
+                raise
             return handle
 
     def run(self, author_ids, *, kind='authors', origin='manual', target_type=None):
@@ -468,6 +605,8 @@ class BatchRunEngine:
                 raise ValueError('invalid bookmark visibility')
         if self.port.closing:
             raise RuntimeError('application services are closed')
+        if self._profile_transition or self._profile_admission_sealed:
+            raise RuntimeError('save destination is changing')
         if self.active:
             raise RuntimeError('a batch run is already active')
         owner = self._default_account if account_id is _ACCOUNT_UNSET else account_id
@@ -496,76 +635,86 @@ class BatchRunEngine:
     # -- the run -----------------------------------------------------------
     def _request_checkpoint(self):
         from .job_service import JobCancelled
+        try:
+            if self._download_state is None:
+                self._check_state()
+            else:
+                self._check_download_state(*self._download_state)
+        except RunStopped:
+            raise JobCancelled('batch stopped') from None
+
+    def _request_stop_checkpoint(self):
+        from .job_service import JobCancelled
         if self._stop or self.port.closing:
             raise JobCancelled('batch stopped')
 
+    def _request_wait_checkpoint(self):
+        from .job_service import JobRequestPaused
+        self._request_stop_checkpoint()
+        if self._paused:
+            raise JobRequestPaused()
+
     def _execute(self, handle, authors, preflight=None, on_finish=None, bookmarks=None):
-        from .request_policy import request_scope
-        with request_scope(checkpoint=self._request_checkpoint):
-            self._execute_run(handle, authors, preflight, on_finish, bookmarks)
+        self._execute_run(handle, authors, preflight, on_finish, bookmarks)
 
     def _execute_run(self, handle, authors, preflight, on_finish, bookmarks):
         from .job_service import JobCancelled
         run_id = handle.run_id
         total = len(authors)
-        outcome, code = 'done', ''
+        outcome, code = 'failed', 'unexpected'
         author_account = handle.account_id
-        self._emit(handle, 'run_start', total=total)
         try:
-            if preflight is not None:
-                while True:
-                    self._check_state()
-                    try:
-                        self._gate()
+            with request_scope(checkpoint=self._request_checkpoint, wait_checkpoint=self._request_wait_checkpoint,
+                               wait_for_save_gate=True):
+                self._emit(handle, 'run_start', total=total)
+                if preflight is not None:
+                    while True:
+                        self._check_state()
                         try:
-                            bookmarks = preflight()
-                        except Exception:
-                            # A failed route can wrap a 429; the gate is the
-                            # authoritative record of whether it stopped traffic.
-                            self._gate()
-                            raise
-                        break
-                    except GateClosed as closed:
-                        self._pause_run(handle, closed.code)
-                        self._emit(handle, 'run_paused', reason=closed.code, index=0, total=total,
-                                   author_id=None)
-            for index, author_id in enumerate(authors, 1):
-                self._current = None
-                if index > 1:
-                    self._between_authors()
-                self._current = author_id
-                while True:
-                    self._check_state()
-                    try:
-                        if self.kind == 'bookmarks':
-                            self._process_bookmarks(handle, index, total, author_id, bookmarks)
-                        else:
-                            if author_account is None:
-                                while True:
-                                    self._author_gate_wait()
+                            self._wait_for_gate()
+                            try:
+                                bookmarks = preflight()
+                            except Exception as error:
+                                self._check_stop(error)
+                                raise
+                            break
+                        except GateClosed as closed:
+                            self._pause_run(handle, closed.code)
+                            self._emit(handle, 'run_paused', reason=closed.code, index=0, total=total,
+                                       author_id=None)
+                for index, author_id in enumerate(authors, 1):
+                    self._current = None
+                    if index > 1:
+                        self._between_authors()
+                    while True:
+                        self._check_state()
+                        self._current = author_id
+                        try:
+                            if self.kind == 'bookmarks':
+                                self._process_bookmarks(handle, index, total, author_id, bookmarks)
+                            else:
+                                if author_account is None:
+                                    self._wait_for_gate()
                                     try:
                                         author_account = self.port.verified_author_account()
-                                        break
                                     except Exception as error:
-                                        if self._transient_busy(error):
-                                            self._sleep(self.poll_seconds)
-                                            continue
-                                        self._gate()
+                                        self._check_stop(error)
                                         raise
-                            self._process_author(handle, index, total, author_id, author_account)
-                        break
-                    except GateClosed as closed:
-                        self._reset_author(handle, author_id)
-                        self._pause_run(handle, closed.code)
-                        self._emit(handle, 'run_paused', reason=closed.code, index=index, total=total,
-                                   author_id=author_id)
-                    except (RunStopped, JobCancelled, RunFailed, AccountMismatch):
-                        raise
-                    except Exception as error:
-                        self._author_failed(handle, index, total, author_id, error)
-                        break
+                                self._process_author(handle, index, total, author_id, author_account)
+                            break
+                        except GateClosed as closed:
+                            self._reset_author(handle, author_id)
+                            self._pause_run(handle, closed.code)
+                            self._emit(handle, 'run_paused', reason=closed.code, index=index, total=total,
+                                       author_id=author_id)
+                        except (RunStopped, JobCancelled, RunFailed, AccountMismatch):
+                            raise
+                        except Exception as error:
+                            self._author_failed(handle, index, total, author_id, error)
+                            break
+                outcome, code = 'done', ''
         except (RunStopped, JobCancelled):
-            outcome = 'stopped'
+            outcome = 'interrupted' if self._profile_shutdown else 'stopped'
             self._close_author(handle, 'stopped', '')
         except AccountMismatch as error:
             outcome, code = 'failed', error.code
@@ -592,8 +741,9 @@ class BatchRunEngine:
                         self._set_run(handle, outcome, code)
                     except BatchRunError:
                         pass
-                    self.state = outcome
-                    self._paused = False
+                    finally:
+                        self.state = outcome
+                        self._paused = False
                     end_event = dict(event='run_end', handle=handle, run_id=run_id,
                                      totals=dict(result.totals), outcome=outcome, error_code=code,
                                      total=total, elapsed=self._monotonic() - self._started)
@@ -627,42 +777,41 @@ class BatchRunEngine:
 
     def _author_failed(self, handle, index, total, author_id, error):
         run_id = handle.run_id
-        code = type(error).__name__
+        from .pixiv_read_client import AuthorNotFound
+        code = 'author_not_found' if isinstance(error, AuthorNotFound) else type(error).__name__
         try:
             self.ledger.finish_author(run_id, author_id, 'failed', error_code=code, account_id=handle.account_id)
         except BatchRunError:
             pass
         self._emit(handle, 'author_failed', index=index, total=total, author_id=author_id, error_code=code)
 
+    def _check_stop(self, error):
+        # Ports can sanitize a remote error. Check the actual gate before
+        # interpreting a generic error as a failed individual item.
+        from .job_service import JobCancelled
+        if isinstance(error, (JobCancelled, RunStopped)):
+            raise error
+        _propagate_stop(error)
+        self._gate()
+
     def _gate(self, *, defer_busy=False):
         try:
             self.port.require_allowed()
-        except ManagedNetworkGateBusy as error:
-            if (defer_busy and error._known_stop is None and not getattr(error, 'gate_cleanup_errors', ())
-                    and not getattr(error, 'cleanup_failed', False)):
-                return False
-            raise GateClosed('network_gate_unavailable') from None
         except Exception as error:
-            if _gate_error(error):
-                raise GateClosed('network_stopped' if type(error).__name__ == 'ManagedNetworkStopped'
-                                 else 'network_gate_unavailable') from None
+            if defer_busy and is_gate_lock_contention(error):
+                return False
+            _propagate_stop(error)
             raise
         return True
 
-    def _author_gate_wait(self):
-        # Busy alone is transient. Recheck the real gate without sending requests;
-        # a durable stop or cleanup failure still takes the normal pause path.
-        while True:
-            self._check_state()
-            if self._gate(defer_busy=True):
-                return
-            self._sleep(self.poll_seconds)
-
-    @staticmethod
-    def _transient_busy(error):
-        return (isinstance(error, ManagedNetworkGateBusy) and error._known_stop is None
-                and not getattr(error, 'gate_cleanup_errors', ())
-                and not getattr(error, 'cleanup_failed', False))
+    def _wait_for_gate(self):
+        # This local admission check can repeat without replaying author reads.
+        self._check_state()
+        try:
+            check_read_gate(self.port.require_allowed, ensure_open=self._request_stop_checkpoint)
+        except Exception as error:
+            _propagate_stop(error)
+            raise
 
     def _target_for(self, author_id):
         # Original core.py:1185-1189: an author's own setting beats the run's toggle.
@@ -671,23 +820,15 @@ class BatchRunEngine:
 
     def _process_author(self, handle, index, total, author_id, expected_account):
         run_id = handle.run_id
-        self._author_gate_wait()
+        self._wait_for_gate()
         self.ledger.update_author(run_id, author_id, state='listing', account_id=handle.account_id)
         self._emit(handle, 'author_start', index=index, total=total, author_id=author_id)
         target = self._target_for(author_id)
-        while True:
-            self._author_gate_wait()
-            try:
-                listing = self.port.list_author(author_id, target, expected_account=expected_account)
-                break
-            except Exception as error:
-                if self._transient_busy(error):
-                    self._sleep(self.poll_seconds)
-                    continue
-                if _gate_error(error):
-                    raise GateClosed('network_stopped' if isinstance(error, ManagedNetworkStopped)
-                                     else 'network_gate_unavailable') from None
-                raise
+        try:
+            listing = self.port.list_author(author_id, target, expected_account=expected_account)
+        except Exception as error:
+            self._check_stop(error)
+            raise
         self._check_state()
         if type(listing) is not OwnedListing or listing.author_id != author_id:
             raise AccountMismatch()
@@ -710,9 +851,20 @@ class BatchRunEngine:
         queue = sorted((c for c in rows if c.eligible), key=lambda c: (-int(c.work_id), c.kind))
         failed = self._download(handle, index, total, author_id, queue, scope=listing.scope, settle_author=True)
         counters['n_failed'] = failed
-        self._check_state()
-        self.port.verify_author_scope(listing.scope)
-        self.ledger.complete_author(run_id, author_id, counters, listing=listing, following=self.following)
+        # Keep this listing through local contention. Never hold the control lock
+        # while waiting for admission. A pause invalidates the check even if
+        # the user already resumed by the time the gate returned.
+        while True:
+            with self._cond:
+                generation = self._pause_generation
+            self._wait_for_gate()
+            with self._cond:
+                if self._paused or generation != self._pause_generation:
+                    continue
+                self._check_state()
+                self.port.verify_author_scope(listing.scope)
+                self.ledger.complete_author(run_id, author_id, counters, listing=listing, following=self.following)
+                break
         for name in COUNTERS:
             self._totals[name] += counters[name]
         self._emit(handle, 'author_done', index=index, total=total, author_id=author_id, counters=dict(counters))
@@ -720,7 +872,7 @@ class BatchRunEngine:
     def _process_bookmarks(self, handle, index, total, row_id, bookmarks):
         """One visibility of the bookmark run: list, save what is new, done. Never stamps."""
         from .bookmark_run import ROW_VISIBILITY
-        self._gate()
+        self._wait_for_gate()
         run_id = handle.run_id
         scope = bookmarks.scope if bookmarks is not None else None
         if bookmarks is not None:
@@ -730,11 +882,15 @@ class BatchRunEngine:
         self.ledger.update_author(run_id, row_id, state='listing', account_id=handle.account_id)
         self._emit(handle, 'author_start', index=index, total=total, author_id=row_id)
         try:
-            rows = self.port.list_bookmarks(ROW_VISIBILITY[row_id], None if bookmarks is None else bookmarks.records)
+            records = None if bookmarks is None else bookmarks.records
+            if records is not None and self.target_type in ('illust', 'novel'):
+                records = tuple(row for row in records if (row.kind == 'novel') == (self.target_type == 'novel'))
+            rows = self.port.list_bookmarks(ROW_VISIBILITY[row_id], records)
+            if bookmarks is not None and bookmarks.scoped:
+                from dataclasses import replace
+                rows = tuple(replace(row, scope=scope) for row in rows)
         except Exception as error:
-            if _gate_error(error):
-                raise GateClosed('network_stopped' if type(error).__name__ == 'ManagedNetworkStopped'
-                                 else 'network_gate_unavailable') from None
+            self._check_stop(error)
             raise
         self._check_state()
         keys = [c.key for c in rows]
@@ -749,11 +905,23 @@ class BatchRunEngine:
         self.ledger.update_author(run_id, row_id, state='downloading', counters=counters, account_id=handle.account_id)
         self._emit(handle, 'author_listed', index=index, total=total, author_id=row_id, counters=dict(counters))
         queue = sorted((c for c in rows if c.eligible), key=lambda c: (-int(c.work_id), c.kind))
+        failure_count = 0
+        for candidate in rows:
+            if getattr(candidate, 'local_projection', None) is None:
+                continue
+            self._check_state()
+            self._wait_for_gate()
+            try:
+                self.port.project_local_bookmark(candidate, scope, self._check_state)
+            except (ValueError, OSError, RuntimeError) as error:
+                self._check_stop(error)
+                failure_count += 1
         failed = self._download(handle, index, total, row_id, queue, scope=scope)
-        counters['n_failed'] = failed
+        counters['n_failed'] = failed + failure_count
         self._check_state()
         if scope is not None:
             self.port.verify_author_scope(scope)
+        self._wait_for_gate()
         self.ledger.complete_bookmark_row(run_id, row_id, counters, account_id=handle.account_id)
         for name in COUNTERS:
             self._totals[name] += counters[name]
@@ -777,6 +945,9 @@ class BatchRunEngine:
             check = 'skipped_novel_only'
         elif not illust:
             check = 'skipped_no_illustration_list'
+        elif any(getattr(c, 'unavailable', False) for c in illust):
+            # A masked work must never advance a remote deletion streak.
+            check = 'skipped_unavailable_work'
         else:
             scan_id = uuid4().hex
             remote = tuple(dict(id=c.work_id, user_id=c.author_id, type=c.work_type,
@@ -805,6 +976,13 @@ class BatchRunEngine:
         if hook is not None and refs:
             hook(refs)
 
+    def _check_download_state(self, inflight, scope):
+        jobs_held = self._check_state(inflight=inflight)
+        if scope is not None:
+            self.port.verify_author_scope(scope)
+        if jobs_held:
+            self._release_jobs([ref for ref, _ in inflight.values()])
+
     def _retire(self):
         """Ask the port to free finished jobs; True when done (or never going to be possible)."""
         if not self._settled or self._retire_disabled:
@@ -830,15 +1008,14 @@ class BatchRunEngine:
 
         run_id = handle.run_id
         inflight, failed, done_count, unsettled = {}, 0, 0, 0
+        positions = {}  # Only in-flight jobs. Completion order can differ from queue order.
         pending = list(queue)
-        drain_since = pending_operation = None
+        drain_since = pending_operation = gate_busy_since = None
+        generation = self._pause_generation
+        self._download_state = inflight, scope
         try:
             while pending or inflight:
-                jobs_held = self._check_state(inflight=inflight)
-                if scope is not None:
-                    self.port.verify_author_scope(scope)
-                if jobs_held:
-                    self._release_jobs([ref for ref, _ in inflight.values()])
+                self._check_download_state(inflight, scope)
                 progressed = False
                 draining = len(self._settled) >= self._next_drain_at and not self._retire_disabled
                 if draining and drain_since is None:
@@ -851,10 +1028,19 @@ class BatchRunEngine:
                     drain_since, draining = None, False
                     self._next_drain_at = len(self._settled) + self.retire_every
                 while pending and not holding and len(inflight) < self.max_in_flight:
+                    if generation != self._pause_generation:
+                        generation = self._pause_generation
+                        gate_busy_since = None
                     # An accepted author's worker may be inside a guarded GET.
                     # Recheck admission before dispatch, while still polling it.
-                    if not self._gate(defer_busy=self.kind == 'authors'):
+                    if not self._gate(defer_busy=True):
+                        now = self._monotonic()
+                        if gate_busy_since is None:
+                            gate_busy_since = now
+                        elif now - gate_busy_since >= SAVE_GATE_WAIT_SECONDS:
+                            raise GateClosed('network_gate_busy')
                         break
+                    gate_busy_since = None
                     if scope is not None:
                         self.port.verify_author_scope(scope)
                     candidate = pending[0]
@@ -864,15 +1050,22 @@ class BatchRunEngine:
                             pending_operation = self._dispatch.prepare(handle, candidate, pending_operation)
                     operation_id = pending_operation
                     try:
-                        job_id, _created = self.port.enqueue(candidate, operation_id)
+                        from .native_save_drain import accepted_save_parent
+                        with accepted_save_parent(getattr(self.port, 's', self.port), run_id):
+                            job_id, _created = self.port.enqueue(candidate, operation_id)
+                    except RetainedAlreadySaved:
+                        if self._dispatch is not None:
+                            if scope is not None:
+                                self.port.verify_author_scope(scope)
+                            self._dispatch.skip(handle, candidate, operation_id)
+                        pending.pop(0)
+                        pending_operation = None
+                        progressed = True
+                        continue
                     except (AccountMismatch, JobCancelled):
                         raise
                     except Exception as error:
-                        if self.kind == 'authors' and self._transient_busy(error):
-                            break
-                        if _gate_error(error):
-                            raise GateClosed('network_stopped' if type(error).__name__ == 'ManagedNetworkStopped'
-                                             else 'network_gate_unavailable') from None
+                        self._check_stop(error)
                         code = capacity_code(error)
                         if code is not None:
                             raise RunFailed(code) from None
@@ -890,8 +1083,9 @@ class BatchRunEngine:
                     pending.pop(0)
                     pending_operation = None
                     progressed = True
+                    positions[job_id] = len(queue) - len(pending)
                     self._emit(handle, 'work_info', index=index, total=total, author_id=author_id,
-                               title=getattr(candidate, 'title', '') or '')
+                               position=positions[job_id], queued=len(queue), title=getattr(candidate, 'title', '') or '')
                     ref = JobRef(candidate.kind, job_id, operation_id)
                     inflight[job_id] = (ref, candidate)
                     self.ledger.record_items(run_id, author_id, (
@@ -904,11 +1098,18 @@ class BatchRunEngine:
                     for job_id, (ref, candidate) in tuple(inflight.items()):
                         state, error_code = states.get(job_id, ('lost', ''))
                         if state == 'paused' and error_code in _ADMISSION_PAUSES:
+                            if error_code == 'admission_blocked':
+                                self._gate()  # shared admission code; recover the actual reason
                             raise GateClosed(_ADMISSION_PAUSES[error_code])
+                        if state == 'error' and error_code in (
+                                'verification_pending', 'retry_pending',
+                                'process_rate_stopped', 'network_stopped', 'network_gate_unavailable', 'network_gate_busy'):
+                            raise GateClosed(error_code)
                         if state == 'error' and error_code == 'storage_capacity':
                             raise RunFailed('saved_works_limit')  # the store is full: never a per-work failure
                         if state in _TERMINAL_JOBS or state == 'lost':
                             finished.append((ref, candidate, state))
+                            last_position = positions.pop(job_id)
                             del inflight[job_id]
                     if finished:
                         progressed = True
@@ -926,15 +1127,18 @@ class BatchRunEngine:
                             self._settled.append(ref)
                         self.ledger.record_items(run_id, author_id, rows, account_id=handle.account_id)
                         self.ledger.update_author(run_id, author_id, counters={'n_failed': failed}, account_id=handle.account_id)
+                        current = next(reversed(positions.values()), last_position)
                         self._emit(handle, 'work_progress', index=index, total=total, author_id=author_id,
                                    done=done_count, queued=len(queue), failed=failed,
-                                   title=getattr(finished[-1][1], 'title', '') or '')
+                                   position=current, title=getattr(queue[current - 1], 'title', '') or '')
                 if not progressed and (pending or inflight):
                     self._sleep(self.poll_seconds)
         except (RunStopped, JobCancelled, RunFailed, AccountMismatch):
             if inflight:
                 self.port.stop_jobs([ref for ref, _ in inflight.values()])
             raise
+        finally:
+            self._download_state = None
         if settle_author and unsettled:
             self.port.settle(author_id, scope=scope)
         self._retire()  # best effort at the author boundary; carried over when not yet safe

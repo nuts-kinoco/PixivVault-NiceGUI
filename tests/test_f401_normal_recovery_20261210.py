@@ -26,9 +26,13 @@ async def test_normal_settings_recovery_entry(recovery, state):
             view = binding.create_view()
             view.build(embedded=True)
             await view.refresh_recovery_button()
-            assert view.auth_button.visible is (state in ('401', 'local401'))
-            if state in ('401', 'local401'):
+            # All committed stops now share the explicit check, including mixed owners.
+            recoverable = state in ('401', 'local401', '403', '429', '401_403')
+            assert view.auth_button.visible is recoverable
+            assert sends == []
+            if recoverable:
                 assert await view.check_auth()
+                assert not view.auth_button.visible
                 assert not shared.gate.snapshot().blocked
                 assert not local.gate.snapshot().blocked
                 from test_h2_401_recovery import HOME, IDENTITY
@@ -38,13 +42,10 @@ async def test_normal_settings_recovery_entry(recovery, state):
                 assert len(sends) > before
             else:
                 assert not sends
-                if state in ('403', '429', 'uncertain', '401_uncertain', '401_403'):
+                if state in ('uncertain', '401_uncertain'):
                     assert not (await binding.check_selected_authentication(saved, _publish=False)).ok
                     assert not sends
-                    if state in ('403', '429', '401_403'):
-                        assert shared.gate.snapshot().status_code == (403 if state == '401_403' else int(state))
-                    else:
-                        assert shared.gate.inflight_path.exists()
+                    assert shared.gate.inflight_path.exists()
     finally:
         client.delete()
 
@@ -99,14 +100,18 @@ async def test_rejected_new_cookie_keeps_401_and_button(recovery):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('status', [403, 429])
-async def test_local_terminal_stop_cannot_recover(recovery, status):
+async def test_local_stop_with_shared_401_needs_explicit_confirmation(recovery, status):
+    from test_h2_401_recovery import HOME, IDENTITY
     binding, local, shared, saved, _, sends, _, _ = recovery
     local.gate.trip(status)
     shared.gate.trip(401)
-    assert not (await binding.check_selected_authentication(saved, _publish=False)).ok
+    assert not (await binding.check_authentication(saved, _publish=False)).ok
     assert not sends
     assert local.gate.snapshot().status_code == status
     assert shared.gate.snapshot().status_code == 401
+    assert (await binding.check_selected_authentication(saved, _publish=False)).ok
+    assert sends == [HOME, IDENTITY]
+    assert not local.gate.snapshot().blocked and not shared.gate.snapshot().blocked
 
 
 @pytest.mark.asyncio

@@ -15,7 +15,7 @@ from .view_lifetime import register_view_cleanup
 from ..account_scope import require_same_account
 from ..following_sync import (FollowingSyncCancelled, FollowingSyncConflict,
     FollowingSyncError, FollowingSyncTimedOut)
-from ..pixiv_read_client import ReadDeadlineExceeded
+from ..pixiv_read_client import ReadDeadlineExceeded, _primary_list_owner, _reuse_list_identity
 from ..request_policy import bookmark_page_scope, explicit_gate_wait, request_scope
 from .action_controls import primary_button, secondary_button
 
@@ -27,26 +27,31 @@ _SYNC_STAGE_LABELS = {
 }
 
 
-def _sync_failure_message(error, fallback_stage):
+def _sync_failure_message(error, fallback_stage, *, snapshot=None):
     stage = getattr(error, 'stage', None) or fallback_stage or 'following'
     stage_label = _SYNC_STAGE_LABELS.get(stage, '処理中')
-    error_type = getattr(error, 'error_type', None) or type(error).__name__
-    status = getattr(error, 'status_code', None)
-    detail = f'{error_type} {status}' if type(status) is int and 100 <= status <= 599 else error_type
     category = getattr(error, 'category', None)
+    if snapshot is None:
+        retained = '保存済みの一覧の状態を確認できません。'
+    elif snapshot.last_synced_at is not None:
+        retained = '前回取得した一覧をそのまま閲覧できます。'
+    elif snapshot.following:
+        retained = '保存済みの一覧を表示しています。'
+    else:
+        retained = '手元のキャッシュがないため一覧を表示できません。'
     if isinstance(error, FollowingSyncTimedOut) or category == 'timeout':
-        return f'同期が時間内に完了しませんでした（{stage_label}・{detail}）。保存済みの一覧と最終同期日時は保持されています。'
+        return f'同期が時間内に完了しませんでした（{stage_label}）。保存済みの一覧と最終同期日時は保持されています。'
     if category == 'stopped':
-        return f'取得停止中のため同期できませんでした（{stage_label}・{detail}）。保存済みの一覧と最終同期日時は保持されています。'
+        return f'取得停止中のため同期できませんでした（{stage_label}）。{retained}「取得停止の確認・回復」が使える場合は、状態を確認してください。'
     if category == 'gate_busy':
-        return f'他の通信との競合により同期できませんでした（{stage_label}・{detail}）。保存済みの一覧と最終同期日時は保持されています。'
+        return f'他の通信との競合により同期できませんでした（{stage_label}）。保存済みの一覧と最終同期日時は保持されています。'
     if category == 'gate_storage':
-        return f'取得停止の状態を確認できず同期できませんでした（{stage_label}・{detail}）。保存済みの一覧と最終同期日時は保持されています。'
+        return f'取得停止の状態を確認できず同期できませんでした（{stage_label}）。{retained}「取得停止の確認・回復」が使える場合は、状態を確認してください。'
     if category == 'auth':
-        return f'認証を確認できないため同期できませんでした（{stage_label}・{detail}）。保存済みの一覧と最終同期日時は保持されています。'
+        return f'認証を確認できないため同期できませんでした（{stage_label}）。保存済みの一覧と最終同期日時は保持されています。'
     if category == 'limit':
-        return f'取得件数の上限に達したため同期できませんでした（{stage_label}・{detail}）。保存済みの一覧と最終同期日時は保持されています。'
-    return f'同期できませんでした（{stage_label}・{detail}）。保存済みの一覧と最終同期日時は保持されています。'
+        return f'取得件数の上限に達したため同期できませんでした（{stage_label}）。保存済みの一覧と最終同期日時は保持されています。'
+    return f'同期できませんでした（{stage_label}）。保存済みの一覧と最終同期日時は保持されています。'
 
 
 class _PinnedReader:
@@ -170,7 +175,7 @@ class FollowingSyncView:
             ui.label('公開・非公開のフォローを保存します。').classes('pv-subtitle')
             with ui.row().classes('pv-toolbar pv-compact-toolbar'):
                 self.sync_button = primary_button('Pixivから同期', synchronize, icon='sync', testid='following-sync-button')
-                self.cancel_button = secondary_button('同期を取消', cancel, icon='close', testid='following-sync-cancel')
+                self.cancel_button = secondary_button('同期を取消', cancel, icon='close', outline=True, testid='following-sync-cancel')
                 self.synced_at = ui.label('').classes('pv-subtitle').props('data-testid=following-sync-time')
             with ui.row().classes('w-full items-baseline gap-x-4 gap-y-1'):
                 self.summary = ui.label('').classes('pv-subtitle').props('data-testid=following-sync-summary')
@@ -180,7 +185,7 @@ class FollowingSyncView:
                     'dense data-testid=following-sync-list').classes('w-full'):
                 self.rows = ui.column().classes('pv-tone-b-following-list pv-tone-b-list w-full gap-1').props(
                     'data-testid=following-sync-rows')
-                self.more_button = secondary_button('もっと見る', more, testid='following-sync-more')
+                self.more_button = secondary_button('もっと見る', more, outline=True, testid='following-sync-more')
         self._render()
         self._timer.active = True
         self._initial_task = background_tasks.create(self.refresh(), name='following-local-snapshot')
@@ -191,7 +196,7 @@ class FollowingSyncView:
         snapshot = self.snapshot
         authors = snapshot.following if snapshot is not None else ()
         if self._store is None:
-            summary = '同期の保存先が未設定です。「起動と保存先の設定」を確認してください。'
+            summary = 'この起動ではフォロー一覧を保存できません。「設定」の「保存フォルダーの設定」を確認してください。'
         elif self._reader is None or getattr(self._reader, '_closed', False):
             summary = 'Pixivへの接続が未設定です。Cookieの設定を確認してください。'
         elif self.account_id is None:
@@ -279,15 +284,22 @@ class FollowingSyncView:
                   bookmark_page_scope(lambda: report('page'))):
                 report('identity')
                 checkpoint()
-                actual = reader.require_identity()
+                primary = _primary_list_owner(reader, self.services)
+                if primary is not None and reader._identity_snapshot()[0] is not None:
+                    actual = reader.verify_identity()
+                else:
+                    actual = reader.require_identity()
                 checkpoint()
                 if type(actual) is not str or re.fullmatch(r'[1-9][0-9]{0,19}', actual) is None:
                     raise FollowingSyncError(stage='identity', error_type='InvalidPayload', category='other')
                 if account is not None:
                     require_same_account(account, actual, error=FollowingSyncCancelled())
-                result = store.sync(_PinnedReader(reader, actual, checkpoint),
-                    expected_revision=revision if actual == account else None,
-                    cancelled=cancelled, timeout=self.timeout, progress=report)
+                with _reuse_list_identity(reader, self.services, actual, 'following',
+                                          following_store=store) as lease:
+                    options = {'_verify_list_owner': lease.verify_selection} if lease else {}
+                    result = store.sync(_PinnedReader(reader, actual, checkpoint),
+                        expected_revision=revision if actual == account else None,
+                        cancelled=cancelled, timeout=self.timeout, progress=report, **options)
         except ReadDeadlineExceeded:
             logging.getLogger(__name__).warning('following sync stage=%s type=%s status=%s',
                                                 'identity', 'ReadDeadlineExceeded', None)
@@ -412,7 +424,7 @@ class FollowingSyncView:
                                                     stalled_stage, 'TimeoutError', None)
                 message = _sync_failure_message(
                     FollowingSyncTimedOut(stage=stalled_stage, error_type='TimeoutError', category='timeout'),
-                    stalled_stage)
+                    stalled_stage, snapshot=self.snapshot)
                 return False
             result = await asyncio.shield(task)
             if not self._current(epoch, store, reader, result.account_id):
@@ -437,14 +449,14 @@ class FollowingSyncView:
         except FollowingSyncTimedOut as error:
             with activity_lock:
                 stalled_stage = current_stage
-            message = _sync_failure_message(error, stalled_stage)
+            message = _sync_failure_message(error, stalled_stage, snapshot=self.snapshot)
         except Exception as error:
             with activity_lock:
                 stalled_stage = current_stage
             if not isinstance(error, FollowingSyncError):
                 logging.getLogger(__name__).warning('following sync stage=%s type=%s status=%s',
                                                     stalled_stage, type(error).__name__, None)
-            message = _sync_failure_message(error, stalled_stage)
+            message = _sync_failure_message(error, stalled_stage, snapshot=self.snapshot)
         finally:
             activity_waiter.cancel()
             try:

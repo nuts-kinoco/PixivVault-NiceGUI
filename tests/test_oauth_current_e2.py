@@ -5,6 +5,7 @@ from pixivvault_nicegui.external_vault import LegacyVaultCrypto, VaultError
 from pixivvault_nicegui.external_vault_transport import VaultResponse, ACCOUNT, OAUTH
 
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 @pytest.mark.parametrize('stage', ('config', 'before_send', 'known_success'))
 def test_post_current_failure_never_resends_and_preserves_success(tmp_path, monkeypatch, stage):
     pytest.importorskip('cryptography')

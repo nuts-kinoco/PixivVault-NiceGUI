@@ -52,6 +52,10 @@ def test_detail_identity_plain_text_and_unknown_values():
     reader.get_artwork_metadata_raw=lambda *args:dict(id='999',userId='91')
     with pytest.raises(ValueError):read_details(reader,'101','91')
     assert pixiv_url('101')=='https://www.pixiv.net/artworks/101'
+    assert pixiv_url('novel:101') == 'https://www.pixiv.net/novel/show.php?id=101'
+    assert pixiv_url('novel:101', author=True) is None
+    assert pixiv_url('novel:101&extra=1') is None
+    assert pixiv_url('novel:0') is None
     assert pixiv_url('javascript:alert(1)') is None
 
 

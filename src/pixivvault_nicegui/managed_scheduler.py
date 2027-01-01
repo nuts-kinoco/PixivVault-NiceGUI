@@ -19,6 +19,8 @@ from typing import Callable
 from uuid import uuid4
 
 from .account_scope import AccountMismatch, AccountScope, BoundSchedulerLedger, OwnedListing, require_same_account
+from .retained_save import RetainedAlreadySaved, retained_save
+from . import home_verification
 
 
 VALID_INTERVALS = frozenset({0, 6, 12, 24, 48})
@@ -457,6 +459,30 @@ class ManagedScheduler:
                 self._db.execute('ROLLBACK')
                 raise
 
+    def _record_manual_outcome(self, *, status: str, now: datetime | None = None,
+                               account_id=None) -> ScheduleState:
+        """Record a manual check outcome without altering next_due_utc or clearing crash recovery."""
+        if status not in {'queued', 'empty', 'stopped', 'error', 'saved'}:
+            raise ValueError('invalid manual schedule state')
+        stamp = _timestamp(now or datetime.now(timezone.utc))
+        with self._lock:
+            self._ensure_open()
+            self._require_owner(account_id)
+            self._db.execute('BEGIN IMMEDIATE')
+            try:
+                state = self.snapshot()
+                if state.last_status != 'interrupted':
+                    self._db.execute(
+                        'UPDATE schedule SET last_due_utc=?, last_status=? WHERE id=1',
+                        (stamp, status))
+                saved = self.snapshot()
+                self._db.execute('COMMIT')
+                return saved
+            except BaseException:
+                if self._db.in_transaction:
+                    self._db.execute('ROLLBACK')
+                raise
+
     def acknowledge_interrupted(self, *, expected_revision: int, owner: ScheduleOwner | None) -> ScheduleState:
         """Explicitly acknowledge ambiguous crash recovery without replaying it."""
         with self._history_transaction(owner):
@@ -529,6 +555,13 @@ class ManagedScheduler:
             self._ensure_open()
             self._require_owner(account_id)
             self._db.execute("UPDATE dispatch_items SET state='failed' WHERE slot=? AND work_id=? AND operation_id=? AND job_id IS NULL",
+                             (slot, work_id, operation_id))
+
+    def skip_dispatch_item(self, *, slot: str, work_id: str, operation_id: str, account_id) -> None:
+        with self._lock:
+            self._ensure_open()
+            self._require_owner(account_id)
+            self._db.execute("UPDATE dispatch_items SET state='skipped' WHERE slot=? AND work_id=? AND operation_id=? AND job_id IS NULL",
                              (slot, work_id, operation_id))
 
     def _require_owner(self, account_id):
@@ -628,7 +661,7 @@ class ManagedScheduler:
                 # becomes active before its pending toast is claimed; otherwise
                 # a valid success could be downgraded to unknown and lose its
                 # one-time notification merely because a later update finished.
-                if prior == 'saved':
+                if prior in {'saved', 'skipped'}:
                     continue
                 if jid is None and operation_id in operation_to_job:
                     jid = operation_to_job[operation_id]
@@ -676,13 +709,18 @@ class ManagedScheduler:
             return
         states = {row[0] for row in self._db.execute(
             'SELECT state FROM dispatch_items WHERE slot=?', (slot,))}
+        if states == {'skipped'}:
+            status = 'deferred'
+        else:
+            states.discard('skipped')
+            status = None
         if states == {'saved'}:
             status = 'saved'
         elif states and states <= {'saved', 'failed'}:
             status = 'partial' if 'saved' in states else 'failed'
         elif states and states <= {'saved', 'failed', 'unknown'}:
             status = 'unknown'
-        else:
+        elif status is None:
             return
         self._db.execute("UPDATE dispatch_history SET status=?,finished_utc=COALESCE(finished_utc,?) "
                          "WHERE slot=? AND status IN ('queued','running','unknown','partial')",
@@ -691,7 +729,7 @@ class ManagedScheduler:
     def _unreconciled_operations(self, operations):
         with self._lock:
             self._ensure_open()
-            rows = self._db.execute("SELECT operation_id FROM dispatch_items WHERE state!='saved'")
+            rows = self._db.execute("SELECT operation_id FROM dispatch_items WHERE state NOT IN ('saved','skipped')")
             return {row[0] for row in rows if row[0] in operations}
 
     def pending_notifications(self) -> tuple[str, ...]:
@@ -851,8 +889,12 @@ class ManagedScheduler:
                 applied, retained = self._store_favourites(ids, attached_account=account)
             next_due = previous.next_due_utc
             if interval_hours != previous.interval_hours:
+                # Preserve the current cycle's anchor, as the original scheduler
+                # does when the interval changes without running a check.
+                anchor = (current_time if not previous.interval_hours or not next_due else
+                          _parse(next_due) - timedelta(hours=previous.interval_hours))
                 next_due = (None if interval_hours == 0 else
-                            _timestamp(current_time + timedelta(hours=interval_hours)))
+                            _timestamp(anchor + timedelta(hours=interval_hours)))
             self._db.execute('UPDATE schedule SET interval_hours=?,startup_check=?,revision=?,next_due_utc=? WHERE id=1',
                              (interval_hours, int(startup_check), expected_revision + 1, next_due))
             state = self.snapshot()
@@ -962,15 +1004,20 @@ class ManagedScheduler:
         return path.is_file()
 
 
-def _require_managed_network_allowed(services):
+def _require_managed_network_allowed(services, *, wait_for_contention=False):
     """Check the same durable GET stop used by managed reader/job admission.
 
     Never treat missing/indeterminate state as permission. Synthetic services
     without the owned remote stop retain their existing injected behavior.
     """
+    home_verification.require_open()
     integration = getattr(services, 'managed_network_stop', None)
     if integration is not None:
-        integration.require_allowed()
+        if wait_for_contention:
+            from .request_policy import check_read_gate
+            check_read_gate(integration.require_allowed)
+        else:
+            integration.require_allowed()
 
 
 def _dispatch_account(ledger):
@@ -998,7 +1045,7 @@ def submit_author_batch(services, author_ids, *, cancellation: Event,
     must be preconfigured in isolated managed settings, not inferred from a
     legacy database. A fresh owner capability is scoped to this one dispatch.
     """
-    _require_managed_network_allowed(services)
+    _require_managed_network_allowed(services, wait_for_contention=True)
     if getattr(services, 'author_media', None) is not None:
         return submit_author_media_batch(services, author_ids, cancellation=cancellation,
             max_items=max_items, ledger=ledger, slot=slot, displayed_owner=displayed_owner)
@@ -1034,12 +1081,13 @@ def submit_author_batch(services, author_ids, *, cancellation: Event,
     try:
         saved = {receipt['work_id']: (digest, date, relative)
                  for relative, receipt, digest, date
-                 in services.managed_downloads.saved_receipts_with_dates()}
+                 in (services._managed_read_dates() if hasattr(services, '_managed_read_dates')
+                     else services.managed_downloads.saved_receipts_with_dates())}
         reader = services.live_client
         full_reader = getattr(reader, 'get_author_artworks_complete', None)
         if not callable(full_reader):
             raise ScheduleError('complete author inventory is required')
-        _require_managed_network_allowed(services)
+        _require_managed_network_allowed(services, wait_for_contention=True)
         scope = AccountScope(reader.verify_identity(), reader)
         if bound is not None:
             require_same_account(bound, scope.account_id)
@@ -1048,7 +1096,7 @@ def submit_author_batch(services, author_ids, *, cancellation: Event,
         for author_id in verified_authors:
             if cancellation.is_set() or services.closing:
                 break
-            _require_managed_network_allowed(services)
+            _require_managed_network_allowed(services, wait_for_contention=True)
             scope.verify_current(services)
             # No fallback to partial/masked inventories: fail closed.
             listing = OwnedListing(scope, author_id, 'illust', tuple(full_reader(author_id)))
@@ -1065,7 +1113,7 @@ def submit_author_batch(services, author_ids, *, cancellation: Event,
             deferred_ids = ledger.deferred_ids(author_id) if ledger is not None else frozenset()
             ordered_works = sorted(works, key=lambda work: (work['id'] not in deferred_ids, -int(work['id'])))
             for work_index, work in enumerate(ordered_works):
-                _require_managed_network_allowed(services)
+                _require_managed_network_allowed(services, wait_for_contention=True)
                 scope.verify_current(services)
                 if cancellation.is_set() or services.closing:
                     if ledger is not None:
@@ -1086,6 +1134,10 @@ def submit_author_batch(services, author_ids, *, cancellation: Event,
                 if work['user_id'] != author_id:
                     raise ScheduleError('complete inventory author changed')
                 if wid in pending:
+                    deferred += 1
+                    continue
+                unreadable = getattr(services, 'managed_unreadable_works', lambda: ())()
+                if any(item.work_id == wid for item in unreadable):
                     deferred += 1
                     continue
                 prior = saved.get(wid)
@@ -1113,6 +1165,13 @@ def submit_author_batch(services, author_ids, *, cancellation: Event,
                         prior = None
                         saved.pop(wid, None)
                 legacy = legacy_saved.get(wid) if prior is None else None
+                if prior is None and legacy is None and retained_save(
+                        services, 'illustration', wid, author_id, page_count=work['page_count'],
+                        illustration_type=work['type'], update_date=work['update_date']) is not None:
+                    deferred += 1
+                    if ledger is not None:
+                        deferred_writer.resolve_deferred(author_id, wid)
+                    continue
                 if legacy is not None:
                     difference = decide_difference(
                         saved=True, remote_update_date=work['update_date'],
@@ -1191,6 +1250,13 @@ def submit_author_batch(services, author_ids, *, cancellation: Event,
                             or record.page_count != work['page_count']
                             or record.illustration_type != work['type']):
                         raise ScheduleError('remote author artwork identity changed')
+                    if latest is None and legacy is None and retained_save(
+                            services, 'illustration', wid, author_id, page_count=record.page_count,
+                            illustration_type=record.illustration_type, update_date=work['update_date']) is not None:
+                        deferred += 1
+                        if ledger is not None:
+                            deferred_writer.resolve_deferred(author_id, wid)
+                        continue
                     (authorized,) = services.remember_managed_author_batch(owner, (record,))
                     intent = ManagedAuthorIntent(
                         authorized, 'follow', work['update_date'],
@@ -1228,7 +1294,9 @@ def submit_author_batch(services, author_ids, *, cancellation: Event,
                     ledger.update_dispatch_progress(slot, accepted=accepted, deferred=deferred, account_id=bound)
         result = {'accepted': accepted, 'deferred': deferred, 'authors': len(verified_authors)}
         if ledger is not None:
-            ledger.finish_dispatch(slot, status='queued' if accepted else ('empty' if not deferred else 'queued'),
+            status = ('interrupted' if cancellation.is_set()
+                      else 'queued' if accepted else ('empty' if not deferred else 'queued'))
+            ledger.finish_dispatch(slot, status=status,
                                    accepted=accepted, deferred=deferred, account_id=bound)
         return result
     except Exception as exc:
@@ -1250,7 +1318,7 @@ def submit_author_media_batch(services, author_ids, *, cancellation, max_items=5
     Complete inventories are fetched before admitting an author's first item.
     Deferred keys retain their media namespace; old bare static keys survive.
     """
-    _require_managed_network_allowed(services)
+    _require_managed_network_allowed(services, wait_for_contention=True)
     from .author_media import AuthorMediaCandidate, identifier
     from .author_download import Difference
     from .job_service import UNFINISHED
@@ -1270,7 +1338,7 @@ def submit_author_media_batch(services, author_ids, *, cancellation, max_items=5
     try:
         for aid in authors:
             if cancellation.is_set() or services.closing: break
-            _require_managed_network_allowed(services)
+            _require_managed_network_allowed(services, wait_for_contention=True)
             listing = services.author_media_preview_owned(aid, expected_account=bound)
             if type(listing) is not OwnedListing or listing.author_id != aid:
                 raise AccountMismatch()
@@ -1286,8 +1354,12 @@ def submit_author_media_batch(services, author_ids, *, cancellation, max_items=5
             backlog=ledger.deferred_ids(aid) if ledger else frozenset()
             rows=sorted(rows,key=lambda c:(c.key not in backlog,-int(c.work_id),c.kind))
             for c in rows:
-                _require_managed_network_allowed(services)
+                _require_managed_network_allowed(services, wait_for_contention=True)
                 listing.scope.verify_current(services)
+                if (c.kind == 'illustration' and c.difference == Difference.MISSING
+                        and c.prior_token is not None):
+                    deferred += 1
+                    continue
                 if not c.eligible:
                     deferred+=1
                     if ledger is not None and c.difference == Difference.SKIPPED:
@@ -1299,7 +1371,7 @@ def submit_author_media_batch(services, author_ids, *, cancellation, max_items=5
                     if ledger is not None:
                         deferred_writer.defer_work(author_id=aid,work=c.deferred_work(),now=datetime.now(timezone.utc))
                     continue
-                _require_managed_network_allowed(services)
+                _require_managed_network_allowed(services, wait_for_contention=True)
                 if sum(j.state in UNFINISHED for j in services.jobs.snapshot())>=max_items:
                     deferred+=1
                     if ledger is not None:
@@ -1320,6 +1392,13 @@ def submit_author_media_batch(services, author_ids, *, cancellation, max_items=5
                     job, created, fingerprint = services.enqueue_author_media(
                         c, operation, origin='follow', max_items=max_items)
                     listing.scope.verify_current(services)
+                except RetainedAlreadySaved:
+                    listing.scope.verify_current(services)
+                    deferred += 1
+                    if ledger is not None:
+                        ledger.skip_dispatch_item(slot=slot,work_id=c.key,operation_id=operation, account_id=bound)
+                        deferred_writer.resolve_deferred(aid,c.key)
+                    continue
                 except Exception:
                     if ledger is not None:
                         ledger.fail_dispatch_item(slot=slot,work_id=c.key,operation_id=operation, account_id=bound)
@@ -1331,7 +1410,9 @@ def submit_author_media_batch(services, author_ids, *, cancellation, max_items=5
                     deferred_writer.resolve_deferred(aid,c.key)
                     ledger.update_dispatch_progress(slot,accepted=accepted,deferred=deferred, account_id=bound)
         if ledger is not None:
-            ledger.finish_dispatch(slot,status='queued' if accepted or deferred else 'empty',
+            status = ('interrupted' if cancellation.is_set()
+                      else ('queued' if accepted or deferred else 'empty'))
+            ledger.finish_dispatch(slot,status=status,
                                    accepted=accepted,deferred=deferred, account_id=bound)
         return dict(accepted=accepted,deferred=deferred,authors=len(authors))
     except Exception as exc:
@@ -1366,33 +1447,41 @@ class ManagedScheduleRunner:
         self._running = False
         self._startup_requested = False
         self._claim_active = False
+        self._manual_active = False
         self.display_state = None
         self.display_phase = 'waiting'
         self.display_failure = None
         self._display_outcome_slot = None
         self._dispatch_cancel = None
+        self._dispatch_stop_callback = None
 
     def is_dispatching(self) -> bool:
         """True while the owned runner is inside an author dispatch callback."""
         with self._state_lock:
             return bool(getattr(self, '_dispatching', False))
 
+    def is_dispatch_active(self) -> bool:
+        """True while either an automatic or manual periodic check is active."""
+        with self._state_lock:
+            return bool(self._claim_active or self._manual_active)
+
     def can_acknowledge(self) -> bool:
         """No currently running claim may be acknowledged as a crashed one."""
         with self._state_lock:
-            return not self._claim_active
+            return not (self._claim_active or self._manual_active)
 
     def acknowledge_interrupted(self, *, expected_revision: int, owner: ScheduleOwner | None) -> ScheduleState:
         # The same lock brackets claim+reservation and explicit recovery, so a
         # crash acknowledgement cannot race a claim that has not enqueued yet.
         with self._state_lock:
-            if self._claim_active:
+            if self._claim_active or self._manual_active:
                 raise ScheduleError('scheduler claim or dispatch is active')
             return self.ledger.acknowledge_interrupted(expected_revision=expected_revision, owner=owner)
 
     def _claim_reserved(self, now: datetime, *, startup: bool = False) -> str | None:
         with self._state_lock:
-            if self.stop_event.is_set() or not self.can_dispatch():
+            if (self.stop_event.is_set() or self._manual_active
+                    or home_verification.pending() or not self.can_dispatch()):
                 return None
             self._claim_active = True
             try:
@@ -1404,17 +1493,81 @@ class ManagedScheduleRunner:
                 self._claim_active = False
             return slot
 
+    def begin_manual_dispatch(self) -> Event | None:
+        """Reserve the shared periodic check stop/status channel for a manual run."""
+        with self._state_lock:
+            if self.stop_event.is_set():
+                raise ScheduleError('application closing')
+            if self._claim_active or self._manual_active:
+                return None
+            self._manual_active = True
+            cancellation = self._dispatch_cancel = Event()
+            self._dispatch_stop_callback = None
+            self.display_phase = 'running'
+            try:
+                self.display_state = (self.ledger.snapshot(), False)
+            except (ScheduleError, sqlite3.Error):
+                pass
+            return cancellation
+
+    def attach_manual_stop(self, cancellation: Event, callback: Callable[[], None]) -> None:
+        """Bind a background run stop callback; invoke immediately if stop was already requested."""
+        with self._state_lock:
+            if self._dispatch_cancel is not cancellation:
+                return
+            self._dispatch_stop_callback = callback
+            already_stopped = cancellation.is_set() or self.stop_event.is_set()
+        if already_stopped:
+            try:
+                callback()
+            except Exception:
+                pass
+
+    def finish_manual_dispatch(self, cancellation: Event, *, outcome: str = 'waiting',
+                               slot: str | None = None, keep_failure: bool = False) -> None:
+        """Release the manual check reservation and publish its settled display state."""
+        with self._state_lock:
+            if self._dispatch_cancel is not cancellation:
+                return
+            if cancellation.is_set() and not self.stop_event.is_set() and outcome not in ('blocked', 'failed'):
+                outcome = 'stopped'
+            state = None
+            try:
+                state = self.ledger.snapshot()
+                self.display_state = (state, False)
+            except (ScheduleError, sqlite3.Error):
+                pass
+            self.display_phase = outcome
+            if state is not None and state.last_due_utc is not None:
+                self._display_outcome_slot = state.last_due_utc
+            if not keep_failure:
+                if outcome == 'failed':
+                    self.display_failure = ((state.last_due_utc if state is not None else None) or slot, 'failed')
+                elif outcome in ('waiting', 'stopped'):
+                    self.display_failure = None
+            self._dispatch_cancel = None
+            self._dispatch_stop_callback = None
+            self._manual_active = False
+            self._wake_event.set()
+
     def request_dispatch_stop(self) -> bool:
-        """Cancel only the accepted automatic dispatch, leaving its timer enabled."""
+        """Cancel only the accepted active periodic dispatch, leaving its timer enabled."""
         with self._state_lock:
             cancellation = self._dispatch_cancel
             if cancellation is None or cancellation.is_set():
                 return False
             cancellation.set()
             self.display_phase = 'stopping'
-            return True
+            callback = self._dispatch_stop_callback
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                pass
+        return True
 
     def _dispatch_slot(self, slot: str, *, claimed: bool = True, startup: bool = False) -> bool:
+        from .acquisition_stop import stop_code
         from .managed_network_stop_gate import ManagedNetworkStopped
 
         succeeded = False
@@ -1430,9 +1583,12 @@ class ManagedScheduleRunner:
             cancellation = self._dispatch_cancel = Event()
             self.display_phase = 'running'
         try:
+            home_verification.require_open()
             self.dispatch(slot, cancellation)
         except Exception as error:
-            outcome = 'blocked' if isinstance(error, ManagedNetworkStopped) else 'failed'
+            outcome = ('blocked' if isinstance(error, ManagedNetworkStopped)
+                       or stop_code(error) in ('verification_pending', 'retry_pending')
+                       or getattr(error, 'process_rate_stopped', False) else 'failed')
             if claimed:
                 try:
                     self.ledger._complete(slot, succeeded=False)
@@ -1529,7 +1685,9 @@ class ManagedScheduleRunner:
                         and capacity_available and self.ledger.has_deferred()
                         and not self.stop_event.is_set()):
                     with self._state_lock:
-                        if not self._claim_active and not self.stop_event.is_set() and self.can_dispatch():
+                        if (not self._claim_active and not self._manual_active
+                                and not self.stop_event.is_set()
+                                and not home_verification.pending() and self.can_dispatch()):
                             self._claim_active = True
                             backlog_slot = f'backlog-{uuid4().hex}'
                         else:
@@ -1559,8 +1717,14 @@ class ManagedScheduleRunner:
             self.stop_event.set()
             if self._dispatch_cancel is not None:
                 self._dispatch_cancel.set()
+            callback = self._dispatch_stop_callback
             self._wake_event.set()
             thread = self._thread
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                pass
         if thread is not None and thread is not current_thread():
             thread.join(timeout)
             if thread.is_alive():
@@ -1585,6 +1749,12 @@ class _BatchDispatch:
                                          operation_id=operation, account_id=self.bound_account)
         return operation
 
+    def skip(self, handle, candidate, operation):
+        require_same_account(self.account, handle.account_id)
+        self.ledger.skip_dispatch_item(slot=self.slot, work_id=candidate.key,
+                                      operation_id=operation, account_id=self.bound_account)
+        self.ledger.resolve_deferred(candidate.author_id, candidate.key, account_id=self.bound_account)
+
     def fail(self, handle, candidate, operation):
         require_same_account(self.account, handle.account_id)
         self.ledger.fail_dispatch_item(slot=self.slot, work_id=candidate.key,
@@ -1593,7 +1763,9 @@ class _BatchDispatch:
 
 def run_author_check(services, author_ids, *, cancellation: Event, ledger: ManagedScheduler | None = None,
                      slot: str | None = None, poll: float = 0.5, wait: bool = True,
-                     account_id: str, displayed_owner: ScheduleOwner | None = None) -> dict[str, int]:
+                     account_id: str, displayed_owner: ScheduleOwner | None = None,
+                     on_batch_started: Callable[[Callable[[], None]], None] | None = None,
+                     on_manual_complete: Callable[..., None] | None = None) -> dict[str, int]:
     """The periodic check on the author batch engine (original scheduler.py:182 `_run_check`).
 
     Every star author (no 128 limit), differential, both media, stamped on completion, behind the
@@ -1628,25 +1800,66 @@ def run_author_check(services, author_ids, *, cancellation: Event, ledger: Manag
                     raise
         return accepted
 
+    def record_manual_schedule(status):
+        if ledger is None:
+            return
+        try:
+            ledger._record_manual_outcome(status=status, account_id=bound)
+        except (ScheduleError, sqlite3.Error):
+            if not services.closing:
+                raise
+
     result = None
+
+    manual_completed = False
+    def complete_manual(*, outcome: str, keep_failure: bool = False) -> None:
+        nonlocal manual_completed
+        if manual_completed or on_manual_complete is None:
+            return
+        manual_completed = True
+        on_manual_complete(outcome=outcome, keep_failure=keep_failure)
 
     def finished(own_result):
         nonlocal result
-        require_same_account(account, own_result.handle.account_id)
-        result = own_result
-        if not wait:
-            persist_outcome(result.state, result.error_code, result.totals)
+        outcome = 'failed'
+        keep_failure = False
+        try:
+            require_same_account(account, own_result.handle.account_id)
+            result = own_result
+            if not wait:
+                accepted = persist_outcome(result.state, result.error_code, result.totals)
+                if result.error_code == AccountMismatch.code:
+                    outcome = 'waiting'
+                    keep_failure = True
+                elif result.state in ('stopped', 'paused', 'interrupted') or cancellation.is_set():
+                    record_manual_schedule('stopped')
+                    outcome = 'stopped'
+                elif result.state == 'done':
+                    record_manual_schedule('queued' if accepted else 'empty')
+                    outcome = 'waiting'
+                else:
+                    record_manual_schedule('error')
+                    outcome = 'failed'
+        except BaseException:
+            outcome = 'failed'
+            keep_failure = False
+            raise
+        finally:
+            if not wait:
+                complete_manual(outcome=outcome, keep_failure=keep_failure)
 
     try:
         if not ids:
             if ledger is not None:
                 ledger.finish_dispatch(slot, status='empty', accepted=0, deferred=0, account_id=bound)
+                if not wait:
+                    record_manual_schedule('empty')
             return {'accepted': 0, 'deferred': 0, 'authors': 0}
         if engine.active:
             if ledger is not None:
                 ledger.finish_dispatch(slot, status='empty', accepted=0, deferred=0, error_code='run_active', account_id=bound)
-            return {'accepted': 0, 'deferred': 0, 'authors': 0}
-        _require_managed_network_allowed(services)
+            return {'accepted': 0, 'deferred': 0, 'authors': 0, 'skipped_active': True}
+        _require_managed_network_allowed(services, wait_for_contention=True)
         dispatch = {} if ledger is None else {'dispatch': _BatchDispatch(ledger, slot, account, bound)}
         # The owned dispatch row is already reserved. Do not hold the following
         # lock across the batch ledger's own transaction and lock ordering.
@@ -1656,11 +1869,18 @@ def run_author_check(services, author_ids, *, cancellation: Event, ledger: Manag
                                           account_id=account, on_finish=finished, **dispatch)
     except Exception as error:
         if ledger is not None:
+            from .job_service import JobCancelled
+            # A manual stop can cancel the admission checkpoint before the
+            # engine creates a handle, so its finish callback never runs.
+            stopped = isinstance(error, JobCancelled) and cancellation.is_set()
             code = AccountMismatch.code if isinstance(error, AccountMismatch) else type(error).__name__
-            ledger.finish_dispatch(slot, status='failed', accepted=0, deferred=0, error_code=code, account_id=bound)
+            ledger.finish_dispatch(slot, status='interrupted' if stopped else 'failed',
+                                   accepted=0, deferred=0, error_code=code, account_id=bound)
         raise
     if not wait:
         # 「今すぐチェック」: the run goes on in the background; progress is on the download screen.
+        if on_batch_started is not None:
+            on_batch_started(lambda: engine._stop_run(handle))
         return {'accepted': 0, 'deferred': 0, 'authors': len(ids), 'started': True}
     paused = ''
     while not engine.join(poll, handle=handle):

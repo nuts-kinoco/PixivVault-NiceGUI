@@ -9,6 +9,7 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 from .bookmark_projection import publish_bytes, arcname
+from .legacy_backup_history import backup_time, recent_rows
 from .legacy_zip_export import legacy_filename, _INVALID_FILENAME, EXPORT_MARKER, EXPORT_IDENTITY
 from .managed_downloads import (ManagedPageQuarantined, _read_bounded, _safe_path,
                                 _json_unique, MAX_RECEIPT_BYTES)
@@ -37,12 +38,14 @@ def source(owner,identity):
         if json.loads(_read_bounded(pages/PAGE_MARKER,4096),object_pairs_hook=_json_unique)!=PAGE_IDENTITY:
             raise ValueError('viewer source owner rejected')
         folder=native_io_path(owner.root)/relative.rsplit('/',1)[0]
-        row,actual=_read(folder,wid,page,count,None)
+        row,actual=_read(folder,wid,page,count,None,owner)
         if actual!=expected:raise ValueError('viewer page proof changed')
         r=row['record'];entry=row['file']
         if row.get('original_name') is not None and name is not None and row['original_name']!=name:
             raise ValueError('original filename changed')
-        data=_read_bounded(folder/entry['name'],entry['bytes'])
+        storage = getattr(owner, 'author_storage', None)
+        binding = storage.binding(r['author_id'], actual) if storage else None
+        data = storage.read(binding, 0, entry) if binding else _read_bounded(folder/entry['name'],entry['bytes'])
         meta=dict(work_id=wid,author_id=r['author_id'],author_name=r['author_name'],title=r['title'])
         owner.assert_page_visible(wid,page)
         return meta,data,row['saved_at'],entry['name'].rsplit('.',1)[1]
@@ -114,23 +117,58 @@ def publish(ex,saved,*,use_work_folder,original_loader=None):
         original_name(name)
     identity=dict(work_id=saved.work_id,page_no=saved.page_no,page_count=saved.source_page_count,
                   receipt=relative,sha256=saved.receipt_sha256,use_work_folder=use_work_folder,original_name=name)
-    with ex.s.managed_downloads.work_lock(saved.work_id):
+    from .managed_root_writer import writer_fence
+    owner = ex.s.managed_downloads
+    with writer_fence(owner.root), owner.work_lock(saved.work_id):
         return _publish_identity(ex,root,identity)
+
+
+def _author_member(aid, relative):
+    member = PurePosixPath(relative)
+    if len(member.parts) > 1 and member.parts[0].endswith(f'({aid})'):
+        return PurePosixPath(*member.parts[1:]).as_posix()
+    return member.as_posix()
+
+
+def _page_projection(storage, aid, identity, relative):
+    # Full-work receipts are shared by all pages. A legacy page export can
+    # only bind its own page, not that receipt's whole page list.
+    projected = storage.binding(aid, digest(identity))
+    if projected is not None:
+        return projected, 0
+    complete_binding = storage.binding(aid, identity['sha256'])
+    if complete_binding is not None:
+        separate = identity['receipt'].startswith('viewer-pages/')
+        page = 0 if separate else identity['page_no']
+        # A verified prior save can supply the bytes, but a flat save is not
+        # proof that an explicit work-folder export was published.
+        if (not identity['use_work_folder'] or
+                complete_binding[1][page] == _author_member(aid, relative)):
+            return complete_binding, page
+    return None, 0
 
 
 def _publish_identity(ex,root,identity):
     meta,data,date,ext=source(ex.s.managed_downloads,identity)
     body_sha=sha256(data).hexdigest()
     manifest=native_io_path(ex.root)/(digest(identity)+'.viewer-export.json')
+    owner = ex.s.managed_downloads
+    storage = getattr(owner, 'author_storage', None)
     if manifest.exists():
         old=read(ex,manifest.name)
         if old['identity']!=identity:raise ValueError('viewer export changed')
-        ex._owned_bytes(root/old['output']['relative'],body_sha)
+        if not storage:
+            ex._owned_bytes(root/old['output']['relative'],body_sha)
+        elif _page_projection(storage, meta['author_id'], identity, old['output']['relative'])[0] is None:
+            _publish_legacy_page(ex, storage, identity, meta, data, old['output']['relative'], body_sha)
         return manifest.name
     folder_name=author_folder(ex,meta,root)
     target=destination(identity,meta,ext,folder_name)
     output=dict(relative=target,sha256=body_sha,bytes=len(data))
-    publish_bytes(root/target,data,lambda p:ex._owned_bytes(p,body_sha))
+    if not storage:
+        publish_bytes(root/target,data,lambda p:ex._owned_bytes(p,body_sha))
+    elif _page_projection(storage, meta['author_id'], identity, target)[0] is None:
+        _publish_legacy_page(ex, storage, identity, meta, data, target, body_sha)
     value=dict(version=1,identity=identity,author_folder=folder_name,output=output,saved_at=datetime.now(timezone.utc).isoformat())
     encoded=packet(value)
     def existing(path):
@@ -139,11 +177,35 @@ def _publish_identity(ex,root,identity):
         prior=read(ex,path.name)
         if prior['identity']!=identity or prior['output']!=output:raise ValueError('viewer export collision')
     publish_bytes(manifest,encoded,existing)
+    ex._recent_viewer_index = None
     read(ex,manifest.name)
     return manifest.name
 
 
+def _publish_legacy_page(ex, storage, identity, meta, data, relative, body_sha):
+    aid = meta['author_id']
+    member = _author_member(aid, relative)
+
+    def check():
+        _owned(ex)
+        latest, raw, _, _ = source(ex.s.managed_downloads, identity)
+        if latest != meta or len(raw) != len(data) or sha256(raw).hexdigest() != body_sha:
+            raise ValueError('viewer publication source changed')
+
+    # No caller-controlled conversion flag: use the ordinary ZIP setting.
+    storage.publish_viewer_page(aid, meta['author_name'], digest(identity), member,
+                                data, body_sha, check)
+    binding, index = _page_projection(storage, aid, identity, relative)
+    if binding is None:
+        raise ValueError('viewer publication unavailable')
+    storage.read(binding, index, dict(bytes=len(data), sha256=body_sha))
+
+
 def read(ex,name):
+    return _read_entry(ex, name)[0]
+
+
+def _read_entry(ex, name):
     if type(name) is not str or re.fullmatch(r'[a-f0-9]{64}\.viewer-export\.json',name) is None:
         raise ValueError('viewer export manifest name rejected')
     _owned(ex)
@@ -157,23 +219,40 @@ def read(ex,name):
     meta,data,date,ext=source(ex.s.managed_downloads,value['identity'])
     expected=dict(relative=destination(value['identity'],meta,ext,value['author_folder']),bytes=len(data),sha256=sha256(data).hexdigest())
     if value['output']!=expected:raise ValueError('viewer export binding rejected')
-    return value
+    return value, meta, data
 
 
 def recent(ex):
     """Original author grouping / latest timestamp / 60 authors; partial != complete."""
+    _owned(ex)
+    directory = native_io_path(ex.root)
+    stamp = directory.stat().st_mtime_ns
+    revision = getattr(getattr(ex.s, '_managed_catalog_snapshot', None), 'revision', None)
+    cached = getattr(ex, '_recent_viewer_index', None)
+    # Publications are immutable. Recheck the selected proofs (including
+    # quarantine) on every display, without walking all previous exports.
+    if cached and cached[:2] == (stamp, revision):
+        rows, errors = _recent_entries(ex, cached[2])
+        if not errors and tuple(row['manifest'] for row in rows) == cached[2]:
+            return rows, cached[3]
+    rows, errors = _recent_entries(ex, (p.name for p in directory.glob('*.viewer-export.json')))
+    ex._recent_viewer_index = stamp, revision, tuple(row['manifest'] for row in rows), errors
+    return rows, errors
+
+
+def _recent_entries(ex, names):
     import base64
     from io import BytesIO
-    from PIL import Image
-    root=_owned(ex);authors={};errors=[]
-    for path in native_io_path(ex.root).glob('*.viewer-export.json'):
+    from .image_budget import open_bounded_image
+    authors={};errors=[]
+    for name in names:
         try:
-            value=read(ex,path.name);meta,data,_,_=source(ex.s.managed_downloads,value['identity'])
+            value,meta,data=_read_entry(ex,name)
             aid=meta['author_id'];old=authors.get(aid)
-            if old is not None and old['saved_at']>=value['saved_at']:continue
-            with Image.open(BytesIO(data)) as image:
+            if old is not None and backup_time(old['saved_at'])>=backup_time(value['saved_at']):continue
+            with open_bounded_image(data) as image:
                 image.thumbnail((192,192));out=BytesIO();image.convert('RGBA').save(out,format='PNG')
-            authors[aid]=dict(meta,manifest=path.name,saved_at=value['saved_at'],
+            authors[aid]=dict(meta,manifest=name,saved_at=value['saved_at'],
                 thumbnail='data:image/png;base64,'+base64.b64encode(out.getvalue()).decode('ascii'),
                 relative=value['output']['relative'])
         except ManagedPageQuarantined:
@@ -182,13 +261,20 @@ def recent(ex):
             continue
         except (OSError,ValueError,KeyError,TypeError):
             # Corruption is explicit and local; no raw title/path in public errors.
-            errors.append(path.name if re.fullmatch(r'[a-f0-9]{64}\.viewer-export\.json',path.name) else 'invalid-manifest')
-    return tuple(sorted(authors.values(),key=lambda v:v['saved_at'],reverse=True)[:60]),tuple(errors)
+            errors.append(name if re.fullmatch(r'[a-f0-9]{64}\.viewer-export\.json',name) else 'invalid-manifest')
+    return recent_rows(authors.values()),tuple(errors)
 
 
 def saved_folder(ex,manifest):
     value=read(ex,manifest);relative=PurePosixPath(value['output']['relative'])
     root=_owned(ex);target=root/relative
+    owner = ex.s.managed_downloads
+    storage = getattr(owner, 'author_storage', None)
+    if storage:
+        meta, _, _, _ = source(owner, value['identity'])
+        binding, page = _page_projection(storage, meta['author_id'], value['identity'], relative)
+        if binding:
+            return logical_path(storage.checked_location(binding, page).parent)
     # Current user-editable projection may differ from source; do not overwrite,
     # but still reject unsafe links and missing targets when opening its folder.
     _safe_path(target,file=True)

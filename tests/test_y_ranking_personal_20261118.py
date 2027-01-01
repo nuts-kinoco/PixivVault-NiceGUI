@@ -198,19 +198,50 @@ async def test_clear_all_chip_returns_every_condition_to_its_default(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_r18_switch_default_on_and_operable_when_search_is_available(monkeypatch):
+async def test_r18_switch_follows_search_route_and_keeps_preference(monkeypatch):
     services, vault, client = await build(monkeypatch, 'r18')
     try:
         with client:
-            view = await open_view(services, vault)
-            assert view.r18.value is True and view.r18.enabled
-            assert '原 API 未対応' not in view.r18.text
+            services.live_client = NS()
+            view = PersonalRankingView(services)
+            assert view.r18.value is True and not view.r18.enabled
+            described_by = view.r18.props['aria-describedby']
+            reason = next(element for element in client.elements.values() if element.html_id == described_by)
+            assert reason.text == '借用検索（原 API）では R-18 絞り込みが適用されません'
             vault.open = False
             view.availability()
-            assert not view.r18.enabled and view.r18.value is True
+            assert view.r18.enabled and view.r18.value is True
+            view.r18.set_value(False)
             vault.open = True
             view.availability()
-            assert view.r18.enabled
+            assert not view.r18.enabled and view.r18.value is False
+            view.close()
+    finally:
+        client.delete()
+        services.live_client = None
+        services.close()
+
+
+@pytest.mark.asyncio
+async def test_tag_condition_chips_keep_editor_and_apply_multiline_paste(monkeypatch):
+    services, vault, client = await build(monkeypatch, 'tag_editor')
+    try:
+        with client:
+            view = await open_view(services, vault)
+            view._toggle_filters()
+            editor = view.include
+            assert isinstance(editor.input, ui.input)
+            enter = next(listener for listener in editor.input._event_listeners.values()
+                         if listener.type == 'keydown.enter')
+            assert 'isComposing' in enter.js_handler and '229' in enter.js_handler
+            enter.handler(NS(args='x'))
+            paste = next(listener for listener in editor.input._event_listeners.values()
+                         if listener.type == 'paste')
+            paste.handler(NS(args='x\r\ny\r\nY'))
+            assert view.current_filters()['tags_include'] == ['x', 'y', 'Y']
+            await press(chip(view, 'tags_include:y'))
+            assert view.include is editor and view.current_filters()['tags_include'] == ['x', 'Y']
+            assert not vault.calls
             view.close()
     finally:
         client.delete()
@@ -245,13 +276,13 @@ async def test_server_side_conditions_search_again_by_themselves(monkeypatch):
             view.date.set_value('1year')
             await settle(view)
             assert len(vault.calls) == 3
-            # R-18 切替も元は再検索する（結果は同じ）
+            # 借用経路では無効な切替から再検索しない。
             view.r18.set_value(False)
             await settle(view)
-            assert len(vault.calls) == 4 and vault.calls[-1]['r18'] is False
+            assert len(vault.calls) == 3 and view.r18.value is True
             view.ai.set_value(True)
             await settle(view)
-            assert len(vault.calls) == 5 and vault.calls[-1]['exclude_ai'] is True
+            assert len(vault.calls) == 4 and vault.calls[-1]['exclude_ai'] is True
             view.close()
     finally:
         client.delete()
@@ -331,7 +362,7 @@ async def test_unchanged_candidate_projection_keeps_controls_and_sends_no_update
             view._render_candidate_tags({'trend_rows': []})
             assert view.trend_row.default_slot.children == []
             assert view.candidates_menu.default_slot.children == []
-            assert view.candidates_closed_label.text == '絞り込みを開く'
+            assert view.candidates_toggle.text == 'よく効くタグを隠す'
     finally:
         client.delete()
         services.close()

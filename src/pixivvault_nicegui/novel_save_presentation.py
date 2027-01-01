@@ -21,7 +21,7 @@ from .novel_storage import SavedNovel
 FORMATS = {"EPUB": "EPUBのみ (推奨)", "TXT": "TXTのみ", "BOTH": "EPUBとTXT両方"}
 # Explicit synthetic identity pins; never infer accepted authorship from an
 # arbitrary response's userId. These are fixture IDs, not real Pixiv lookups.
-FIXTURE_AUTHORS = {"123": "91", "124": "92"}
+FIXTURE_AUTHORS = {"123": "990000000000000201", "124": "990000000000000202"}
 _MAX_OUTPUT = 32 * 1024 * 1024
 _MAX_CHAPTER = 16 * 1024 * 1024
 
@@ -33,10 +33,10 @@ class NovelPresentationError(ValueError):
 
 def build_novel_ui_fixture() -> FixtureNovelSource:
     return FixtureNovelSource({
-        "123": {"id": "123", "userId": "91", "userName": "架空の作者 A",
+        "123": {"id": "123", "userId": FIXTURE_AUTHORS["123"], "userName": "架空の小説作者A",
                 "title": "架空小説：青い栞", "content": "これは小説保存の合成データです。\n次の行も本文です。\n<script> と & は文字として表示します。",
                 "seriesNavData": None, "textEmbeddedImages": None},
-        "124": {"id": "124", "userId": "92", "userName": "架空の作者 B",
+        "124": {"id": "124", "userId": FIXTURE_AUTHORS["124"], "userName": "架空の小説作者B",
                 "title": "架空小説：窓辺の一日", "content": "窓を開けると、風がページをめくりました。\n" + "これは合成の長文です。\n" * 900,
                 "seriesNavData": None, "textEmbeddedImages": {}},
     })
@@ -72,11 +72,15 @@ class NovelLibraryEntry:
     title: str = field(repr=False)
     author: str = field(repr=False)
     saved: SavedNovel = field(repr=False)
+    source: object = field(default=None, repr=False)
 
 
 class NovelSavePresentation:
-    def __init__(self, services):
-        if services.novel_jobs is None or type(services.novel_fixture_source) not in (FixtureNovelSource, PinnedNovelSource):
+    def __init__(self, services, *, library=False):
+        self.retained = getattr(services, '_retained_novels', None)
+        writable = (services.novel_jobs is not None and
+                    type(services.novel_fixture_source) in (FixtureNovelSource, PinnedNovelSource))
+        if not writable and not (library and self.retained is not None):
             raise NovelPresentationError()
         self.services = services
         self.authors = (services.novel_fixture_source.authors if type(services.novel_fixture_source) is PinnedNovelSource else FIXTURE_AUTHORS)
@@ -96,6 +100,9 @@ class NovelSavePresentation:
         if author_id is None:
             raise NovelPresentationError()
         body = self.services.novel_fixture_source.fetch(work_id)
+        return self._validate_document(body, work_id, author_id)
+
+    def _validate_document(self, body, work_id, author_id):
         document = parse_novel_detail(body, work_id=work_id, expected_author_id=author_id)
         author = body.get("userName")
         if (type(author) is not str or not 0 < len(author) <= 256
@@ -103,6 +110,17 @@ class NovelSavePresentation:
                 or (not self.practical and body.get("textEmbeddedImages"))):
             raise NovelPresentationError()
         return document, author
+
+    def preview_author_body(self, work_id, author_id, output_format, body):
+        """Use the one admitted author read without registering a UI selection."""
+        from dataclasses import replace
+        from .managed_novel_jobs import novel_source_pin
+        if (not self.practical or self.services.closing or type(output_format) is not str
+                or output_format not in FORMATS):
+            raise NovelPresentationError()
+        document, author = self._validate_document(body, _identifier(work_id), _identifier(author_id))
+        selection = self._present(document, author, output_format, (), None)
+        return replace(selection, intent=replace(selection.intent, expected_source_sha256=novel_source_pin(body)))
 
     def preview(self, work_id, output_format, chapter_ids=(), series_title=None):
         if self.services.closing or type(output_format) is not str or output_format not in FORMATS:
@@ -116,18 +134,34 @@ class NovelSavePresentation:
             docs = [self._document(wid)[0] for wid in chapter_ids]
             from .novel_series_export import render_novel_series_epub
             render_novel_series_epub(docs, author_name=author, series_title=series_title)
+        return self._present(document, author, output_format, chapter_ids, series_title)
+
+    def _present(self, document, author, output_format, chapter_ids, series_title):
+        work_id = document.work_id
         saved = self.services.novel_jobs.current(work_id, output_format, chapter_ids=chapter_ids)
         intent = NovelJobIntent(work_id, document.author_id, output_format,
                                 saved.relative_receipt if saved else None,
                                 saved.receipt_sha256 if saved else None, tuple(chapter_ids), series_title)
         intent.spec()
+        if saved is None:
+            from .retained_save import retained_save
+            saved = retained_save(self.services, 'novel', work_id, document.author_id,
+                                  output_format=output_format, chapter_ids=chapter_ids)
         return NovelSelection(intent, series_title or document.title, author, document.raw_content[:512],
                               _fingerprint(document, author), saved)
 
     def enqueue(self, selection, operation_id):
         if type(selection) is not NovelSelection or selection.saved is not None:
             raise NovelPresentationError()
-        document, author = self._document(selection.intent.work_id)
+        from .request_policy import request_scope
+
+        def checkpoint():
+            if self.services.closing:
+                from .pixiv_read_client import ClientClosed
+                raise ClientClosed()
+
+        with request_scope(checkpoint=checkpoint, wait_for_save_gate=True):
+            document, author = self._document(selection.intent.work_id)
         if _fingerprint(document, author) != selection.fingerprint:
             raise NovelPresentationError()
         # Do not rebase a stale preview onto a new generation. M3 owns the
@@ -137,16 +171,38 @@ class NovelSavePresentation:
     def library(self):
         if self.services.closing:
             raise NovelPresentationError()
-        entries = []
-        for saved in self.services.novel_jobs.saved_entries():
-            title, author = self._saved_metadata(saved)
-            entries.append(NovelLibraryEntry(saved.work_id, saved.output_format, title, author, saved))
-        return tuple(entries)
+        entries = {}
+        active = self.services.novel_jobs
+        sources = ((active, active.saved_entries()),) if active is not None else ()
+        if self.retained is not None:
+            sources += self.retained.read_sources(active)
+        for owner, saved_rows in sources:
+            for saved in saved_rows:
+                chapters = tuple((saved.metadata or {}).get('chapters', (saved.work_id,)))
+                key = saved.work_id, saved.output_format, chapters
+                if key not in entries:
+                    title, author = self._saved_metadata(saved, owner=owner)
+                    entries[key] = NovelLibraryEntry(
+                        saved.work_id, saved.output_format, title, author, saved,
+                        None if owner is active else owner)
+        return tuple(entries.values())
 
-    def _saved_metadata(self, saved):
+    def _active_reader(self, entry):
+        if entry.source is None:
+            owner = self.services.novel_jobs
+        elif self.retained is not None and self.retained.owns(entry.source):
+            owner = entry.source
+        else:
+            owner = None
+        if owner is None:
+            raise NovelPresentationError()
+        return owner
+
+    def _saved_metadata(self, saved, *, owner=None):
         if saved.metadata is not None:
             return saved.metadata["title"], saved.metadata["author"]
-        folder = (self.services.novel_jobs.store.root / saved.relative_receipt).parent
+        owner = owner if owner is not None else self.services.novel_jobs
+        folder = (owner.store.root / saved.relative_receipt).parent
         if "novel.txt" in saved.output_names:
             text = _read_bounded(folder / "novel.txt", _MAX_OUTPUT).decode("utf-8", errors="strict")
             rows = text.split("\n", 2)
@@ -171,25 +227,31 @@ class NovelSavePresentation:
             raise NovelPresentationError()
         return title, author
 
+    def _reader(self, saved, *, owner=None):
+        owner = self.services.novel_jobs if owner is None else owner
+        storage = getattr(owner, 'author_storage', None)
+        return storage.media_reader('novel', saved) if storage else _read_bounded
+
     def read_saved(self, entry):
         if type(entry) is not NovelLibraryEntry:
             raise NovelPresentationError()
+        owner = self._active_reader(entry)
         chapters = (entry.saved.metadata or {}).get('chapters', [])
-        current = self.services.novel_jobs.current(entry.work_id, entry.output_format,
+        current = owner.current(entry.work_id, entry.output_format,
                                                   chapter_ids=chapters if len(chapters) > 1 else ())
         if current != entry.saved:
             raise NovelPresentationError()
         # Use only exact names returned by verified M3 storage. No URL, path or
         # ZIP member name is supplied by a browser event or source document.
-        folder = self.services.novel_jobs.store.root / current.relative_receipt
-        folder = folder.parent
+        folder = (owner.store.root / current.relative_receipt).parent
+        read = self._reader(current, owner=owner)
         if current.metadata is not None:
             from .novel_saved_reader import read_bundle
-            text, _ = read_bundle(folder, current)
+            text, _ = read_bundle(folder, current, read)
         elif "novel.txt" in current.output_names:
-            text = _read_bounded(folder / "novel.txt", _MAX_OUTPUT).decode("utf-8", errors="strict")
+            text = read(folder / "novel.txt", _MAX_OUTPUT).decode("utf-8", errors="strict")
         elif current.output_names == ("novel.epub",):
-            data = _read_bounded(folder / "novel.epub", _MAX_OUTPUT)
+            data = read(folder / "novel.epub", _MAX_OUTPUT)
             with zipfile.ZipFile(BytesIO(data)) as archive:
                 chapter = archive.getinfo("OEBPS/Text/chapter.xhtml")
                 if chapter.file_size > _MAX_CHAPTER:
@@ -204,14 +266,15 @@ class NovelSavePresentation:
         else:
             raise NovelPresentationError()
         # Detect a pointer change while the off-loop read was running.
-        if self.services.novel_jobs.current(entry.work_id, entry.output_format, chapter_ids=chapters if len(chapters) > 1 else ()) != entry.saved:
+        if owner.current(entry.work_id, entry.output_format, chapter_ids=chapters if len(chapters) > 1 else ()) != entry.saved:
             raise NovelPresentationError()
         return text
 
     def read_images(self, entry):
         self.read_saved(entry)  # verify the active generation before local asset reads
         from .novel_saved_reader import read_bundle
-        folder = (self.services.novel_jobs.store.root / entry.saved.relative_receipt).parent
-        _, images = read_bundle(folder, entry.saved) if entry.saved.metadata else ('', ())
+        owner = self._active_reader(entry)
+        folder = (owner.store.root / entry.saved.relative_receipt).parent
+        _, images = read_bundle(folder, entry.saved, self._reader(entry.saved, owner=owner)) if entry.saved.metadata else ('', ())
         self.read_saved(entry)  # reject a generation change during the read
         return images

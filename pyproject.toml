@@ -43,4 +43,4 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 
 [tool.setuptools.package-data]
-pixivvault_nicegui = ["ui/*.css", "ui/*.js"]
+pixivvault_nicegui = ["ui/*.css", "ui/*.js", "assets/*.ico", "assets/*.png"]

@@ -7,6 +7,7 @@ are never put in a repr, exception, log, UI status, or source defaults.
 from dataclasses import dataclass, field
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
+from functools import cached_property
 from types import SimpleNamespace
 import hashlib
 import hmac
@@ -17,10 +18,18 @@ import threading
 from time import monotonic, sleep
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from .external_vault import (VaultError, _FirstPayoutGateBusy, _ScopedReadNotSent, _SharedGateBusy, TOKEN_FIELDS,
-    VAULT_HTTP_TIMEOUT, _check_scoped_read_before_send, remaining, normalize_data)
-from .pixiv_read_client import HTTPStatusRejected, PixivReadError, ReadDeadlineExceeded, _JSON_HEADERS, _READ_DEADLINE
+    VAULT_HTTP_TIMEOUT, _check_scoped_read_before_send, remaining, validate_token_fields)
+from .external_public_profiles import configured_profiles, _USER_AGENT
+from .local_constants import LocalConstants
+from .retry_after import observe_retry_after, retry_after_seconds, shaft_request
+from . import home_verification
+from .pixiv_read_client import (
+    HomeVerificationPending, HTTPStatusRejected, PixivReadError, ReadDeadlineExceeded, ResponseLimitExceeded,
+    _read_bounded_body, _JSON_HEADERS, _PeerRateStopped, _READ_DEADLINE,
+)
 from .request_policy import (
-    _SerialGetNotSent, serial_get_checkpoint, serial_get_wait,
+    _SerialGetNotSent, borrowed_app_terminal_429, observe_metadata_auto_rate_stop,
+    serial_get_checkpoint, serial_get_wait,
 )
 
 ACCOUNT='https://pixshaft.com/v1/account/nana7mi'
@@ -156,10 +165,6 @@ class OAuthProfile:
 class RateLimited(VaultError):
     def __init__(self,retry_at):super().__init__('rate-limited');self.retry_at=retry_at
 
-class BorrowedRateLimited(VaultError):
-    def __init__(self,retry_at):super().__init__('borrowed-rate-limited');self.retry_at=retry_at
-
-
 def search_params(word,bookmark_min=0,*,sort='popular_desc',r18=False,exclude_ai=False,offset=0,start_date=None,end_date=None):
     if type(word) is not str or not word.strip() or len(word)>1024 or any(ord(c)<32 for c in word):raise VaultError('invalid-search')
     if type(bookmark_min) is not int or bookmark_min<0 or type(offset) is not int or offset<0 or sort not in ('popular_desc','date_desc','date_asc') or type(r18) is not bool or type(exclude_ai) is not bool:raise VaultError('invalid-search')
@@ -227,10 +232,13 @@ class _PendingInvalid:
 
 
 class ShaftTransport:
-    def __init__(self,request,*,oauth_profiles,shaft_user_agent='PixivVault',clock=None):
+    def __init__(self,request,*,oauth_profiles=None,local_constants=None,shaft_user_agent='PixivVault',clock=None):
         from .vault_socket_fence import SocketFence
         self._socket_fence=SocketFence()
-        self.request=request;self.profiles=tuple(oauth_profiles);self.shaft_user_agent=shaft_user_agent
+        self._app_shutdown=threading.Event()
+        self.request=request;self.shaft_user_agent=shaft_user_agent
+        self._oauth_profiles = tuple(oauth_profiles) if oauth_profiles is not None else None
+        self._local_constants = local_constants
         self.clock=clock or (lambda:datetime.now().astimezone());self._online=[];self._online_lock=threading.RLock();self._online_generation=0;self._session=threading.local()
         self._pending_invalid={}
         # A rejected app-client pair is not a rejected borrowed account. Keep
@@ -243,9 +251,30 @@ class ShaftTransport:
         self._pixiv_shared_stop=None
         self._premium_authorized=None
         self._send_admission=None
+        self._process_send_admission=None
+        self._borrowed_app_rate_observer=None
+        self._borrowed_app_rate_stopped=threading.Event()
         self._budget=None
-        self.borrowed_429_scope='shared'
-        if not self.profiles or any(not isinstance(p,OAuthProfile) for p in self.profiles):raise VaultError('profile-unavailable')
+        if self._oauth_profiles is not None and (
+                not self._oauth_profiles or any(not isinstance(p,OAuthProfile) for p in self._oauth_profiles)):
+            raise VaultError('profile-unavailable')
+        if self._oauth_profiles is None and local_constants is None:
+            raise VaultError('profile-unavailable')
+
+    @cached_property
+    def profiles(self):
+        if self._oauth_profiles is not None:
+            return self._oauth_profiles
+        return tuple(OAuthProfile(**profile) for profile in configured_profiles(self._local_constants))
+
+    @property
+    def configuration_error(self):
+        return 'oauth-profile-unconfigured' if not self.profiles else None
+
+    def _require_profiles(self):
+        if not self.profiles:
+            raise VaultError('oauth-profile-unconfigured')
+        return self.profiles
 
     def bind_shared_pixiv_stop(self,scope):
         from .managed_network_stop_shared_scope import ManagedUserNetworkStopScope
@@ -259,12 +288,33 @@ class ShaftTransport:
         self._premium_authorized=require_enabled
     def bind_request_budget(self,reserve):self._budget=reserve
     def bind_send_admission(self,check):self._send_admission=check
+    def bind_process_send_admission(self,check):
+        if not callable(check):raise ValueError('process send admission is not callable')
+        self._process_send_admission=check
+    def bind_borrowed_app_rate_stop(self,observe):
+        if not callable(observe):raise ValueError('borrowed App stop observation is not callable')
+        self._borrowed_app_rate_observer=observe
+    def _observe_borrowed_app_rate_stop(self):
+        # This callback runs on the parsed status line, while the sealed gate
+        # still owns the attempt. It must not wait for body or socket cleanup.
+        if self._borrowed_app_rate_observer is not None:self._borrowed_app_rate_observer()
+        self._borrowed_app_rate_stopped.set()
+        observe_metadata_auto_rate_stop(429)
+    def _check_process_send_admission(self):
+        try:
+            home_verification.require_open()
+        except HomeVerificationPending:
+            raise _ScopedReadNotSent('verification-pending') from None
+        if self._borrowed_app_rate_stopped.is_set():
+            raise _ScopedReadNotSent('pixiv-network-stopped')
+        if self._process_send_admission is not None:
+            try:self._process_send_admission()
+            except _PeerRateStopped:
+                # No HTTP response took place; do not trip durable STOP.
+                raise _ScopedReadNotSent('pixiv-network-stopped') from None
     def _check_send_admission(self):
         if self._send_admission is not None:self._send_admission()
-    def set_borrowed_429_scope(self,scope):
-        if scope not in ('shared','account'):raise VaultError('invalid-quota-policy')
-        if scope=='account' and self._budget is None:raise VaultError('premium-budget-unavailable')
-        self.borrowed_429_scope=scope
+        self._check_process_send_admission()
     @contextmanager
     def borrowed_account(self,account):
         previous=getattr(self._session,'account',None);self._session.account=account
@@ -287,6 +337,13 @@ class ShaftTransport:
             return {'state':'unavailable','status_code':None}
         return {'state':'stopped' if state.blocked else 'clear',
                 'status_code':state.status_code if state.blocked else None}
+    def check_premium_probe(self):
+        self._check_send_admission()
+        if self.revocation_unverified:raise VaultError('socket-shutdown-unverified')
+        state=self.inspect_network_stop()['state']
+        if state!='clear':
+            raise VaultError('pixiv-network-stopped' if state=='stopped' else 'borrow-stop-unverified')
+
     @contextmanager
     def session_guard(self,valid):
         previous=getattr(self._session,'valid',None);old_epoch=getattr(self._session,'socket_epoch',None)
@@ -345,17 +402,21 @@ class ShaftTransport:
         Only direct Pixiv responses can latch Pixiv STOP. Shaft responses
         still drive the existing payout and report retry/quotas.
         """
+        from .premium_diagnostic import stage
+        route_for_diagnostic = url.split("?", 1)[0]
+        stage("payout" if route_for_diagnostic == ACCOUNT else "oauth" if route_for_diagnostic == OAUTH else "search")
         self._check_send_admission()
         if self._premium_authorized is not None:self._premium_authorized()
         elif type(self.request) is UrlopenVaultRequest:raise VaultError('premium-disabled')
         from .managed_network_stop_gate import (
             ManagedNetworkGateBusy, ManagedNetworkGateStorageError,
-            ManagedNetworkStopped, STOP_STATUSES,
+            ManagedNetworkStopped, RetryAfterPending, STOP_STATUSES,
         )
         self._check_session()
         route=url.split('?',1)[0]
         public_get=_public_illust_route(url)
-        paced_get=public_get or route in APP_READ_ROUTES
+        borrowed_app=route in APP_READ_ROUTES
+        paced_get=public_get or borrowed_app
         direct_pixiv=paced_get or route==OAUTH
         if not _allowed_route(url):
             raise VaultError('destination-rejected')
@@ -389,9 +450,15 @@ class ShaftTransport:
         send_attempted=False
         unverified_reply=False
         oauth_stop_result=False
+        borrower_stop_observed=False
 
         def observe_status(status, *, complete=True):
-            nonlocal status_seen, status_complete, unverified_reply
+            nonlocal status_seen, status_complete, unverified_reply, borrower_stop_observed
+            from .premium_diagnostic import status_observed
+            status_observed(status)
+            if borrowed_app and status == 429 and not borrower_stop_observed:
+                borrower_stop_observed=True
+                self._observe_borrowed_app_rate_stop()
             if status is None:
                 # Some response bytes arrived, but no status was parsed.
                 unverified_reply = status_seen is None
@@ -402,6 +469,8 @@ class ShaftTransport:
 
         def observe_send():
             nonlocal send_attempted
+            self._check_process_send_admission()
+            if self._premium_authorized is not None:self._premium_authorized()
             if paced_get:
                 serial_get_checkpoint(deadline)
                 _BORROWED_GET_ADMISSION.sent()
@@ -410,6 +479,8 @@ class ShaftTransport:
                 _check_scoped_read_before_send(scoped_deadline)
             if route==OAUTH:self._before_oauth_send(oauth_digest)
             send_attempted=True
+            from .premium_diagnostic import send_started
+            send_started()
 
         class _NonfatalCarrier(PixivReadError):
             """A Vault result handled by the separate Vault outcome policy."""
@@ -421,18 +492,30 @@ class ShaftTransport:
 
         admission = serial_get_wait(deadline, self._check_borrowed_send) if paced_get else nullcontext()
         pacing = _BORROWED_GET_ADMISSION.turn(deadline) if paced_get else nullcontext()
+        terminal_429 = borrowed_app_terminal_429() if direct_pixiv else nullcontext()
         try:
             if not self._pixiv_stop_bound:
                 # Standalone fakes still exercise the same borrow pacing.
                 if owned_wire:raise VaultError('shared-stop-migration-required')
-                with admission, pacing:
+                with admission, pacing, terminal_429:
                     if reserve is not None:reserve()
                     return self._request_unfenced(method,url,headers,body,
-                        observe_send=observe_send)
+                        observe_status=observe_status,observe_send=observe_send)
             if scope is None:raise VaultError('shared-stop-migration-required')
-            with admission, pacing:
+            with admission, pacing, terminal_429:
                 scope._check_owner()
-                with scope.gate.request():
+                # Only an already validated allowlisted GET with no body can
+                # produce the new before-dispatch read evidence.
+                from .managed_network_stop_shared_scope import ManagedUserNetworkStopGate
+                gate = scope.gate
+                guarded_request = (gate._plain_read_request if paced_get
+                                   and method == 'GET' and body is None
+                                   and type(gate) is ManagedUserNetworkStopGate else gate.request)
+                # Shaft quotas must never latch or delay unrelated Pixiv requests.
+                # The selected old save-folder gates (STOP / Retry-After) apply as on every entry.
+                from .managed_network_stop_startup import selected_history_guard
+                with (nullcontext() if direct_pixiv else shaft_request(),
+                      selected_history_guard(scope), guarded_request()):
                     try:
                         if reserve is not None:reserve()
                         result=self._request_unfenced(method,url,headers,body,
@@ -469,19 +552,25 @@ class ShaftTransport:
                         # the owner stopped, so keep that uncertainty durable.
                         if self.revocation_unverified:
                             raise _NonfatalCarrier(error, cleanup_failed=True) from None
+                        if not send_attempted and isinstance(error, _ScopedReadNotSent):
+                            # A local pre-send refusal can settle the shared
+                            # admission lease without impersonating HTTP 429.
+                            raise _NonfatalCarrier(error) from None
                         if (isinstance(self.request,UrlopenVaultRequest)
                                 or method == 'GET'):
                             if (send_attempted
                                     and error.code!='stale-session'):
                                 error=VaultError('pixiv-outcome-uncertain')
-                            unverified = unverified_reply or (
+                            shutdown_after_send = (owned_wire and paced_get and send_attempted
+                                                   and self._app_shutdown.is_set()
+                                                   and (status_seen is None or not status_complete
+                                                        or status_seen < 200))
+                            unverified = unverified_reply or shutdown_after_send or (
                                 status_seen is not None and (not status_complete or status_seen < 200))
                             raise _NonfatalCarrier(error, stop_status_unverified=unverified) from None
                         raise
                     challenge=_is_vault_challenge(result.body)
-                    account_quota=(result.status==429 and route in APP_READ_ROUTES
-                        and self.borrowed_429_scope=='account' and not challenge)
-                    if result.status in STOP_STATUSES and not account_quota and not (route==OAUTH and result.status in (400,403) and not challenge):
+                    if result.status in STOP_STATUSES and not (route==OAUTH and result.status in (400,403) and not challenge):
                         oauth_stop_result=route==OAUTH
                         raise HTTPStatusRejected(result.status)
                     return result
@@ -491,9 +580,16 @@ class ShaftTransport:
             if isinstance(refusal.error, ReadDeadlineExceeded):
                 raise VaultError('read-deadline') from None
             raise refusal.error from None
+        except HomeVerificationPending:
+            raise _ScopedReadNotSent('verification-pending') from None
+        except RetryAfterPending:
+            raise _ScopedReadNotSent('rate-limited') from None
         except ManagedNetworkGateBusy:
             # A different reader owns the short-lived process/thread GET lock.
             # This is not a latched 401/403/429 and must not be reported as one.
+            if not send_attempted:
+                from .premium_diagnostic import local_refusal
+                local_refusal('pixiv-network-busy')
             raise _SharedGateBusy() from None
         except ManagedNetworkStopped:
             raise _SharedGateStopped() from None
@@ -515,8 +611,7 @@ class ShaftTransport:
             fenced=getattr(self.request,'fenced_request',None)
             if epoch is not None:
                 if not callable(fenced):raise VaultError('transport-fence-unavailable')
-                extras=(dict(observe_status=observe_status,observe_send=observe_send,
-                             account_429=self.borrowed_429_scope=='account')
+                extras=(dict(observe_status=observe_status,observe_send=observe_send)
                         if isinstance(self.request,UrlopenVaultRequest) else {})
                 if not isinstance(self.request,UrlopenVaultRequest):observe_send()
                 response=fenced(method,url,headers=headers,body=body,timeout=VAULT_HTTP_TIMEOUT,
@@ -526,7 +621,15 @@ class ShaftTransport:
                 if isinstance(self.request,UrlopenVaultRequest):raise VaultError('session-required')
                 observe_send()
                 response=self.request(method,url,headers=headers,body=body,timeout=VAULT_HTTP_TIMEOUT)
+            from .premium_diagnostic import status_observed
+            if isinstance(response,VaultResponse):status_observed(response.status)
             if not isinstance(response,VaultResponse) or type(response.body) is not dict:raise ValueError()
+            # The native wire has already notified on the status line. The
+            # fallback covers a bounded in-process transport result.
+            if observe_status is not None and response.status == 429:
+                observe_status(429)
+                if not isinstance(self.request, UrlopenVaultRequest):
+                    observe_retry_after(response.headers)
             return response
         except (VaultError, HTTPStatusRejected, _SerialGetNotSent):raise
         except Exception:raise VaultError('transport-failed') from None
@@ -541,14 +644,18 @@ class ShaftTransport:
         return digest is not None and (
                 (slot is not None and digest in slot.get('rejected_refresh_hashes',[]))
                 or (rejected is not None and rejected(digest)))
-    def _refresh_oauth(self,refresh_token,slot=None):
+    def _refresh_oauth(self,refresh_token,slot=None,*,single_attempt=False):
+        configured = self._require_profiles()
         if self._payout_credential_rejected(refresh_token,slot):
             # Known invalid_grant from this vault, including its other UIDs.
             # Still allow the bounded ACCOUNT re-fetch to supply a new token.
             raise VaultError('refresh-token-rejected')
         digest=hashlib.sha256(refresh_token.encode('utf-8')).hexdigest() if type(refresh_token) is str else None
         with self._oauth_profile_lock:
-            profiles=sorted(enumerate(self.profiles),key=lambda item:item[0] in self._oauth_rejected_profiles)
+            if single_attempt:
+                profiles=[item for item in enumerate(configured) if item[0] not in self._oauth_rejected_profiles][:1]
+            else:
+                profiles=sorted(enumerate(configured),key=lambda item:item[0] in self._oauth_rejected_profiles)
         for profile_index,profile in profiles:
             body=urlencode({'grant_type':'refresh_token','refresh_token':refresh_token,'client_id':profile.client_id,
                 'client_secret':profile.client_secret,'include_policy':'true'}).encode('ascii')
@@ -557,7 +664,7 @@ class ShaftTransport:
                 # A shared STOP/storage fault after send can surface only
                 # while releasing the gate. Do not send the same OAuth
                 # refresh through a second profile after that outcome.
-                if (isinstance(error, _ScopedReadNotSent)
+                if (single_attempt or isinstance(error, _ScopedReadNotSent)
                         or error.code in ('vault-closing','stale-session','stale-page','read-deadline',
                                           'pixiv-outcome-uncertain','pixiv-network-stopped',
                                           'oauth-send-fence-failed','oauth-result-fence-failed')):
@@ -576,12 +683,16 @@ class ShaftTransport:
                 raise VaultError('invalid-grant')
             if 200<=response.status<300 and token_fields(response.body).get('access_token'):
                 token=token_fields(response.body)
+                online=online_fields(response.body)
+                premium=online.get('user',{}).get('is_premium')
+                if type(premium) is bool:token['is_premium']=premium
                 # Reuse the vault's token-field validation before declaring
                 # success known. Malformed credential replies stay fenced.
-                try:normalize_data({'secret_key':'local-validation','shaft_uids':[1],'slots':{'1':token}})
+                try:validate_token_fields(token)
                 except VaultError:pass
                 else:self._oauth_result_known(token)
-                return token,online_fields(response.body)
+                if premium is False:raise VaultError('not-premium')
+                return token,online
             if isinstance(self.request,UrlopenVaultRequest) and 200<=response.status<300:
                 raise VaultError('pixiv-outcome-uncertain')
             # A complete HTTP error reply is a known rejected refresh. Keep only
@@ -589,13 +700,24 @@ class ShaftTransport:
             self._oauth_result_known()
         raise VaultError('oauth-failed')
     def fetch_account(self,request_uid,secret,slot,now):
+        return self._fetch_account(request_uid,secret,slot,now,single_attempt=False)
+
+    def fetch_probe_account(self,request_uid,secret,slot,now):
+        return self._fetch_account(request_uid,secret,slot,now,single_attempt=True)
+
+    def _fetch_account(self,request_uid,secret,slot,now,*,single_attempt):
+        self._require_profiles()
         # Match the original product: request a Shaft payout first. Only
         # refresh the credential returned by an expired/short payout below.
         # The service's durable unknown-send fence remains authoritative.
-        try:self._flush_invalid_reports()
-        except _SharedGateBusy:raise _FirstPayoutGateBusy() from None
-        for attempt in range(2):
-            if slot.get('payout_not_before',0)>now:raise RateLimited(slot['payout_not_before'])
+        if not single_attempt:
+            try:self._flush_invalid_reports()
+            except _SharedGateBusy:raise _FirstPayoutGateBusy() from None
+        for attempt in range(1 if single_attempt else 2):
+            if slot.get('payout_not_before',0)>now:
+                from .premium_diagnostic import local_refusal
+                local_refusal('rate-limited')
+                raise RateLimited(slot['payout_not_before'])
             reserve=(lambda:self._budget('payout',request_uid)) if self._budget is not None else None
             try:
                 response=self._signed(ACCOUNT,{'uid':request_uid},secret,reserve=reserve)
@@ -603,7 +725,10 @@ class ShaftTransport:
                 if attempt==0:
                     raise _FirstPayoutGateBusy() from None
                 raise
-            if response.status==429:raise RateLimited(quota_retry_at(response.body,now))
+            if response.status == 429:
+                delay = retry_after_seconds(response.headers, now) or 0
+                raise RateLimited(max(quota_retry_at(response.body, now), now + delay))
+            if response.status in (400,401,403):raise VaultError('payout-auth-rejected')
             if not 200<=response.status<300:raise VaultError('payout-failed')
             body=response.body;account=body.get('account',{});token=token_fields(account)
             slot['payout_not_before']=quota_retry_at(body,now,default=0)
@@ -611,26 +736,35 @@ class ShaftTransport:
             if expiry is None:
                 duration=token.get('expires_in')
                 if type(duration) in (int,float) and math.isfinite(duration) and duration>0:expiry=(now+duration)*1000
-            left=None if expiry is None else expiry/1000-now;threshold=max(300,remaining(slot,now) or 0)
+            left=None if expiry is None else expiry/1000-now
+            threshold=300 if single_attempt else max(300,remaining(slot,now) or 0)
             # Top-level uid is the requester; never report it as the borrower.
             user=account.get('user') if type(account) is dict else None
             borrowed_uid=_uid(user.get('id')) if type(user) is dict else None
-            if type(user) is dict and user.get('is_premium') is False:raise VaultError('not-premium')
+            premium=user.get('is_premium') if type(user) is dict else None
+            if premium is False:raise VaultError('not-premium')
+            if type(premium) is bool:token['is_premium']=premium
             refresh=account.get('refresh_token') if type(account) is dict else None
             if self._payout_credential_rejected(refresh,slot):
                 continue
-            if body.get('expired') or (left is not None and left<=threshold):
+            needs_evidence=single_attempt and premium is not True and bool(refresh)
+            if body.get('expired') or (left is not None and left<=threshold) or needs_evidence:
                 if not refresh or slot.get('require_fresh_payout'):
                     if not attempt:continue
                     raise VaultError('expired-payout')
-                try:token,online=self._refresh_oauth(refresh,slot)
+                try:
+                    token,online=(self._refresh_oauth(refresh,slot,single_attempt=True) if single_attempt
+                                  else self._refresh_oauth(refresh,slot))
                 except VaultError as error:
                     if (isinstance(error, _ScopedReadNotSent)
                             or error.code in ('vault-closing','stale-session','stale-page','read-deadline',
                                               'pixiv-outcome-uncertain','pixiv-network-stopped','oauth-send-fence-failed',
                                               'oauth-result-fence-failed','rejected-history-unavailable')):
                         raise
-                    if error.code=='invalid-grant':self._report_invalid(secret,borrowed_uid,refresh,slot,now)
+                    if error.code=='not-premium':raise
+                    if error.code=='invalid-grant':
+                        self._report_invalid(secret,borrowed_uid,refresh,slot,now,defer=single_attempt)
+                    if single_attempt:raise
                     if not attempt:continue
                     raise VaultError('expired-payout') from None
                 duration=token.get('expires_in')
@@ -638,23 +772,26 @@ class ShaftTransport:
                 borrowed_uid=_uid(online.get('user',{}).get('id')) or borrowed_uid
                 if borrowed_uid is not None:
                     self.queue_online(secret,borrowed_uid,online,now)
-                    try:
-                        self.online_tick(now)
-                    except _ScopedReadNotSent:
-                        # The payout completed. Its optional report can wait
-                        # for the keeper if this view no longer admits a send.
-                        pass
+                    if not single_attempt:
+                        try:
+                            self.online_tick(now)
+                        except _ScopedReadNotSent:
+                            # Its optional report can wait for the keeper.
+                            pass
             if not token.get('access_token'):raise VaultError('invalid-payout')
             token.update(token_expires_at_ms=expiry,account_uid=borrowed_uid,payout_not_before=slot['payout_not_before'])
             return token
         raise VaultError('expired-payout')
-    def _report_invalid(self,secret,account_uid,refresh,slot,now):
+    def _report_invalid(self,secret,account_uid,refresh,slot,now,*,defer=False):
         if _uid(account_uid) is None:return
         digest=hashlib.sha256(refresh.encode('utf-8')).hexdigest()
         if digest==slot.get('reported_refresh_hash') or slot.get('backoff_until',0)>now:return
         key=account_uid,digest
         with self._online_lock:
             if key in self._pending_invalid:return
+            if defer:
+                self._pending_invalid[key]=_PendingInvalid(secret)
+                return
             generation=self._online_generation
         try:self._signed(INVALID,{'uid':account_uid,'refreshTokenHash':digest},secret)
         except (_SharedGateBusy, _ScopedReadNotSent):
@@ -707,6 +844,10 @@ class ShaftTransport:
         with self._online_lock:
             if generation!=self._online_generation:raise VaultError('stale-session')
             self._online.append({'secret':secret,'payload':payload,'due':now,'attempt':0,'waited':0,'generation':generation})
+    def note_app_shutdown(self):
+        # Session lock/sign-out and ordinary deadlines are not app shutdown.
+        self._app_shutdown.set()
+
     def clear_pending(self):
         with self._online_lock:
             self._online_generation+=1;self._online.clear();self._pending_invalid.clear()
@@ -746,9 +887,9 @@ class ShaftTransport:
                     exhausted=[q for q in quotas if type(q) is dict and (q.get('remaining')==0 or (type(q.get('used')) in (int,float) and type(q.get('max')) in (int,float) and q['used']>=q['max']))]
                     if any(q.get('scope') in ('uid_5h','uid_weekly') for q in exhausted):continue
                     seconds=[]
-                    header=response.headers.get('Retry-After',response.headers.get('retry-after'))
-                    try:seconds.append(float(int(str(header).strip())))
-                    except (ValueError,TypeError):pass
+                    header = retry_after_seconds(response.headers, now)
+                    if header is not None:
+                        seconds.append(header)
                     server=response.body.get('serverTime');base=server/1000 if type(server) in (int,float) and math.isfinite(server) and server>0 else now
                     resets=[q['resetsAt']/1000-base for q in exhausted if type(q.get('resetsAt')) in (int,float) and math.isfinite(q['resetsAt'])]
                     if resets:seconds.append(min(resets))
@@ -758,6 +899,7 @@ class ShaftTransport:
                 else:retry=status in (408,425) or status>=500
             except VaultError as error:
                 if error.code=='vault-closing':return 900
+                if error.code=='shaft-verification':continue
                 cancelled = isinstance(error, _ScopedReadNotSent)
                 if cancelled or error.code in ('pixiv-network-busy','pixiv-network-stopped','shared-stop-migration-required'):
                     # No HTTP attempt took place. Keep the pending report and
@@ -799,33 +941,26 @@ class ShaftTransport:
             raise VaultError('public-illust-unavailable')
         if not 200<=response.status<300:
             raise VaultError('public-illust-failed')
-        if response.body.get('error') is True:
+        packet = response.body
+        if type(packet) is dict and packet.get('error') is True:
             raise VaultError('public-illust-unavailable')
-        if response.body.get('error') is not False:
+        # The Web reader also accepts a successful envelope without an
+        # error flag. Never coerce strings or containers to a boolean.
+        if (type(packet) is not dict or 'body' not in packet
+                or packet.get('error', False) is not False):
             raise VaultError('invalid-response')
-        return response.body.get('body')
+        return packet['body']
 
     def _app_read(self,route,access_token,params):
         if route not in APP_READ_ROUTES:raise VaultError('destination-rejected')
+        self._check_process_send_admission()
+        profile=self._require_profiles()[0]
         if self._budget is not None:self._budget('borrow',getattr(self._session,'account',None) or 'account:unknown')
-        profile=self.profiles[0];stamp=self.clock().isoformat(timespec='seconds')
+        stamp=self.clock().isoformat(timespec='seconds')
         headers={'User-Agent':profile.ua,'app-os':profile.os,'app-os-version':profile.os_version,'app-version':profile.version,
             'accept-language':'ja','x-client-time':stamp,'x-client-hash':hashlib.md5((stamp+profile.salt).encode('utf-8')).hexdigest(),
             'Authorization':'Bearer '+access_token}
         response=self._request('GET',route+'?'+urlencode(params),headers)
-        if response.status==429 and any(word in json.dumps(response.body).lower() for word in ('captcha','challenge','login_required','login required')):
-            raise VaultError('pixiv-network-stopped')
-        if response.status==429 and self.borrowed_429_scope=='account':
-            now=self.clock().timestamp();seconds=None
-            value=response.headers.get('Retry-After',response.headers.get('retry-after'))
-            try:seconds=float(value)
-            except (ValueError,TypeError):
-                try:
-                    from email.utils import parsedate_to_datetime
-                    seconds=parsedate_to_datetime(value).timestamp()-now
-                except Exception:pass
-            if seconds is None or not math.isfinite(seconds) or seconds<0:seconds=300
-            raise BorrowedRateLimited(min(1e12-1,now+max(1,seconds)))
         if response.status in (401,403,429):raise VaultError('pixiv-network-stopped')
         if response.status==400 and 'invalid_grant' in json.dumps(response.body):raise VaultError('invalid-grant')
         if route==DETAIL and response.status==400:raise VaultError('viewer-read-bad-request')
@@ -843,9 +978,10 @@ def _is_vault_challenge(body):
 class UrlopenVaultRequest:
     """Direct HTTPS only, with a registered raw-socket duplicate before TLS."""
     def fenced_request(self,method,url,*,headers,body,timeout,fence,epoch,validate,
-                       observe_status=None,observe_send=None,account_429=False):
+                       observe_status=None,observe_send=None):
         import socket, ssl
-        from .owned_https import ObservedHTTPSConnection, status_line_unverified
+        from .managed_network_stop_gate import STOP_STATUSES
+        from .owned_https import ObservedHTTPSConnection, connect_candidates, status_line_unverified
         from .vault_socket_fence import SocketFenceError
         parsed=urlsplit(url)
         route=url.split('?',1)[0]
@@ -902,13 +1038,13 @@ class UrlopenVaultRequest:
             fence.require_healthy(epoch)
             addresses=socket.getaddrinfo(host,443,0,socket.SOCK_STREAM)
             last_error=None
-            for family,kind,proto,_,address in addresses:
+            for (family,kind,proto,_,address),cap in connect_candidates(addresses):
                 validate()
                 fence.require_healthy(epoch)
                 candidate_socket=socket.socket(family,kind,proto)
                 candidate_registration=None
                 try:
-                    candidate_socket.settimeout(remaining())
+                    candidate_socket.settimeout(min(remaining(),cap))
                     candidate=fence.register(candidate_socket,epoch)
                     candidate.__enter__();candidate_registration=candidate
                     validate()
@@ -925,7 +1061,7 @@ class UrlopenVaultRequest:
             fence.activate(raw,epoch)
             validate()
             tls=ssl.create_default_context()
-            # OAuth 403 and account-scoped GET 429 need body evidence.
+            # Only OAuth 403 needs body evidence; an App 429 always stops.
             # Shaft account-provider responses carry no Pixiv STOP semantics.
             def observe_header(status, *, complete):
                 if observe_status is not None and (complete or status in STOP_STATUSES):
@@ -933,14 +1069,18 @@ class UrlopenVaultRequest:
 
             owner = SimpleNamespace(response_started=False, remaining=remaining,
                                     _http_status_observer=observe_header)
+            if route in APP_READ_ROUTES:
+                def before_evidence(status, *, complete):
+                    if status == 429:
+                        observe_header(status, complete=complete)
+                owner._before_stop_evidence = before_evidence
             deferred_stop = 403 if route == OAUTH else None
-            if route in APP_READ_ROUTES and account_429:
-                deferred_stop = 429
+            connection_is_pixiv = public_get or route in (OAUTH, *APP_READ_ROUTES)
             connection = ObservedHTTPSConnection(
                 host, 443, timeout=remaining(), context=tls, owner=owner,
-                pixiv_stop=public_get or route in (OAUTH, *APP_READ_ROUTES), deferred_stop=deferred_stop)
-            if limit_socket_timeout:
-                raw.settimeout(remaining())
+                pixiv_stop=connection_is_pixiv, deferred_stop=deferred_stop)
+            # Restore the normal TLS timeout even without a scoped read deadline.
+            raw.settimeout(remaining())
             connection.sock=tls.wrap_socket(raw,server_hostname=host)
             raw=None  # SSLSocket owns the original handle; the fence owns its duplicate.
             if limit_socket_timeout:
@@ -958,8 +1098,18 @@ class UrlopenVaultRequest:
                 raise
             if method == 'GET' and not 200 <= response.status <= 599:
                 raise VaultError('pixiv-outcome-uncertain')
-            payload=response.read(2*1024*1024+1)
-            if len(payload)>2*1024*1024:raise VaultError('response-too-large')
+            # A Shaft verification page is an ordinary borrowed-read failure
+            # (VaultError 'shaft-verification'); a Pixiv one trips the 403 stop.
+            expected = 'json' if connection_is_pixiv else 'shaft'
+            if connection_is_pixiv and response.status in STOP_STATUSES and response.status != deferred_stop:
+                expected = None
+            try:
+                payload = _read_bounded_body(
+                    response, getattr(response, 'headers', {}), None, 2*1024*1024,
+                    deadline if deadline is not None else float('inf'), None,
+                    status=response.status, expected=expected)
+            except ResponseLimitExceeded:
+                raise VaultError('response-too-large') from None
             decoded=json.loads(payload.decode('utf-8'))
             if type(decoded) is not dict:raise VaultError('invalid-response')
             if response.status == deferred_stop:
@@ -979,8 +1129,7 @@ class UrlopenVaultRequest:
             cleanup_owned(connection,raw,registration,response)
 
 
-def default_transport():
-    """Original public app profiles, dedicated bounded transport; no I/O yet."""
-    from .external_public_profiles import OAUTH_PROFILES, _USER_AGENT
-    profiles=tuple(OAuthProfile(**{k:p[k] for k in OAuthProfile.__dataclass_fields__}) for p in OAUTH_PROFILES)
-    return ShaftTransport(UrlopenVaultRequest(),oauth_profiles=profiles,shaft_user_agent=_USER_AGENT)
+def default_transport(local_constants=None):
+    """Dedicated bounded transport using the installation's client profiles."""
+    settings = local_constants if local_constants is not None else LocalConstants()
+    return ShaftTransport(UrlopenVaultRequest(),local_constants=settings,shaft_user_agent=_USER_AGENT)

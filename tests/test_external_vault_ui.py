@@ -52,10 +52,9 @@ async def test_personal_actual_controls_append_filter_and_persistence(tmp_path,m
             view=PersonalRankingView(services);view.set_active(True);assert transport.calls==[]
             initial_task=view._context_task
             assert initial_task in background_tasks.running_tasks and initial_task.get_loop() is asyncio.get_running_loop()
-            assert view.r18.enabled and view.r18.value is True  # FL-J12: 元は既定 ON・借用検索が使えるときは操作できる
+            assert not view.r18.enabled and view.r18.value is True
             view.add_tag('tag');assert view.selected_tags()==('tag',)
-            view.add_tag('tag');await view.load();first=view.gallery.cards['123'];assert view.page.offset==1
-            assert first.data['rank'] == '#1'
+            view.tags.set_value('tag');await view.load();first=view.gallery.cards['123'];assert view.page.offset==1
             transport.response={'illusts':[raw(124)],'next_url':'next'};await view.load(append=True)
             assert view.gallery.cards['123'] is first and len(view.gallery.cards)==2 and pins[0].closed
             view._toggle_filters()
@@ -79,7 +78,7 @@ async def test_personal_stale_and_close_drop_late_results(tmp_path,monkeypatch):
     transport.search=delayed
     try:
         with client:
-            view=PersonalRankingView(services);view.set_active(True);view.add_tag('tag')
+            view=PersonalRankingView(services);view.set_active(True);view.open_with_tag('tag')
             initial_task=view._context_task
             assert initial_task in background_tasks.running_tasks and initial_task.get_loop() is asyncio.get_running_loop()
             task=asyncio.create_task(view.load());assert await asyncio.to_thread(entered.wait,3)
@@ -128,7 +127,7 @@ async def test_external_update_controls_commit_counts_and_scrub_inputs(tmp_path)
             revision=vault._revision
             await view.action('update')
             assert vault._revision==revision
-            assert 'invalid-uid-line-2' in view.notice.text
+            assert '2 行目' in view.notice.text and 'invalid-uid-line' not in view.notice.text
             assert 'invalid-private-value' not in view.notice.text
             assert view.update_uid_text.value==''
     finally:client.delete();vault.close();services.close()
@@ -168,7 +167,7 @@ async def test_external_txt_selection_stages_only_until_explicit_update(tmp_path
             await view.action('update')
             assert vault._revision==revision
             assert vault._snapshot()[1]['shaft_uids']==[987654321,2]
-            assert 'uid-source-ambiguous' in view.notice.text
+            assert 'どちらか一方' in view.notice.text and 'uid-source-ambiguous' not in view.notice.text
             assert view._picked_uids==[] and view.update_uid_text.value==''
             assert transport.calls==[]
     finally:client.delete();vault.close();services.close()
@@ -193,7 +192,7 @@ async def test_external_rejected_upload_discards_staged_uids(tmp_path):
             assert transport.calls==[]
 
             await view.action('update')
-            assert 'no-changes' in view.notice.text
+            assert '変更がありません' in view.notice.text and 'no-changes' not in view.notice.text
             assert view._picked_uids==[] and view.picked_count.text=='選択済み: 0 件'
             assert vault._revision==revision and (vault.root/'CURRENT').read_bytes()==current
             assert vault._snapshot()[1]['shaft_uids']==[1]
@@ -204,9 +203,9 @@ async def test_external_rejected_upload_discards_staged_uids(tmp_path):
 @pytest.mark.parametrize('name,content,error',[
     ('selected.csv',b'2','txt ファイル'),
     ('selected.txt',b'\xff','UTF-8'),
-    ('selected.txt',b'2\nprivate-invalid-value','invalid-uid-line-2'),
+    ('selected.txt',b'2\nprivate-invalid-value','2 行目'),
     ('selected.txt',b'2'*65537,'65536'),
-    ('selected.txt',b'# comment only','uid-count'),
+    ('selected.txt',b'# comment only','1〜10 件'),
 ], ids=['wrong-extension', 'invalid-utf8', 'invalid-uid-line', 'oversize', 'comment-only'])
 async def test_external_invalid_txt_never_changes_current(tmp_path,name,content,error):
     services,vault,transport,pins=setup(tmp_path);client=Client(ui.page('/_external_invalid_txt'))
@@ -322,8 +321,7 @@ def test_external_missing_crypto_disables_actions(tmp_path):
     finally:client.delete();vault.close();service.close()
 
 
-def test_public_premium_r18_control_stays_operable(tmp_path):
-    # FL-J05: 元（ranking_tab.py:1109-1110, 1319）は借用プレミアムのタグ検索でも R-18 切替を操作できる。結果は変わらない。
+def test_public_premium_r18_control_keeps_user_selection(tmp_path):
     from pixivvault_nicegui.ranking_source import RankingSource
     from pixivvault_nicegui.ui.ranking_view import RankingView
     services,vault,transport,pins=setup(tmp_path);services.ranking_source=RankingSource(object(),vault)
@@ -331,7 +329,9 @@ def test_public_premium_r18_control_stays_operable(tmp_path):
     try:
         with client:
             view=RankingView(services);view.tag.set_value('tag');view.changed()
-            assert view.r18.enabled and view.r18.value is False
+            assert view.r18.enabled and not view.r18.value and 'R-18 絞り込みを適用しません' not in view.notice.text
+            view.r18.set_value(True)
+            assert view.r18.value and transport.calls == []
             view.tag.set_value('');view.changed();assert view.r18.enabled
     finally:client.delete();vault.close();services.close()
 

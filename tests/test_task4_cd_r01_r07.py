@@ -15,7 +15,8 @@ from pixivvault_nicegui.recommendation_state import (
     RecommendationController, RecommendationPreferences, RecommendationSnapshot,
     RecommendationGroup, RecommendationWork, RecommendationError)
 from pixivvault_nicegui.ui.recommend_view import RecommendView
-from test_fail7_batch2 import SavedSuperLikes, ids
+from test_fail7_batch2 import SavedSuperLikes, find_withdrawal, ids
+from test_x_ctx_recommend_20261118 import click as click_recommend_action
 
 
 async def settle(before):
@@ -27,9 +28,6 @@ def click(button):
     pending=set(background_tasks.running_tasks);callback(NS());return pending
 
 
-def find(view,text):return [b for b in view.body.descendants() if isinstance(b,ui.button) and b.text==text]
-
-
 @pytest.mark.asyncio
 async def test_c_withdraw_superlike_keeps_verdict_is_idempotent_and_undoable(tmp_path,monkeypatch):
     monkeypatch.setattr(core,'loop',asyncio.get_running_loop())
@@ -39,10 +37,9 @@ async def test_c_withdraw_superlike_keeps_verdict_is_idempotent_and_undoable(tmp
     try:
         with client:
             view=RecommendView(NS(recommendations=controller));view.active=True;await view.refresh()
-            buttons=find(view,'SuperLikeを取り下げる')
+            buttons = find_withdrawal(view)
             assert len(buttons)==1
-            first=click(buttons[0]);click(buttons[0])  # rapid double click
-            await settle(first)
+            await asyncio.gather(click_recommend_action(buttons[0]), click_recommend_action(buttons[0]))
             assert ids(view.data,'superlike')==[]
             assert ids(view.data,'certain')==['123']          # verdict-derived shelf kept
             assert source.path.read_bytes()==original           # verdict untouched

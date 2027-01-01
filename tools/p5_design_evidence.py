@@ -23,15 +23,15 @@ import zipfile
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
-TONE_TEMP = Path('S:/Work/_tmp/PV/codex-ui-tone')
+TONE_TEMP = Path(os.environ.get('PV_SCRATCH_ROOT', 'verify/_tmp')) / 'codex-ui-tone'
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools import shell_measure, ui_smoke_browser as smoke, ui_smoke_helpers as helpers
 from tools.original_run import capture_original as original
 
-ORIGINAL_REPO = Path("S:/Projects/PixivVault")
-ORIGINAL_PYTHON = Path.home() / "miniconda3/envs/stenv/python.exe"
+ORIGINAL_REPO = Path(os.environ.get("PV_ORIGINAL_REPO", "original"))
+ORIGINAL_PYTHON = Path(os.environ.get("PV_ORIGINAL_PYTHON", sys.executable))
 ORIGINAL_JAPANESE_FONT = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts/NotoSansJP-VF.ttf"
 PROFILES = ("normal", "empty", "long")
 SCREENS = {
@@ -415,8 +415,8 @@ def serve_port(port, nonce, *, fixed_queue=True, configure_services=None):
         instance.saved_author_counts = lambda: {SYNTHETIC_ACCOUNT: len(records), "2001": 2 * len(records)}
         if instance.ranking_source is not None:
             instance.ranking_source = RankingSource(ranking)
-            instance.acquire_ranking_images = lambda records: instance.images.acquire_catalog(
-                RemoteBookmarkImages(ranking, tuple(records)))
+            instance.acquire_ranking_images = lambda records, *, is_current=None: instance.images.acquire_catalog(
+                RemoteBookmarkImages(ranking, tuple(records), is_current=is_current))
         if configure_services is not None:
             configure_services(instance)
         return instance

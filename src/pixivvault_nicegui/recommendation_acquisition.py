@@ -8,8 +8,10 @@ from __future__ import annotations
 from dataclasses import asdict, replace
 import json
 from threading import RLock
-from .recommendation_state import (RecommendationError, RecommendationGroup,
+from .recommendation_state import (RecommendationCancelled, RecommendationError, RecommendationGroup,
     RecommendationWork, identifier, text, MAX_RECORDS)
+from .acquisition_stop import stop_code
+from .request_policy import request_checkpoint, request_scope
 
 
 def work(row):
@@ -33,7 +35,7 @@ class PixivRecommendationAdapter:
     def __init__(self,reader):
         self.reader=reader
     def search(self,tag,page,mode):
-        return self.reader.search_recommendation_illusts(tag,page=page,mode=mode)
+        return self._read(self.reader.search_recommendation_illusts, tag, page=page, mode=mode, lane='interactive')
     def author(self,author_id,limit,excluded_ids):
         count=0
         def stop(row):
@@ -41,10 +43,18 @@ class PixivRecommendationAdapter:
             if str(row.get('id','')) not in excluded_ids:
                 count+=1
             return count > limit
-        rows=self.reader.get_user_works(author_id,early_exit_checker=stop,lane='interactive')
+        rows=self._read(self.reader.get_user_works, author_id, early_exit_checker=stop, lane='interactive')
         return [r for r in rows if str(r.get('id','')) not in excluded_ids][:limit]
     def detail(self,work_id):
-        return self.reader.get_recommendation_work(work_id)
+        return self._read(self.reader.get_recommendation_work, work_id)
+
+    @staticmethod
+    def _read(method, *args, **kwargs):
+        with request_scope(wait_for_local_read_gate=True):
+            request_checkpoint()
+            value = method(*args, **kwargs)
+            request_checkpoint()
+            return value
 
 
 class RecommendationAcquisition:
@@ -56,6 +66,17 @@ class RecommendationAcquisition:
         self.errors={}
         self._mutex=RLock()
         self.visible_limit=12  # Two large-card rows, the original default.
+
+    def _raise_refusal(self, error):
+        code = stop_code(error)
+        if code is not None:
+            if code != 'network_gate_busy':
+                self.errors = {key: value for key, value in self.errors.items()
+                               if value not in ('fetch_failed', 'fetch_failed_retry_same_page')}
+            raise error
+        if isinstance(error, RecommendationCancelled):
+            raise error
+        request_checkpoint()
 
     def _rows_limit(self, visible_limit):
         if visible_limit is None:
@@ -176,6 +197,7 @@ class RecommendationAcquisition:
         # Never commit a cache that the normal reader will reject.
         for rows in env['cache'].values():
             for row in rows:decode(row)
+        request_checkpoint()
         self.controller.preferences.store_acquisition(env,revision)
         return self.controller.snapshot()
 
@@ -184,7 +206,7 @@ class RecommendationAcquisition:
         with self._mutex:
             self.controller.refresh()
             state,env=self.begin(revision)
-            self.errors={}
+            errors={}
             # Each shelf may fail independently; successful shelves publish together
             # with CAS. Empty/failing searches do not erase previous good carryover.
             for kind,tags in (('certain',state['trends'][:5]),('trend_added',env['added'])):
@@ -195,8 +217,9 @@ class RecommendationAcquisition:
                     try:
                         group=self.search(tag,display,1,state)
                         if group.works:picked.append(encode(group))
-                    except Exception:
-                        self.errors[kind+':'+tag]='fetch_failed'
+                    except Exception as error:
+                        self._raise_refusal(error)
+                        errors[kind+':'+tag]='fetch_failed'
                         if tag in prior:picked.append(encode(prior[tag]))
                 if picked:env['cache'][kind]=picked
             boosted=[]
@@ -208,8 +231,9 @@ class RecommendationAcquisition:
                     rows=self.source.author(aid,limit,excluded)
                     values=self.filtered(rows,state)[:limit]
                     if values:boosted.append(encode(RecommendationGroup(aid,name,values)))
-                except Exception:
-                    self.errors['boosted:'+aid]='fetch_failed'
+                except Exception as error:
+                    self._raise_refusal(error)
+                    errors['boosted:'+aid]='fetch_failed'
                     if aid in prior_boosted:boosted.append(encode(prior_boosted[aid]))
             if boosted:env['cache']['boosted']=boosted
             previous=dict(self.controller._snapshot.sections).get('superlike',())
@@ -233,14 +257,21 @@ class RecommendationAcquisition:
                             fresh=work(row)
                             if fresh.work_id!=old.work_id:raise RecommendationError()
                             if not fresh.thumbnail_url:fresh=replace(prior,unavailable=True)
-                    except Exception:
-                        self.errors['superlike:'+old.work_id]='fetch_failed'
+                    except Exception as error:
+                        self._raise_refusal(error)
+                        errors['superlike:'+old.work_id]='fetch_failed'
                         fresh=replace(prior,deleted=False,unavailable=not bool(prior.thumbnail_url))
                     values.append(fresh)
                     if not fresh.unavailable and fresh.author_id not in state['hidden_authors']:shown+=1
                 chunks=[values[i:i+MAX_RECORDS] for i in range(0,len(values),MAX_RECORDS)] or [[]]
                 env['cache']['superlike']=[encode(RecommendationGroup('superlike',previous[0].title,tuple(chunk))) for chunk in chunks]
-            return self.store(env,revision)
+            previous_errors = self.errors
+            self.errors = errors
+            try:
+                return self.store(env,revision)
+            except Exception:
+                self.errors = previous_errors
+                raise
 
     def add_trend(self,tag,display,revision):
         tag=text(tag);display=text(display)
@@ -249,7 +280,11 @@ class RecommendationAcquisition:
             state,env=self.begin(revision)
             if any(r['tag']==tag for r in env['added']):return state
             # Failure commits neither registration nor page; retry is the same GET.
-            group=self.search(tag,display or tag,1,state)
+            try:
+                group=self.search(tag,display or tag,1,state)
+            except Exception as error:
+                self._raise_refusal(error)
+                raise
             if not group.works:return state
             env['added'].append(dict(tag=tag,display=display or tag))
             env['cache'].setdefault('trend_added',[]).append(encode(group))
@@ -271,7 +306,8 @@ class RecommendationAcquisition:
             if old is None or old.exhausted:return state
             try:
                 group=self.search(tag,old.title,old.page+1,state,tuple(w.work_id for w in old.works))
-            except Exception:
+            except Exception as error:
+                self._raise_refusal(error)
                 self.errors[kind+':'+tag]='fetch_failed_retry_same_page'
                 raise
             combined=RecommendationGroup(tag,old.title,old.works+group.works,
@@ -281,7 +317,7 @@ class RecommendationAcquisition:
             self.errors.pop(kind+':'+tag,None)
             return self.store(env,revision)
 
-    def boost(self,author_id,name,enabled,revision,*,visible_limit=None):
+    def boost(self,author_id,name,enabled,revision,*,visible_limit=None,fetch_works=True):
         limit = self._rows_limit(visible_limit)
         identifier(author_id);text(name)
         if type(enabled) is not bool:raise RecommendationError()
@@ -295,11 +331,12 @@ class RecommendationAcquisition:
             env=self.envelope(c._snapshot,settings)
             env['boosts'][author_id]=dict(name=name,enabled=enabled)
             self.store(env,revision)
-            if enabled and self.source is not None:
+            if enabled and fetch_works and self.source is not None:
                 state=c.snapshot();revision=state['revision']
                 try:
                     values=self.filtered(self.source.author(author_id,limit,self.excluded(state)),state)
-                except Exception:
+                except Exception as error:
+                    self._raise_refusal(error)
                     self.errors['boosted:'+author_id]='fetch_failed'
                 else:
                     if values:
@@ -317,7 +354,11 @@ class RecommendationAcquisition:
             state,env=self.begin(revision)
             name=dict(state['boosted']).get(author_id)
             if name is None or author_id in state['hidden_authors']:return state
-            values=self.filtered(self.source.author(author_id,limit,self.excluded(state)),state)[:limit]
+            try:
+                values=self.filtered(self.source.author(author_id,limit,self.excluded(state)),state)[:limit]
+            except Exception as error:
+                self._raise_refusal(error)
+                raise
             if values:
                 rows=env['cache'].get('boosted',[encode(g) for g in state['sections'].get('boosted',())])
                 env['cache']['boosted']=[r for r in rows if r['key']!=author_id]+[encode(RecommendationGroup(author_id,name,values))]

@@ -114,11 +114,21 @@ def test_corrupt_original_is_not_cached():
     catalog.close()
 
 
+def test_writer_accepts_source_at_256_mib_limit():
+    writer = FakeWriter()
+    writer.rows[0][1]["files"][0]["bytes"] = 256 * 1024 * 1024
+    snapshot, catalog, _ = build_managed_library(writer)
+    try:
+        assert snapshot.authors[0].capacity_bytes == 256 * 1024 * 1024 + len(writer.pages["2"][0])
+    finally:
+        catalog.close()
+
+
 @pytest.mark.parametrize("change", [
     lambda r: r.update(work_id="-1"),
     lambda r: r.update(author_id="not-numeric"),
     lambda r: r["files"][0].update(format="gif"),
-    lambda r: r["files"][0].update(bytes=20 * 1024 * 1024 + 1),
+    lambda r: r["files"][0].update(bytes=256 * 1024 * 1024 + 1),
     lambda r: r["files"][0].update(width=28_000_001),
     lambda r: r.update(saved_at="2026-10-01"),
     lambda r: r.update(title="a" * 257),

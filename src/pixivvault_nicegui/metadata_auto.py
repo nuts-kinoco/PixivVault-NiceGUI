@@ -5,6 +5,7 @@
 契約はそのまま保つ）。通信の暴走を防ぐため、
 
 * 設定が OFF のあいだは ``run_pass`` を一度も呼ばない。
+* 最初の周は起動後 600 秒以降、以降も最短 600 秒。設定変更では前倒ししない。
 * 1 周の件数上限・停止ゲート・ダウンロード優先は ``run_pass`` 側で守る。
 * 認証や全体障害で止まったら 15 分から倍々（最大 6 時間）で間隔を空ける。
 * 停止要求には待ち時間を即座に切り上げて応じる。
@@ -14,17 +15,27 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from threading import Event, Lock, Thread
-from time import monotonic, time as wall_time
+from time import monotonic
 from typing import Callable
 
+from .managed_network_stop_gate import ManagedNetworkStopped
+from . import home_verification
 from .metadata_runner import MetadataRunSummary
-from .request_policy import request_checkpoint
+from .pixiv_read_client import HTTPStatusRejected
+from .request_policy import observe_metadata_auto_rate_stop, request_checkpoint
+
+MIN_AUTO_SPACING_SECONDS = 600.0
+AUTO_ATTEMPT_LIMIT = 50
+# Verified identity is reused (0 requests), or checks the home page and account
+# statistics (2). Reserve both even when proof is reused. Each digest-pinned
+# artwork detail consumes at most one attempt under the no-retry scope.
+AUTO_DETAIL_LIMIT = AUTO_ATTEMPT_LIMIT - 2
 
 DEFAULT_INTERVALS = {
     'idle': 1800.0,          # 対象が無い、または一巡して残りが無い
-    'after_work': 300.0,     # 件数上限で打ち切った。続きを少し空けて見る
-    'busy': 60.0,            # ダウンロード中など。急がない
-    'stopped': 300.0,        # 取得停止ゲートが閉じている
+    'after_work': 600.0,     # 件数上限で打ち切った。続きを少し空けて見る
+    'busy': 600.0,           # ダウンロード中など。急がない
+    'stopped': 600.0,        # 取得停止ゲートが閉じている
     'backoff_start': 900.0,  # 認証・全体障害の最初の待ち
     'backoff_max': 21600.0,
 }
@@ -76,29 +87,39 @@ class FencedTransport:
         self._inner = inner
         self._lock = lock
 
-    def verify_identity(self):
+    def _call(self, operation, *args):
         with self._lock:
             request_checkpoint()
-            return self._inner.verify_identity()
+            try:
+                return operation(*args)
+            except (HTTPStatusRejected, ManagedNetworkStopped) as error:
+                # The real transport observes this too. Keep the contract for
+                # injected transports and already-committed 429 STOP.
+                observe_metadata_auto_rate_stop(error.status_code)
+                raise
+
+    def verify_identity(self):
+        return self._call(self._inner.verify_identity)
 
     def fetch_detail(self, work_id, expected_author_id):
-        with self._lock:
-            request_checkpoint()
-            return self._inner.fetch_detail(work_id, expected_author_id)
+        return self._call(self._inner.fetch_detail, work_id, expected_author_id)
 
 
 class MetadataAutoRunner:
     """デーモンスレッド 1 本。start() は何度呼んでも 2 本目を立てない。"""
 
     def __init__(self, run_pass: Callable[[], MetadataRunSummary],
-                 enabled: Callable[[], bool], *, initial_delay: float = 60.0,
-                 intervals: dict | None = None):
-        if not callable(run_pass) or not callable(enabled):
+                 enabled: Callable[[], bool], *, initial_delay: float = MIN_AUTO_SPACING_SECONDS,
+                 intervals: dict | None = None, clock: Callable[[], float] = monotonic,
+                 halted: Callable[[], bool] = lambda: False):
+        if not all(callable(value) for value in (run_pass, enabled, clock, halted)):
             raise TypeError('callables required')
         self._run_pass = run_pass
         self._enabled = enabled
-        self._initial = float(initial_delay)
+        self._initial = max(MIN_AUTO_SPACING_SECONDS, float(initial_delay))
         self._intervals = intervals
+        self._clock = clock
+        self._halted = halted
         self._lock = Lock()
         self._thread: Thread | None = None
         self._stop = Event()
@@ -133,36 +154,37 @@ class MetadataAutoRunner:
             if thread.is_alive():
                 raise TimeoutError('metadata auto runner shutdown not confirmed')
 
-    def _sleep(self, seconds: float) -> None:
-        self.next_run_display = (datetime.now() + timedelta(seconds=seconds)).isoformat(timespec="minutes", sep=" ")
-        wall_deadline = wall_time() + seconds
-        elapsed_deadline = monotonic() + seconds
-        remaining = seconds
-        # Windows event waits can exclude suspended time. Check the wall deadline
-        # periodically and use elapsed time to bound the wait if the clock goes back.
-        while not self._wake.wait(min(remaining, 60.0)):
-            remaining = min(wall_deadline - wall_time(), elapsed_deadline - monotonic())
-            if remaining <= 0:
-                break
+    def _wait(self, seconds: float) -> None:
+        # Recheck the monotonic deadline and a cross-route 429 periodically.
+        # Settings changes or other wakes never change a reserved deadline.
+        self._wake.wait(min(seconds, 60.0))
         self._wake.clear()
-        self.next_run_display = None
 
     def _loop(self) -> None:
-        self._sleep(self._initial)
-        while not self._stop.is_set():
-            try:
-                if not self._enabled():
-                    # OFF のあいだは何も呼ばない。wake() か次の確認まで眠る。
-                    self._sleep(DEFAULT_INTERVALS['busy'] if not self._intervals
-                                else {**DEFAULT_INTERVALS, **self._intervals}['busy'])
-                    continue
-                summary = self._run_pass()
-            except Exception:
-                summary = MetadataRunSummary(stopped='global_failure')
-            if self._stop.is_set():
-                return
-            delay, self._backoff = next_delay(summary, self._backoff, self._intervals)
-            self._sleep(delay)
+        due = self._clock() + self._initial
+        try:
+            while not self._stop.is_set() and not self._halted():
+                remaining = due - self._clock()
+                try:
+                    if home_verification.pending() or not self._enabled():
+                        self.next_run_display = None
+                        self._wait(remaining if remaining > 0 else 60.0)
+                        continue
+                    if remaining > 0:
+                        self.next_run_display = (datetime.now() + timedelta(seconds=remaining)).isoformat(
+                            timespec='minutes', sep=' ')
+                        self._wait(remaining)
+                        continue
+                    self.next_run_display = None
+                    summary = self._run_pass()
+                except Exception:
+                    summary = MetadataRunSummary(stopped='global_failure')
+                delay, self._backoff = next_delay(summary, self._backoff, self._intervals)
+                # No catch-up. Space runs from completion, even after failure or
+                # interruption. Wall time is for display only.
+                due = self._clock() + max(MIN_AUTO_SPACING_SECONDS, delay)
+        finally:
+            self.next_run_display = None
 
 
 __all__ = ['MetadataAutoRunner', 'MetadataStatus', 'FencedTransport', 'next_delay',

@@ -3,6 +3,7 @@ from threading import Event
 
 import pytest
 from nicegui import Client, core, ui
+from nicegui.events import GenericEventArguments
 
 from pixivvault_nicegui.services import ApplicationServices
 from pixivvault_nicegui.ui.library_view import LibraryView
@@ -213,7 +214,10 @@ async def test_enter_repeats_successful_pixiv_search(monkeypatch):
                 view.retry_pixiv_search()
                 await until(lambda: view.pixiv_query == 'repeat')
                 listener = next(x for x in view.search_input._event_listeners.values() if x.type == 'keydown.enter')
-                listener.handler(None)
+                listener.handler(GenericEventArguments(
+                    sender=view.search_input, client=client,
+                    args={'value': 'repeat', 'serial': 1},
+                ))
                 await until(lambda: len(vault.calls) == 2 and not view.pixiv_loading)
                 assert vault.calls[0] == vault.calls[1]
             finally:

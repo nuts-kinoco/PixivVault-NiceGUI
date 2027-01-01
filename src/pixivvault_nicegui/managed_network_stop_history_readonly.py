@@ -140,7 +140,7 @@ def _fingerprint(path: Path) -> tuple[tuple[int, int], int, int, str]:
         raise _Unverified("unreadable_file") from None
 
 
-def _read_gate_immutable(path: Path, *, deny_stopped=False) -> tuple[bool, int | None, int]:
+def _read_gate_immutable(path: Path, *, deny_stopped=False, check_wait=True) -> tuple[bool, int | None, int]:
     # SQLite immutable is safe here ONLY after ruling out sidecars/WAL; it is
     # not a substitute for separately proving legacy process quiescence.
     try:
@@ -188,6 +188,13 @@ def _read_gate_immutable(path: Path, *, deny_stopped=False) -> tuple[bool, int |
             # such a row as unblocked/stopped: that would launder a past 401/403/429.
             if (blocked == 0 and revision != 0) or (blocked == 1 and revision != 1):
                 raise _Unverified("ambiguous_stop_revision")
+            if not deny_stopped and check_wait:
+                # Inventory/migration cannot discard an outstanding wait. Live
+                # admission checks its own service under the selected lock.
+                from .managed_network_stop_gate import _retry_clocks
+                from .retry_after import retry_remaining
+                if any(retry_remaining(path, shaft, _retry_clocks(), readonly=True) for shaft in (False, True)):
+                    raise _Unverified("retry_after_pending")
             if blocked and deny_stopped:
                 raise ManagedNetworkStopped(status)
             return bool(blocked), status, revision

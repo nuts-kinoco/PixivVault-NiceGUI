@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import re
+from io import BytesIO
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
 from fastapi import HTTPException, Request
 from fastapi.responses import Response
+from PIL import Image
 
+from .crash_evidence import begin_library_thumbnail, record_startup_phase
 from .media import DemoImageCatalog
 
 
@@ -53,6 +56,16 @@ def register_media_routes(app, catalog: DemoImageCatalog, *, current_catalog=Non
         return Response(content=source.data, media_type='image/gif', headers=headers)
 
     def serve(work_id: str, page_no: str, variant: str, request: Request) -> Response:
+        if variant == 'thumb' and request.method == 'GET':
+            number = begin_library_thumbnail(request)
+            if number is not None:
+                try:
+                    return serve_media(work_id, page_no, variant, request)
+                finally:
+                    record_startup_phase('library_thumb_end', count=number)
+        return serve_media(work_id, page_no, variant, request)
+
+    def serve_media(work_id, page_no, variant, request):
         catalog = current_catalog()
         cache_policy = (catalog.cache_control(work_id) if hasattr(catalog, "cache_control")
                         else "private, max-age=3600")
@@ -78,6 +91,12 @@ def register_media_routes(app, catalog: DemoImageCatalog, *, current_catalog=Non
                 if not hasattr(catalog, 'get_versioned'):
                     raise ValueError('verified view snapshot required')
                 blob = catalog.get_versioned(version, work_id, int(page_no), variant, verified_view=True)
+            elif (version is not None and page_no == '0' and variant == 'thumb'
+                  and request.query_params.get('recommend_thumb') == '1'
+                  and hasattr(catalog, 'get_recommendation_thumbnail')):
+                blob = catalog.get_recommendation_thumbnail(version, work_id)
+                if blob is None:
+                    return Response(status_code=204, headers=headers)
             elif hasattr(catalog, "get_versioned"):
                 blob = catalog.get_versioned(version, work_id, int(page_no), variant)
             elif version is not None:
@@ -94,6 +113,13 @@ def register_media_routes(app, catalog: DemoImageCatalog, *, current_catalog=Non
             return Response(status_code=304, headers=headers)
         if request.method == "HEAD":
             headers["Content-Length"] = str(len(blob.data))
+            if shelf_media is not None and variant == 'view' and request.query_params.get('verified_view') == '1':
+                try:
+                    with Image.open(BytesIO(blob.data)) as image:
+                        if not getattr(image, 'is_animated', False):
+                            headers['X-PV-Image-Size'] = f'{image.width}x{image.height}'
+                except (OSError, ValueError, Image.DecompressionBombError):
+                    pass  # Unknown dimensions cannot reserve renderer memory.
             return Response(content=b"", media_type=blob.media_type, headers=headers)
         return Response(content=blob.data, media_type=blob.media_type, headers=headers)
 

@@ -17,7 +17,8 @@ from .media_parity_policy import MediaPayloadRejected, NovelDocument
 from .novel_export import _validated, render_novel_epub
 from .novel_series_export import render_novel_series_epub
 
-_TOKEN = re.compile(r'\[\[rb:([^\r\n]*?) > ([^\r\n]*?)\]\]|\[newpage\]|\[uploadedimage:([1-9][0-9]{0,19})\]')
+# pixiv shows ruby with or without spaces around '>'; the original converted only ' > '.
+_TOKEN = re.compile(r'\[\[rb: *((?:(?!\]\])[^\r\n])*?) *> *((?:(?!\]\])[^\r\n])*?) *\]\]|\[newpage\]|\[uploadedimage:([1-9][0-9]{0,19})\]')
 _XHTML = 'http://www.w3.org/1999/xhtml'
 _OPF = 'http://www.idpf.org/2007/opf'
 _MAX_BYTES = 32 * 1024 * 1024

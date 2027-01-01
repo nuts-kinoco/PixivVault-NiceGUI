@@ -12,7 +12,9 @@ class FixtureUgoiraReader:
     def get_artwork_metadata_raw(self,wid,aid):
         if wid not in ('123','124') or aid!='91': raise ValueError('fixture selection rejected')
         self.calls.append(('detail',wid))
-        return dict(id=wid,userId=aid,illustType=2,title='合成うごイラ'+wid,userName='合成作者')
+        return dict(id=wid,userId=aid,illustType=2,title='合成うごイラ'+wid,userName='架空のうごイラ作者')
+    def get_artwork_metadata_by_id(self, wid):
+        return self.get_artwork_metadata_raw(wid, '91')
     def get_ugoira_manifest(self,wid):
         self.calls.append(('manifest',wid))
         return parse_ugoira_manifest(dict(originalSrc=f'https://i.pximg.net/img-zip-ugoira/offline/{wid}_ugoira.zip',

@@ -1,7 +1,7 @@
-﻿diff --git a/S:/Projects/PixivVault/pixiv_client.py b/S:/Projects/PV-DEV-20261117/original_copy/pixiv_client.py
+diff --git a/pixiv_client.py b/original_copy/pixiv_client.py
 index f75cc18..5d76228 100644
---- a/S:/Projects/PixivVault/pixiv_client.py
-+++ b/S:/Projects/PV-DEV-20261117/original_copy/pixiv_client.py
+--- a/pixiv_client.py
++++ b/original_copy/pixiv_client.py
 @@ -573,6 +573,8 @@ class PixivClient:
      def auto_extract_browser_cookies(cls, target_file: str = "cookies.txt") -> dict:
          """主要ブラウザ (Chrome, Edge, Firefox, Brave) から Pixiv の Cookie を全自動抽出して Netscape 形式で保存します"""

@@ -20,10 +20,14 @@ class MediaJobs:
     def faulted(self): return any(o.faulted for o in self.owners)
     @property
     def closed(self): return all(o.closed for o in self.owners)
+    def snapshot_groups(self):
+        groups = tuple(owner.snapshot() for owner in self.owners)
+        ids = {job.job_id for group in groups for job in group}
+        if len(ids) != sum(map(len, groups)):
+            raise RuntimeError('ambiguous media job identity')
+        return groups
     def snapshot(self):
-        rows=tuple(j for owner in self.owners for j in owner.snapshot())
-        if len({j.job_id for j in rows})!=len(rows): raise RuntimeError('ambiguous media job identity')
-        return rows
+        return tuple(job for group in self.snapshot_groups() for job in group)
     def _owner(self,job_id):
         matches=[o for o in self.owners if any(j.job_id==job_id for j in o.snapshot())]
         if len(matches)>1: raise RuntimeError('ambiguous media job identity')

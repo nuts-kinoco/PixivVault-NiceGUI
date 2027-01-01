@@ -18,7 +18,12 @@ async def test_bookmark_entry_completes_after_overlapping_library_refresh(batch,
     entered, release = Event(), Event()
     reads = []
 
-    def fetch(bound_reader, account):
+    def fetch(bound_reader, account, **routes):
+        if entry != 'refresh':
+            assert routes['visibilities'] == ('show',)
+            assert routes['kinds'] == (('illustration',) if entry == 'resume' else ('illustration', 'novel'))
+        else:
+            assert not routes
         assert bound_reader is reader and account == reader._verified_identity
         reads.append(account)
         entered.set()

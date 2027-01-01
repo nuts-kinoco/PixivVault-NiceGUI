@@ -27,7 +27,7 @@ from .pixiv_read_client import (
 )
 from .pixiv_write_client import (
     PixivWriteClient, WriteIntent, WriteResult, WriteBusy, WriteOperationConflict,
-    _validate as _validate_write_intent, pixiv_failure_reason,
+    _bookmark_data_id, _validate as _validate_write_intent, pixiv_failure_reason,
 )
 from .request_policy import request_scope
 
@@ -464,8 +464,7 @@ class PixivActions:
             bookmark = body['bookmarkData']
             if bookmark is None:
                 observation = _Observation(False)
-            elif type(bookmark) is dict:
-                _identifier(bookmark.get('id'))
+            elif _bookmark_data_id(kind, bookmark) is not None:
                 private = bookmark.get('private')
                 observation = _Observation(True, int(private) if type(private) is bool else None)
             else:
@@ -547,7 +546,8 @@ class PixivActions:
         if (not isinstance(result, WriteResult) or not result.matches(intent)
                 or result.status not in ('confirmed', 'rejected', 'indeterminate')):
             raise ActionNeedsReconciliation()
-        if intent.action in ('follow', 'unfollow') and result.status != 'rejected' and result.http_status is not None:
+        if (intent.action in ('follow', 'unfollow') and result.status != 'rejected' and
+                result.http_status is not None and result.reason != 'legacy_empty_follow_ack'):
             after = None
             if result.follow_readback_allowed:
                 try:
@@ -558,7 +558,7 @@ class PixivActions:
             matches = (after is not None and after.present is desired
                        and (not desired or after.restrict == intent.restrict))
             if result.status == 'indeterminate' and matches and result.follow_readback_allowed:
-                # Legacy follow endpoints may return [] or an untyped object.
+                # Other legacy replies may be an untyped object or a nonempty array.
                 # Resolve the current state through the writer's authenticated,
                 # serialized GET reconciliation, without replaying the POST or
                 # relabelling its ambiguous response as a confirmed response.

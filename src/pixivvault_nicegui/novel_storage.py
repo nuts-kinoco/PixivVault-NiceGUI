@@ -10,6 +10,7 @@ import hashlib, json, os, re, stat
 from pathlib import Path
 from threading import Lock
 from uuid import uuid4
+from .job_failure import job_failure_code
 from .job_service import JobCancelled
 from .managed_downloads import _read_bounded
 from .media_parity_policy import NovelDocument
@@ -36,19 +37,6 @@ class NovelStorageError(ValueError):
         super().__init__("novel storage operation failed")
 
 
-class NovelStorageIOError(NovelStorageError):
-    """Transient filesystem I/O failed; no success receipt was returned."""
-
-class NovelStorageIntegrityError(NovelStorageError):
-    """Published or staged bytes failed integrity validation."""
-
-class NovelStoragePublicationUncertain(NovelStorageIOError):
-    """Rename succeeded but the directory durability barrier failed."""
-    def __init__(self, relative_receipt: str, receipt_sha256: str):
-        super().__init__()
-        self.relative_receipt = relative_receipt
-        self.receipt_sha256 = receipt_sha256
-
 @dataclass(frozen=True, slots=True)
 class SavedNovel:
     relative_receipt: str = field(repr=False)
@@ -63,8 +51,19 @@ class SavedNovel:
 class NovelStorageIOError(NovelStorageError):
     """Transient filesystem I/O failed; no success receipt was returned."""
 
+    def __init__(self, error=None):
+        super().__init__()
+        self.reason = ('permission' if isinstance(error, PermissionError) else
+                       'timeout' if isinstance(error, TimeoutError) else 'io_unconfirmed')
+
+
 class NovelStorageIntegrityError(NovelStorageError):
     """Published or staged bytes failed integrity validation."""
+
+    def __init__(self, reason='damaged'):
+        super().__init__()
+        self.reason = reason
+
 
 class NovelStoragePublicationUncertain(NovelStorageIOError):
     """Rename succeeded but the directory durability barrier failed."""
@@ -72,6 +71,10 @@ class NovelStoragePublicationUncertain(NovelStorageIOError):
         super().__init__()
         self.relative_receipt = relative_receipt
         self.receipt_sha256 = receipt_sha256
+
+class NovelStorageDiskFull(NovelStorageIOError):
+    """The export ran out of space. Never retain paths or OS error text."""
+
 
 @dataclass(frozen=True, slots=True)
 class ReconciledNovel:
@@ -102,14 +105,17 @@ def _safe(path: Path, *, file=False):
 
 
 def _verify_output(path, row, limit, *, verify_payload):
-    if verify_payload:
-        data = _read_bounded(path, limit)
-        if len(data) != row["bytes"] or hashlib.sha256(data).hexdigest() != row["sha256"]:
-            raise NovelStorageError()
-    else:
-        _safe(path, file=True)
-        if path.stat().st_size != row["bytes"]:
-            raise NovelStorageError()
+    try:
+        if verify_payload:
+            data = _read_bounded(path, limit)
+            if len(data) != row["bytes"] or hashlib.sha256(data).hexdigest() != row["sha256"]:
+                raise NovelStorageError()
+        else:
+            _safe(path, file=True)
+            if path.stat().st_size != row["bytes"]:
+                raise NovelStorageError()
+    except FileNotFoundError:
+        raise NovelStorageIntegrityError('body_missing') from None
 
 
 def _write_new(path: Path, data: bytes):
@@ -345,8 +351,8 @@ class NovelExportStore:
             if (generations + 1 > _MAX_GENERATIONS or files + need_files > _MAX_FILES
                     or size + need_bytes > _MAX_BYTES or final.exists() or stage.exists()):
                 raise NovelStorageError()
-            stage.mkdir()
             try:
+                stage.mkdir()
                 if any(name.startswith("images/") for name in payloads):
                     (stage / "images").mkdir()
                 for name, data in payloads.items():
@@ -381,8 +387,10 @@ class NovelExportStore:
                 raise
             except NovelStorageError:
                 raise
-            except OSError:
+            except OSError as error:
                 # Preserve failed stages; they remain counted against quotas.
+                if type(error) is OSError and job_failure_code(error) == "disk_full":
+                    raise NovelStorageDiskFull() from None
                 raise NovelStorageIOError() from None
             except Exception:
                 # Preserve failed stages; they remain counted against quotas.
@@ -399,6 +407,9 @@ class NovelExportStore:
             if type(obj) is dict and obj.get("schema") == 2:
                 from .novel_bundle_storage import verify
                 return verify(folder, generation, receipt, completion, verify_payload=verify_payload)
+            if (type(obj) is dict and obj.get('kind') == 'novel-export'
+                    and type(obj.get('schema')) is int and obj['schema'] != 1):
+                raise NovelStorageIntegrityError('receipt_unsupported')
             if (type(obj) is not dict
                     or set(obj) != {"schema", "kind", "work_id", "author_id", "format", "outputs"}
                     or type(obj["schema"]) is not int or obj["schema"] != 1
@@ -426,6 +437,8 @@ class NovelExportStore:
                 raise NovelStorageError()
             with os.scandir(folder) as children:
                 names = {c.name for c in children}
+            if expected - names:
+                raise NovelStorageIntegrityError('body_missing')
             if names != expected | {_RECEIPT, _COMPLETION}:
                 raise NovelStorageError()
             for row in rows:
@@ -439,10 +452,10 @@ class NovelExportStore:
             if completion != expected_completion:
                 raise NovelStorageError()
             return obj
-        except NovelStorageIOError:
+        except (NovelStorageIOError, NovelStorageIntegrityError):
             raise
-        except OSError:
-            raise NovelStorageIOError() from None
+        except OSError as error:
+            raise NovelStorageIOError(error) from None
         except NovelStorageError:
             raise NovelStorageIntegrityError() from None
         except Exception:
@@ -456,14 +469,19 @@ class NovelExportStore:
         folder = self.root / "outputs" / generation
         with self._locked():
             _safe(folder)
-            if not folder.exists():
+            try:
+                folder.stat()
+            except FileNotFoundError:
                 return ReconciledNovel("missing")
+            missing = 'receipt_missing'
             try:
                 receipt = _read_bounded(folder / _RECEIPT, _MAX_RECEIPT)
                 digest = hashlib.sha256(receipt).hexdigest()
                 if expected_sha256 is not None and digest != expected_sha256:
-                    raise NovelStorageIntegrityError()
+                    raise NovelStorageIntegrityError('receipt_mismatch')
+                missing = 'completion_missing'
                 completion = _read_bounded(folder / _COMPLETION, _MAX_COMPLETION)
+                missing = 'damaged'
                 obj = self._verify(folder, generation, receipt, completion, verify_payload=verify_payload)
                 saved = SavedNovel(relative_receipt, digest, obj["work_id"],
                                    obj["format"], tuple(sorted(r["name"] for r in obj["outputs"])),
@@ -472,9 +490,9 @@ class NovelExportStore:
             except NovelStorageIOError:
                 raise
             except FileNotFoundError:
-                raise NovelStorageIntegrityError() from None
-            except OSError:
-                raise NovelStorageIOError() from None
+                raise NovelStorageIntegrityError(missing) from None
+            except OSError as error:
+                raise NovelStorageIOError(error) from None
             except NovelStorageError:
                 raise
             except Exception:

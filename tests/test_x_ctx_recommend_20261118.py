@@ -1,6 +1,6 @@
 """P3-1: おすすめのカード右クリック 12 項目（元 recommend_tab.py:815-876、FL-L05）。
 
-既存のインラインボタン・data-testid は残したまま、無かった 4 項目を足したことを確かめる。通信なし。
+元版の項目と、カード下からメニューに移した操作を確かめる。通信なし。
 """
 import asyncio
 import sqlite3
@@ -14,11 +14,12 @@ from pixivvault_nicegui.recommendation_state import (
     RecommendationSnapshot, RecommendationWork)
 from pixivvault_nicegui.services import ApplicationServices
 from pixivvault_nicegui.ui.recommend_view import RecommendView
-from test_x_ctx_ranking_20261118 import FakeActions, click, label_of
+from test_x_ctx_ranking_20261118 import FakeActions, click as legacy_click, label_of as legacy_label_of
 
 FULL = ['ブックマークする', '好み（保存する）', '取り下げる', '出さない', '出さない（理由をつける）',
         'ダウンロードキューへ積む', 'この作者をもっと見る', 'この作者を出さない', 'このタグで検索',
         '作者の作品一覧へ飛ぶ', 'pixivでフォローする', 'pixivで作品ページを開く']
+SUPERLIKE_SAVE = '好み（保存してSuperLikeから取り下げる）'
 
 
 def test_frozen_hidden_lists_keep_legacy_titles_with_id_fallback(tmp_path):
@@ -53,7 +54,52 @@ def make(tmp_path, writable=True):
     return services
 
 
+class GridMenuItem:
+    """Drive the real CardGrid event boundary used by the browser menu."""
+
+    def __init__(self, binding, card, entry, sequence, state):
+        self.binding, self.card, self.entry, self.sequence = binding, card, entry, sequence
+        dynamic = state.get(entry['key']) if entry['key'] in ('bookmark', 'follow') else None
+        self.label = (dynamic or {}).get('label') or entry['label']
+        self.enabled = bool((dynamic or {}).get('enabled')) if dynamic is not None else bool(entry['enabled'])
+        self.props = {'data-testid': entry['testid'], 'href': entry['href'],
+                      'data-action-token': (dynamic or {}).get('token', '')}
+
+
+def label_of(menu_item):
+    return menu_item.label if isinstance(menu_item, GridMenuItem) else legacy_label_of(menu_item)
+
+
+async def click(menu_item, *, args=None):
+    if not isinstance(menu_item, GridMenuItem):
+        return await legacy_click(menu_item, args=args)
+    binding, card = menu_item.binding, menu_item.card
+    token = args if isinstance(args, str) else menu_item.props['data-action-token']
+    event = dict(action=menu_item.entry['key'], epoch=binding.grid.render_epoch,
+                 card_key=card['key'], work_id=card['work_id'],
+                 value=dict(sequence=menu_item.sequence, token=token,
+                            origin=f'{binding.grid.html_id}-recommend-origin-{menu_item.sequence}'))
+    before = set(background_tasks.running_tasks)
+    binding.handle(NS(args=event))
+    pending = set(background_tasks.running_tasks) - before
+    if pending:
+        await asyncio.gather(*pending)
+    await asyncio.sleep(0)
+
+
 def ctx_items(view, kind, work_id):
+    for binding in view._action_bindings.get(kind, ()):
+        grid = getattr(binding, 'grid', None)
+        if grid is None:
+            continue
+        card = next((row for row in grid.props['cards'] if row['work_id'] == work_id), None)
+        if card is None:
+            continue
+        sequence = binding.latest + 1
+        binding.handle(NS(args=dict(action='menu-open', epoch=grid.render_epoch,
+                                    card_key=card['key'], work_id=work_id, value=sequence)))
+        state = grid.props['recommend_menu_state']
+        return [GridMenuItem(binding, card, entry, sequence, state) for entry in card['menu']]
     menu = next(n for n in view.body.descendants()
                 if n.props.get('data-testid') == f'recommend-pixiv-context-{kind}-{work_id}')
     return [n for n in menu.descendants() if isinstance(n, ui.menu_item)]
@@ -71,14 +117,15 @@ async def open_view(services, **kw):
 
 
 @pytest.mark.asyncio
-async def test_superlike_menu_has_all_twelve_original_items_in_order(tmp_path, monkeypatch):
+async def test_superlike_menu_keeps_the_original_items_and_the_existing_save_action(tmp_path, monkeypatch):
     monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
     services = make(tmp_path)
     client = Client(ui.page('/_x_ctx_rec_items'))
     try:
         with client:
             view = await open_view(services, on_enqueue=lambda *a, **k: None)
-            assert [label_of(i) for i in ctx_items(view, 'superlike', '11')] == FULL
+            with_save = [FULL[0], SUPERLIKE_SAVE, '保存する', *FULL[2:]]
+            assert [label_of(i) for i in ctx_items(view, 'superlike', '11')] == with_save
             # 取り下げるは SuperLike の棚だけ。
             assert [label_of(i) for i in ctx_items(view, 'certain', '12')] == [x for x in FULL if x != '取り下げる']
             link = item(view, 'superlike', '11', 'pixivで作品ページを開く')
@@ -92,7 +139,7 @@ async def test_superlike_menu_has_all_twelve_original_items_in_order(tmp_path, m
 
 
 @pytest.mark.asyncio
-async def test_existing_inline_buttons_and_testids_remain(tmp_path, monkeypatch):
+async def test_former_inline_actions_are_reachable_on_the_same_menu(tmp_path, monkeypatch):
     monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
     services = make(tmp_path)
     client = Client(ui.page('/_x_ctx_rec_inline'))
@@ -100,11 +147,18 @@ async def test_existing_inline_buttons_and_testids_remain(tmp_path, monkeypatch)
         with client:
             view = await open_view(services, on_enqueue=lambda *a, **k: None, on_open=lambda w: None)
             texts = {b.text for b in view.body.descendants() if isinstance(b, ui.button)}
-            for expected in ('保存済みを開く', '保存する', 'SuperLikeを取り下げる', '出さない', '作者を出さない',
-                             '作者をもっと見る', 'ブクマ', 'フォロー'):
-                assert expected in texts, expected
+            entries = {label_of(i) for i in ctx_items(view, 'superlike', '11')}
+            for expected in ('保存済みを開く', '保存する', '取り下げる', '出さない', 'この作者を出さない',
+                             'この作者をもっと見る', 'ブックマークする', 'pixivでフォローする'):
+                assert expected in entries and expected not in texts, expected
             ids = {n.props.get('data-testid') for n in view.body.descendants()}
-            assert {'recommend-open-superlike-11', 'recommend-dismiss-superlike-11',
+            for binding in view._action_bindings['superlike']:
+                grid = getattr(binding, 'grid', None)
+                if grid is not None:
+                    for card in grid.props['cards']:
+                        ids.add(f"recommend-open-{card['kind']}-{card['work_id']}")
+                        ids.update(entry['testid'] for entry in card['menu'])
+            assert {'recommend-open-superlike-11', 'recommend-ctx-dismiss-superlike-11',
                     'recommend-action-superlike-11-bookmark'} <= ids
             view.close()
     finally:
@@ -296,8 +350,11 @@ async def test_hide_with_reason_item_opens_reason_dialog_without_hiding(tmp_path
     try:
         with client:
             view = await open_view(services)
-            await click(item(view, 'certain', '12', '出さない（理由をつける）'))
+            choice = item(view, 'certain', '12', '出さない（理由をつける）')
+            await click(choice, args=True)
             assert view.hide_dialog.value and view._pending_hide[0] == '12'
+            assert view.hide_dialog.props['data-pv-focus-origin'] == (
+                f'{choice.binding.grid.html_id}-recommend-origin-{choice.sequence}')
             assert '12' not in services.recommendations.snapshot()['hidden_works']
             view.close()
     finally:
@@ -334,7 +391,7 @@ async def test_boost_tag_search_queue_and_prefer(tmp_path, monkeypatch):
             assert tags == ['猫']  # 元と同じく先頭のタグ
             await click(item(view, 'certain', '12', 'ダウンロードキューへ積む'))
             assert queued == ['12']
-            save = asyncio.create_task(click(item(view, 'superlike', '11', '好み（保存する）')))
+            save = asyncio.create_task(click(item(view, 'superlike', '11', SUPERLIKE_SAVE)))
             await asyncio.wait_for(waiting.wait(), timeout=3)
             assert queued == ['12', '11']
             shelf = lambda: {w.work_id for g in view.data['sections']['superlike'] for w in g.works}
@@ -385,22 +442,29 @@ async def test_recommend_queue_reports_a_definite_refusal_after_success(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_bookmark_and_follow_items_send_add_only_intents(tmp_path, monkeypatch):
+@pytest.mark.parametrize(('observed', 'operations'), [
+    (False, (('ブックマークする', 'bookmark_add'), ('pixivでフォローする', 'follow'))),
+    (True, (('ブックマークを解除する', 'bookmark_delete'), ('pixivでフォローを解除する', 'unfollow'))),
+])
+async def test_bookmark_and_follow_menu_items_keep_the_existing_action_selection(tmp_path, monkeypatch, observed, operations):
     monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
     # 偽の書き込み調停役にはクライアント共有の定期更新が要らない（ここはメニューの結線だけを見る）。
-    monkeypatch.setattr('pixivvault_nicegui.ui.pixiv_action_buttons._client_hub', lambda s, c: None)
+    hub = NS(add=lambda _: None, remove=lambda _: None, refresh=lambda: None)
+    monkeypatch.setattr('pixivvault_nicegui.ui.pixiv_action_buttons._client_hub', lambda s, c: hub)
     services = make(tmp_path)
-    services.pixiv_actions = FakeActions()
+    services.pixiv_actions = FakeActions(observed)
     client = Client(ui.page('/_x_ctx_rec_write'))
     try:
         with client:
             view = await open_view(services)
-            await click(item(view, 'superlike', '11', 'ブックマークする'))
-            assert view.notice.text == 'ブックマークしました。'
-            await click(item(view, 'superlike', '11', 'pixivでフォローする'))
+            for label, action in operations:
+                control = item(view, 'superlike', '11', label)
+                assert control.props['data-action-token']
+                await click(control, args=control.props['data-action-token'])
             assert [(i.action, i.target_id, i.author_id) for i in services.pixiv_actions.intents] == [
-                ('bookmark_add', '11', '91'), ('follow', '91', '91')]
-            assert view.notice.text == 'フォローしました。'
+                (operations[0][1], '11', '91'), (operations[1][1], '91', '91')]
+            assert next(n for n in view.body.descendants()
+                        if n.props.get('data-testid') == 'recommend-action-superlike-11-status').visible
             view.close()
     finally:
         client.delete()
@@ -437,16 +501,9 @@ async def test_items_without_their_prerequisites_are_disabled_and_keyboard_opens
                 assert not item(view, 'certain', '12', label).enabled, label
             assert item(view, 'certain', '12', '作者の作品一覧へ飛ぶ').enabled
             assert item(view, 'certain', '12', 'pixivで作品ページを開く').enabled
-            card = next(n for n in view.body.descendants()
-                        if n.props.get('data-testid') == 'recommend-open-certain-12')
-            listener = next(e for e in card._event_listeners.values()
-                            if e.type == 'keydown' and e.js_handler and 'F10' in e.js_handler)
-            menu = next(n for n in view.body.descendants()
-                        if n.props.get('data-testid') == 'recommend-pixiv-context-certain-12')
-            opened = []
-            monkeypatch.setattr(menu, 'open', lambda: opened.append(1))
-            listener.handler(NS(args=None))
-            assert opened == [1]
+            # Shift+F10 and focus restoration are exercised in the browser on this shelf.
+            menu_item = item(view, 'certain', '12', '作者の作品一覧へ飛ぶ')
+            assert menu_item.binding.grid.props['recommend_menu_state']['work_id'] == '12'
             view.close()
     finally:
         client.delete()

@@ -1,0 +1,1 @@
+{"results": {"UC-0072": "PASS"}, "observed": {"UC-0072": "same isolated author slot; real SQLite SELECT initially fails (missing table); empty schema restored, clicked actual Retry; no saved target in same DB; cleared/both shown, Retry hidden"}, "blocked_hosts": [], "port": 64819}

@@ -16,6 +16,7 @@ from pixivvault_nicegui.ui.recommend_view import RecommendView
 from pixivvault_nicegui.ui.personal_ranking_view import PersonalRankingView
 from pixivvault_nicegui.external_vault import VaultError
 from test_external_vault_ui import setup, drain_personal_view
+from test_x_ctx_recommend_20261118 import click as click_recommend_action, ctx_items
 
 
 def observe(key, value):
@@ -42,6 +43,11 @@ class SavedSuperLikes:
 def ids(data,kind):return [w.work_id for g in data['sections'].get(kind,()) for w in g.works]
 
 
+def find_withdrawal(view):
+    return [item for item in ctx_items(view, 'superlike', '123')
+            if item.props.get('data-testid') == 'recommend-ctx-dismiss-superlike-123']
+
+
 @pytest.mark.asyncio
 async def test_r07_actual_button_withdraws_only_shelf_and_survives_restart(tmp_path,monkeypatch):
     monkeypatch.setattr(core,'loop',asyncio.get_running_loop())
@@ -51,14 +57,10 @@ async def test_r07_actual_button_withdraws_only_shelf_and_survives_restart(tmp_p
     try:
         with client:
             view=RecommendView(NS(recommendations=controller));view.active=True;await view.refresh()
-            buttons=[b for b in view.body.descendants() if isinstance(b,ui.button) and b.text=='SuperLikeを取り下げる']
+            buttons = find_withdrawal(view)
             observe('R07-before-click',dict(buttons=len(buttons),superlike=ids(view.data,'superlike'),certain=ids(view.data,'certain')))
             assert len(buttons)==1,'SuperLike withdrawal has no UI entry'
-            callback=next(e.handler for e in buttons[0]._event_listeners.values() if e.type=='click')
-            from nicegui import background_tasks
-            pending=set(background_tasks.running_tasks)
-            callback(NS())
-            await asyncio.gather(*(set(background_tasks.running_tasks)-pending))
+            await click_recommend_action(buttons[0])
             result=dict(superlike=ids(view.data,'superlike'),certain=ids(view.data,'certain'),notice=view.notice.text,
                 history_sha_unchanged=source.path.read_bytes()==original)
             observe('R07-after-click',result)
@@ -93,7 +95,7 @@ async def test_r07_readonly_has_disabled_withdrawal():
     try:
         with client:
             view=RecommendView(NS(recommendations=c));view.active=True;await view.refresh()
-            buttons=[b for b in view.body.descendants() if isinstance(b,ui.button) and b.text=='SuperLikeを取り下げる']
+            buttons = find_withdrawal(view)
             assert len(buttons)==1 and not buttons[0].enabled
             view.close()
     finally:client.delete();c.close()

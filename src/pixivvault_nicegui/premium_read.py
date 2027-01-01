@@ -3,7 +3,8 @@ from contextlib import nullcontext
 import math
 import time
 
-from .external_vault import VaultError
+from .external_vault import VAULT_INTEGRITY_ERRORS, VaultError
+from .job_failure import job_failure_text
 
 _LOCKED_VAULT_GUIDANCE = '上のトグルを ON にしてパスワードを入力してください。'
 BORROW_STATE_ERROR = '借用プレミアムを利用できないため、OFF にしました。'
@@ -11,7 +12,7 @@ BORROW_STATE_ERROR = '借用プレミアムを利用できないため、OFF に
 WAIT_CODES = frozenset(('account-cooldown', 'borrowed-rate-limited',
     'borrow-accounts-cooling-down', 'payout-limit', 'rate-limited', 'backoff'))
 AVAILABILITY_CODES = WAIT_CODES | frozenset(('busy','locked','token-unavailable',
-    'payout-failed','expired-payout','short-payout','oauth-failed','not-premium',
+    'payout-failed','payout-auth-rejected','shaft-verification','expired-payout','short-payout','oauth-failed','not-premium',
     'transport-unavailable','invalid-payout','refresh-token-rejected','premium-read-rejected',
     'borrow-accounts-unavailable','paging-account-unavailable','stale-page','invalid-grant',
     'borrow-unsupported','restart-borrowed-read'))
@@ -32,7 +33,9 @@ def unavailable_message(code, *, reason=None):
     if code == 'borrow-accounts-unavailable' and reason == 'not-premium':
         return '利用できる借用アカウントがありません。候補に非プレミアムのアカウントが含まれています。'
     return {
+        'shaft-verification':'借用サービスから確認画面が返ったため、借用を中断しました。',
         'not-premium':'返された借用アカウントは非プレミアムです。',
+        'payout-auth-rejected':'署名キーまたは登録 UID が使えません。内容を確認してください。',
         'expired-payout':'Shaft から届いた借用アカウントは失効しています。',
         'fallback-date-range-unavailable':'本人の経路では期間指定を適用できません。借用プレミアムを有効にしてください。',
         'invalid-search-date':'検索期間を YYYY-MM-DD で指定し、開始日を終了日以前にしてください。',
@@ -43,23 +46,31 @@ def unavailable_message(code, *, reason=None):
             '借用の取得枠かアカウントを利用できないため、通信を止めました。'
             'しばらくしてから再試行してください。'),
         'premium-budget-unavailable':'借用の利用回数を確認できませんでした。',
-        'vault-state-unavailable':'借用プレミアムの状態を確認できませんでした。',
+        'vault-state-unavailable':(
+            '借用プレミアムの状態を確認できませんでした。保存先の読み書きを確認し、'
+            '「API切り替え」を ON にしてパスワードを入力してください。'
+            '入力画面が出ない場合は「保存した解錠情報を削除」してから再度お試しください。'),
+        'premium-verifier-unconfigured':'検証値が未設定です。利用者環境の設定を確認してください。',
+        'vault-key-unconfigured':'保管庫の鍵導出設定が未設定です。利用者環境の設定を確認してください。',
+        'oauth-profile-unconfigured':'借用アカウントの認証設定が未設定です。利用者環境の設定を確認してください。',
         'premium-recovery-failed': BORROW_STATE_ERROR,
         'socket-shutdown-unverified':'前の借用通信が終了したか確認できないため、通信を止めました。',
         'borrow-stop-unverified':'取得停止や前回の通信結果を確認できないため、通信を止めました。取得の状態を確認してください。',
         'locked': _LOCKED_VAULT_GUIDANCE,
         'vault-unlock-required': _LOCKED_VAULT_GUIDANCE,
         'borrow-unsupported':'この条件では借用プレミアムを利用できません。',
-        'public-illust-unavailable':'作品の公開情報を取得できませんでした（public-illust-unavailable）。',
-        'invalid-response':'作品情報の応答を確認できませんでした（invalid-response）。',
+        'public-illust-unavailable':'作品の公開情報を取得できませんでした。',
+        'invalid-response':'作品情報の応答を確認できませんでした。',
         'transport-unavailable':'借用アカウントとの接続を利用できません。',
-        'premium-read-rejected':'この条件での取得を借用先が受け付けませんでした（premium-read-rejected）。',
-        'viewer-read-bad-request':'作品情報の要求を受け付けませんでした（HTTP 400）。作品の条件や要求内容を確認してください。',
-        'viewer-work-unavailable':'借用したアカウントでは作品情報を取得できませんでした（HTTP 404）。作品が存在しないか、閲覧できない可能性があります。',
+        'premium-read-rejected':'この条件での取得を借用先が受け付けませんでした。',
+        'viewer-read-bad-request':'作品情報の要求を受け付けませんでした。作品の条件や要求内容を確認してください。',
+        'viewer-work-unavailable':'借用したアカウントでは作品情報を取得できませんでした。作品が存在しないか、閲覧できない可能性があります。',
         'invalid-grant':'借用アカウントの認証が無効です。',
+        'oauth-failed':'借用アカウントの認証に失敗しました。接続状態を確認してください。',
         'token-unavailable':'いま使える借用アカウントがありません。',
         'restart-borrowed-read':'現在の一覧は本人の経路で取得しました。先頭から取得する経路を選んでください。',
-        'pixiv-network-stopped':'通信の停止状態を確認しました。取得の状態を確認してください。自動で再送しません。',
+        'verification-pending':job_failure_text('verification_pending'),
+        'pixiv-network-stopped':'通信の停止状態を確認しました。「取得停止の確認・回復」で状態を確認してください。自動で再送しません。',
         'pixiv-outcome-uncertain':'前回の通信結果を確認できないため、借用を止めました。',
     }.get(code)
 
@@ -68,7 +79,7 @@ def borrowed_ready(vault):
     status=vault.status()
     gate=getattr(vault,'premium_authorization',None)
     return bool((gate is None or gate.status()['enabled']) and status.get('open') and status.get('mode')=='nana7mi'
-                and status.get('transport_available',True))
+                and status.get('transport_available',True) and not status.get('oauth_configuration_error'))
 
 
 def borrow_enabled(vault):
@@ -141,6 +152,8 @@ def own_read_scope(vault, *, explicit):
 def _require_known_vault(status):
     if status.get('oauth_review_required'):
         raise VaultError('pixiv-outcome-uncertain')
+    if status.get('configuration_error'):
+        raise VaultError(status['configuration_error'])
     if (status.get('inspection_error') or status.get('socket_shutdown_unverified')
             or status.get('auto_unlock_state') == 'unknown' or status.get('auto_unlock_save_failed')):
         raise VaultError('vault-state-unavailable')
@@ -152,7 +165,13 @@ def require_borrow_ready(vault):
     if status.get('oauth_review_required') and callable(prepare):
         prepare()
         status = vault.status()
+    if status.get('inspection_error') in VAULT_INTEGRITY_ERRORS:
+        gate = getattr(vault, 'premium_authorization', None)
+        if gate is not None:
+            gate.revoke_for_integrity_failure(status['inspection_error'])
     _require_known_vault(status)
+    if status.get('oauth_configuration_error'):
+        raise VaultError(status['oauth_configuration_error'])
     if not status.get('open'):
         raise VaultError('locked')
     if not status.get('transport_available', True):
@@ -161,6 +180,14 @@ def require_borrow_ready(vault):
         raise VaultError('token-unavailable')
     if status.get('busy'):
         raise VaultError('busy')
+
+
+def pool_retry_wait(vault):
+    """Local estimate only. A ready slot must not be hidden by another slot's cooldown."""
+    status = getattr(vault, 'premium_pool_status', None)
+    if callable(status):
+        return min((slot['wait'] for slot in status()), default=0)
+    return 0
 
 
 def borrow_failure(vault, error, reader, own_note, *, own_supported=True, extra_codes=()):
@@ -177,14 +204,13 @@ def borrow_failure(vault, error, reader, own_note, *, own_supported=True, extra_
         own_note = '自分の Cookie で開く場合も、先に保管庫を開いてください。 ' + own_note
     wait = None
     reason = getattr(error, 'reason', None)
-    if (reason or error.code) in WAIT_CODES or error.code in ('paging-account-unavailable','token-unavailable'):
+    if ((reason or error.code) in WAIT_CODES or (reason or error.code) in ('oauth-failed', 'expired-payout')
+            or error.code in ('paging-account-unavailable', 'token-unavailable')):
         retry_at = getattr(error, 'retry_at', None)
         if retry_at is not None:
             wait = retry_at - getattr(vault, 'clock', time.time)()
-        elif error.code != 'paging-account-unavailable' and callable(pool_status := getattr(vault, 'premium_pool_status', None)):
-            waits = [slot['wait'] for slot in pool_status() if slot['wait'] > 0]
-            if waits:
-                wait = min(waits)
+        elif error.code != 'paging-account-unavailable':
+            wait = pool_retry_wait(vault)
     return BorrowedReadUnavailable(error.code, reason=reason, may_use_own=reader is not None and own_supported,
                                    own_note=own_note if reader is not None else '',
                                    retry_seconds=math.ceil(wait) if wait is not None and wait > 0 else None)

@@ -16,7 +16,9 @@ async def test_legacy_only_quarantine_is_ready_in_combined_trash(tmp_path, mode)
             view = DuplicateView(source)
             view.set_active(True)
             await view.open_trash()
-            assert 'まだ作成されていません' in view.trash_status.text
+            assert view._trash_state == 'uncreated'
+            assert view.trash_status.text == 'ごみ箱は空です。'
+            assert not view.trash_confirm_count.visible
             assert view.trash_copy_count.text.endswith('0件')
             view.close_trash()
             plan = select(source, {'1'})
@@ -30,7 +32,7 @@ async def test_legacy_only_quarantine_is_ready_in_combined_trash(tmp_path, mode)
             assert snapshot.excluded_pages == 1 and snapshot.location == owner.root
             await view.open_trash()
             assert view.trash_status.text == 'ごみ箱の内容を確認しました。'
-            assert view.trash_copy_count.text == '公開済みの隔離コピー: 1件'
+            assert view.trash_copy_count.text == 'ごみ箱の正常なファイル: 1件'
             assert view.trash_excluded.text == '通常の一覧から除外中: 1ページ'
             await view.refresh_trash()
             assert 'まだ作成されていません' not in view.trash_status.text

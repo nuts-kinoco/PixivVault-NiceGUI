@@ -94,6 +94,9 @@ def _merge_work(legacy, managed):
         return managed
     if legacy.author_id and managed.author_id and legacy.author_id != managed.author_id:
         raise CompositeIdentityConflict(managed.work_id, "author")
+    if (not managed.work_type_known and legacy.work_type_known and legacy.author_id == managed.author_id
+            and _kind(legacy.work_type) in {'illust', 'manga', 'ugoira'}):
+        managed = replace(managed, work_type=legacy.work_type, work_type_known=True)
     if _kind(legacy.work_type) != _kind(managed.work_type):
         raise CompositeIdentityConflict(managed.work_id, "type")
     artwork = managed.artwork
@@ -340,6 +343,30 @@ class CompositeLocalCatalog:
         token = provider.image_token(work_id, page_no, variant)
         self._still_open()
         return token
+
+    def preload_permitted(self, work_id, page_no):
+        provider = self._select(work_id, page_no, 'view')
+        check = getattr(provider, 'preload_permitted', None)
+        permitted = check(work_id, page_no) if check is not None else True
+        self._still_open()
+        return permitted
+
+    def preload_requires_background(self, work_id, page_no):
+        provider = self._select(work_id, page_no, 'view')
+        check = getattr(provider, 'preload_requires_background', None)
+        result = check(work_id, page_no) if check is not None else False
+        self._still_open()
+        return result
+
+    def preload_blob_valid(self, work_id, page_no, blob):
+        provider = self._select(work_id, page_no, 'view')
+        check = getattr(provider, 'preload_blob_valid', None)
+        if check is not None:
+            valid = check(work_id, page_no, blob)
+        else:
+            valid = blob.source_token is not None and provider.image_token(work_id, page_no, 'view') == blob.source_token
+        self._still_open()
+        return valid
 
     def peek(self, work_id, page_no=0, variant="view", *, promote=True):
         provider = self._select(work_id, page_no, variant)

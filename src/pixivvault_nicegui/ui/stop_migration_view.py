@@ -13,6 +13,7 @@ from ..managed_stop_migration import MigrationRejected, MigrationResult
 
 KINDS = {'native':'起動設定', 'images':'画像の保存元', 'novel':'小説の保存元', 'ugoira':'うごいらの保存元'}
 REASONS = {
+    'retry_after':'以前の保存先の待機時間が過ぎてから、もう一度内容を確認してください。通信は行っていません。',
     'source_unverified':'所有情報や停止履歴を確認できません。正しい保存元を指定してください。履歴を作り直さないでください。',
     'source_changed':'確認後に保存元が変わりました。ほかの処理を終了し、内容の確認からやり直してください。',
     'source_busy':'保存元が使用中です。ほかのアプリや取得処理を終了してから、内容を確認してください。',
@@ -32,6 +33,8 @@ REASONS = {
 
 class StopMigrationView:
     def __init__(self, service, *, pick_folder=None):
+        from ..managed_stop_legacy import LegacyStopEnrollment
+        self.enrolling = isinstance(service, LegacyStopEnrollment)
         self.service, self.pick_folder = service, pick_folder
         self.additional = []
         self.plan = None
@@ -47,17 +50,22 @@ class StopMigrationView:
                 title = ui.label('停止履歴を引き継ぐ').classes('pv-dialog-title').props(
                     'role=heading aria-level=1 tabindex=-1 data-autofocus')
                 self.dialog.props['aria-labelledby'] = title.html_id
-                ui.label('以前の保存元を確認し、停止履歴を共通の所有情報へ引き継ぎます。通信や認証は行いません。').classes('pv-subtitle')
+                ui.label('以前の保存先から停止記録を引き継ぎます。通信や認証は行いません。').classes('pv-subtitle')
                 self.step = ui.label('1 保存元 / 2 内容を確認 / 3 移行結果').classes('pv-field-hint')
                 with ui.column().classes('pv-migration-section'):
-                    ui.label('1. 以前使った保存元をすべて追加').classes('pv-section-heading pv-serif-heading')
-                    ui.label('現在の起動設定と設定済み保存元は自動で含めます。別の起動設定や、以前使った画像・小説・うごいらの保存元も追加してください。'
+                    ui.label('1. 現在の保存先の停止記録を確認' if self.enrolling else
+                             '1. 以前使った保存元をすべて追加').classes('pv-section-heading pv-serif-heading')
+                    ui.label('設定済みの保存先にある旧停止記録を共通の停止履歴に追加します。' if self.enrolling else
+                             '現在の起動設定と設定済み保存元は自動で含めます。別の起動設定や、以前使った画像・小説・うごいらの保存元も追加してください。'
                              '旧ライブラリの画像そのものやCookieを指定する必要はありません。').classes('pv-subtitle')
                     with ui.element('div').classes('pv-settings-fields'):
                         self.kind = outlined_select(KINDS, value='images', label='保存元の種類').props('data-testid=migration-kind')
-                        self.path = outlined_input('保存元フォルダの絶対パス').props('data-testid=migration-path input-class=pv-focus-ring')
+                        self.path = outlined_input('保存元フォルダの絶対パス').classes('pv-management-input').props('data-testid=migration-path')
+                    self.source_error = ui.label().classes('pv-alert-banner').props(
+                        'role=alert data-testid=migration-source-error')
+                    self.source_error.set_visibility(False)
                     with ui.row().classes('pv-toolbar pv-compact-toolbar'):
-                        self.pick_button = secondary_button('フォルダを選ぶ', self.choose, testid='migration-pick')
+                        self.pick_button = secondary_button('フォルダを選ぶ', self.choose, testid='migration-pick', outline=True)
                         self.pick_button.set_enabled(pick_folder is not None)
                         self.add_button = secondary_button('一覧へ追加', self.add, testid='migration-add', outline=True)
                         self.preview_button = primary_button('内容を確認', self.preview, testid='migration-preview')
@@ -66,9 +74,14 @@ class StopMigrationView:
                     ui.label('2. 内容を確認して開始').classes('pv-section-heading pv-serif-heading')
                     self.details = ui.label('まだ確認していません。').classes(
                         'w-full whitespace-pre-wrap break-all pv-migration-scroll').props('data-testid=migration-details')
-                    ui.label('対象は停止履歴・所有情報と起動設定のコピーです。元のVault・鍵・Cookieファイルは変更しません。'
-                             '停止履歴があれば、移行後も停止を維持します。').classes('pv-subtitle')
+                    ui.label('元のファイルは変更しません。停止中の取得は移行後も再開しません。').classes('pv-subtitle')
+                    with ui.expansion('詳しい説明', value=False).classes('w-full pv-settings-expansion').props(
+                            'dense header-class=pv-focus-ring data-testid=migration-copy-details'):
+                        ui.label('元の停止記録をそのまま残し、照合結果を新しい記録に保存します。' if self.enrolling else
+                                 'コピー対象は停止履歴・所有情報と起動設定です。'
+                                 '元のVault・鍵・Cookieファイルは変更しません。').classes('pv-field-hint')
                     self.confirm = ui.checkbox(
+                        '現在の保存先と引き継ぐ停止記録を確認しました。' if self.enrolling else
                         '以前使ったすべての保存元を上の一覧に含め、対象と内容を確認しました。',
                         value=False, on_change=self.sync).props('dense data-testid=migration-confirm').classes('pv-hit28')
                     with dialog_actions():
@@ -76,9 +89,11 @@ class StopMigrationView:
                 with ui.column().classes('pv-migration-section'):
                     ui.label('3. 移行結果').classes('pv-section-heading pv-serif-heading')
                     self.status = ui.label('移行はまだ始まっていません。').props('role=status aria-live=polite data-testid=migration-status')
-                    self.bar = ui.linear_progress(value=0, size='20px', show_value=False).classes('w-full').props('aria-label=移行の進捗')
-                    with self.bar:
-                        ui.label().classes('absolute-center pv-migration-progress-value').bind_text_from(self.bar, 'value')
+                    with ui.row().classes('w-full items-center no-wrap gap-2') as self.progress:
+                        self.bar = ui.linear_progress(value=0, show_value=False).classes('grow').props('aria-label=移行の進捗')
+                        ui.label().classes('shrink-0').props('aria-hidden=true data-testid=migration-percent').bind_text_from(
+                            self.bar, 'value', backward=lambda value: f'{value:.0%}')
+                    self.show_progress(False)
                     self.results = ui.column().classes('w-full gap-1 pv-migration-scroll pv-compact-status')
                 with dialog_actions():
                     self.recover_button = secondary_button('中断した移行を確認', self.recover, testid='migration-recover')
@@ -86,6 +101,9 @@ class StopMigrationView:
                     self.close_button = secondary_button('閉じる', self.dismiss, testid='migration-close')
                 self.timer = ui.timer(0.15, self.drain)
         ui.context.client.on_delete(self.close)
+        if self.enrolling:
+            for control in (self.kind, self.path, self.add_button, self.pick_button, self.recover_button):
+                control.set_visibility(False)
         self.sync()
 
     def open(self):
@@ -105,10 +123,21 @@ class StopMigrationView:
         self.cancel_button.set_enabled(self.busy and not self.cancel_event.is_set())
 
     def invalidate(self):
+        self.source_error.set_text('')
+        self.source_error.set_visibility(False)
         self.plan = None
         self.confirm.set_value(False)
         self.details.set_text('保存元を変更しました。「内容を確認」を押してください。')
         self.sync()
+
+    def show_source_error(self, message):
+        self.source_error.set_text(message)
+        self.source_error.set_visibility(True)
+        self.status.set_text(message)
+
+    def show_progress(self, visible):
+        self.progress.set_visibility(visible)
+        self.bar.set_visibility(visible)
 
     async def choose(self):
         if self.busy or self.closed or self.pick_folder is None: return
@@ -119,7 +148,8 @@ class StopMigrationView:
         if self.busy or self.closed: return
         value = Path((self.path.value or '').strip())
         if not value.is_absolute():
-            self.status.set_text('保存元フォルダの絶対パスを指定してください。');return
+            self.show_source_error('保存元フォルダの絶対パスを指定してください。')
+            return
         item = (self.kind.value, value)
         if item not in self.additional:
             self.additional.append(item)
@@ -150,12 +180,14 @@ class StopMigrationView:
             for s in plan.sources:
                 state = f'停止履歴 HTTP {s.state[1]}（停止を維持）' if s.state[0] else '読取時点でSTOPなし'
                 if s.absent:state = '未作成（設定上の新しい保存先）'
+                if s.ungated:state = '旧停止記録なし（保存先の所有情報を確認済み）'
                 lines.append(f'{KINDS[s.kind]} · {s.root}\n{len(s.files)}ファイル / {sum(f[2] for f in s.files):,} bytes · {state}')
             self.details.set_text('\n\n'.join(lines))
-            self.status.set_text('全保存元が含まれていることを確認してください。この確認だけでは通信は再開しません。')
+            self.status.set_text('対象の保存先と停止記録を確認してください。通信は再開しません。' if self.enrolling else
+                                 '全保存元が含まれていることを確認してください。この確認だけでは通信は再開しません。')
         except Exception as e:
             if not self.closed:
-                self.status.set_text(REASONS.get(getattr(e,'reason','source_unverified'),REASONS['source_unverified']))
+                self.show_source_error(REASONS.get(getattr(e, 'reason', 'source_unverified'), REASONS['source_unverified']))
         finally:
             self.busy = False;self.sync()
 
@@ -179,11 +211,15 @@ class StopMigrationView:
         if self.busy or self.closed or self.plan is None or self.confirm.value is not True:return
         plan,self.plan = self.plan,None
         self.cancel_event = Event();self.busy = True;self.sync()
+        self.bar.set_value(0)
+        self.show_progress(True)
         try:
             result = await asyncio.to_thread(self.service.execute,plan,confirmed=True,cancel=self.cancel_event,
                                             progress=lambda *args:self.events.append(args))
             if not self.closed:self.show_result(result)
         finally:
+            if not self.closed:
+                self.show_progress(False)
             self.busy = False;self.sync()
 
     async def recover(self):
@@ -200,6 +236,8 @@ class StopMigrationView:
         if result.status == 'completed':
             message = '移行が完了し、ディスク上の記録とコピーを確認しました。アプリを終了し、起動し直してください。'
             message += ' 停止履歴があるため、通信停止は維持されます。' if result.stopped else ' 起動時の検証が通るまで通信は再開しません。'
+            if self.enrolling:
+                message = '停止履歴の引き継ぎが完了しました。アプリを再起動し、設定で「選択したCookieの認証を確認」を押してください。'
             self.bar.set_value(1)
         elif result.status == 'recovered':
             message = '中断した切替を確認し、移行前の状態へ戻しました。元データは保持しています。「内容を確認」からやり直せます。'

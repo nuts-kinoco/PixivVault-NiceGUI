@@ -214,3 +214,70 @@ async def test_refresh_failure_does_not_relabel_committed_quarantine_as_failure(
             assert len(view._last_result.committed) == 1
     finally:
         client.delete()
+
+@pytest.mark.asyncio
+async def test_move_final_transition_failure_refreshes_and_clears_busy_summary(owned, monkeypatch):
+    writer, source, _ = owned
+    client, view = await opened(source, '/_uc_review_transition_failure')
+    refreshed = []
+    source.on_changed = lambda: refreshed.append(True)
+    transition = writer._generations.transition_quarantine
+    def fail_final(*args, **kwargs):
+        if kwargs.get('state') == 'moved':
+            raise OSError('synthetic transition failure')
+        return transition(*args, **kwargs)
+    monkeypatch.setattr(writer._generations, 'transition_quarantine', fail_final)
+    try:
+        with client:
+            choose(view, '123:2')
+            await view.confirm()
+            view.relocation_choice.set_value(True)
+            await view.execute_confirmation()
+            assert refreshed
+            assert '隔離処理中' not in view.summary.text
+            assert 'ごみ箱' in view.notice.text
+    finally:
+        view.close()
+        client.delete()
+
+
+@pytest.mark.asyncio
+async def test_uncertain_move_does_not_claim_backup_verified(owned, monkeypatch):
+    writer, source, _ = owned
+    client, view = await opened(source, '/_uc_review_uncertain_backup')
+    def fail(*args):
+        raise OSError('synthetic failure')
+    monkeypatch.setattr(writer.quarantine, '_relocate_verified_page', fail)
+    try:
+        with client:
+            choose(view, '123:2')
+            await view.confirm()
+            view.relocation_choice.set_value(True)
+            await view.execute_confirmation()
+            labels = [getattr(e, 'text', '') for e in view.result_rows.descendants()]
+            assert any('123:2' in x for x in labels)
+            assert all('検証済み隔離コピーあり' not in x for x in labels)
+            assert '復元できます' not in view.notice.text
+    finally:
+        view.close()
+        client.delete()
+
+@pytest.mark.asyncio
+async def test_generation_change_during_quarantine_clears_busy_summary(owned, monkeypatch):
+    writer, source, _ = owned
+    client, view = await opened(source, '/_uc_review_changed_generation')
+    execute = source.execute
+    def changed(*args, **kwargs):
+        result = execute(*args, **kwargs)
+        view.generation += 1
+        return result
+    monkeypatch.setattr(source, 'execute', changed)
+    try:
+        with client:
+            choose(view, '123:2')
+            await view.confirm()
+            await view.execute_confirmation()
+            assert '隔離処理中' not in view.summary.text
+    finally:
+        view.close()
+        client.delete()

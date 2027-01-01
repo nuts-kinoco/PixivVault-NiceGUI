@@ -25,13 +25,34 @@ from __future__ import annotations
 from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
+import json
 import os
 from pathlib import Path
+import secrets
 import sys
-from threading import Lock
+from threading import Event, Lock
 from urllib.parse import unquote, urlsplit
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def subprocess_candidate_imports(monkeypatch):
+    """Use this checkout for child interpreters, including test helper imports."""
+    root = Path(__file__).resolve().parent.parent
+    paths = [str(root / 'src'), str(root / 'tests')]
+    inherited = os.environ.get('PYTHONPATH')
+    if inherited:
+        paths.append(inherited)
+    monkeypatch.setenv('PYTHONPATH', os.pathsep.join(paths))
+
+
+@pytest.fixture(autouse=True)
+def isolated_metadata_process_latch(monkeypatch):
+    # Tests are isolated process simulations; production never clears the latch.
+    from pixivvault_nicegui import home_verification, request_policy
+    monkeypatch.setattr(request_policy, '_METADATA_AUTO_RATE_OBSERVED', Event())
+    monkeypatch.setattr(home_verification, '_pending', None)
 
 
 class RealLocalAppDataAccessError(BaseException):
@@ -249,6 +270,45 @@ def capture_real_local_app_data_sentinel():
 
 
 _install_audit_sentinel()
+
+
+@pytest.fixture
+def synthetic_vault_device_settings(tmp_path, monkeypatch):
+    """Supply a per-test installation key for real vault encryption and reopening."""
+    settings = tmp_path / "vault-device-settings.json"
+    settings.write_text(
+        json.dumps({"vault_device_suffix_hex": secrets.token_hex(40)}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PIXIVVAULT_LOCAL_CONSTANTS", str(settings))
+
+
+@pytest.fixture(autouse=True)
+def suppress_native_progress_window(monkeypatch):
+    """Keep native bootstrap tests headless unless they supply a fake child."""
+    from pixivvault_nicegui import native_startup_progress
+
+    launch = native_startup_progress._launch
+    monkeypatch.setattr(native_startup_progress, '_launch', lambda _layout: None)
+    return launch
+
+
+@pytest.fixture
+def nicegui_unit_client():
+    """Give a synchronous component test its own slot; do not rely on script-mode fallback.
+
+    NiceGUI does not create its implicit client if another client is registered.
+    A direct unit test has no request context, so explicitly enter its test client
+    and release it even when a widget assertion fails. No app or browser starts.
+    """
+    from nicegui import Client, ui
+
+    client = Client(ui.page('/_offline_component'))
+    try:
+        with client:
+            yield client
+    finally:
+        client.delete()
 
 
 @pytest.fixture(autouse=True)

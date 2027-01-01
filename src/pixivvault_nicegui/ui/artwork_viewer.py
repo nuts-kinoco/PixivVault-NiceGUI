@@ -1,4 +1,4 @@
-"""原版のタブ内画集ビューアに合わせた、一度だけ構築する表示部品。"""
+"""ウィンドウ全面で表示する、一度だけ構築する画集ビューア。"""
 
 from __future__ import annotations
 
@@ -6,12 +6,13 @@ from collections.abc import Callable
 
 from nicegui import ui
 
-from .management_dialog import dismiss_focus_js
+from .management_dialog import bind_menu_open_focus, dismiss_focus_js, focus_region, install_focus_recovery
+from .display_time import format_local_date_or_time
 
 from ..models import Artwork
 from .card_context_menu import MenuEntry, build_context_menu, open_from_keyboard
 from .artwork_page import (
-    ArtworkPage, PageButton, PageColumn, PageImage, PageLabel, PageLink, PageMenuItem, PageRow, PageTags,
+    ArtworkPage, PageButton, PageColumn, PageImage, PageLabel, PageLink, PageMenuItem, PageRow, PageTags, PageTooltip,
 )
 
 
@@ -26,17 +27,20 @@ class ArtworkViewer:
         *,
         on_previous_work: Callable[[], None] | None = None,
         on_next_work: Callable[[], None] | None = None,
+        on_spread: Callable | None = None,
         test_id: str = "gallery-viewer",
         image_test_id: str = "viewer-image",
         context_hide: bool = True,
     ) -> None:
         self.dialog = self  # GalleryView's existing dialog.open()/close() call sites.
         self.client = ui.context.client
+        install_focus_recovery(self.client)
         self._is_open = False
         self.has_opened = False
         self._zoom_generation = 0
-        with ArtworkPage() as self.page, PageColumn().classes("pv-viewer pv-viewer-overlay hidden").props(
-            "tabindex=-1 role=dialog aria-label=画集ビューア aria-modal=false aria-hidden=true "
+        with ArtworkPage() as self.page, PageColumn().classes("pv-viewer pv-viewer-overlay hidden").style("position:fixed;inset:0").props(
+            "tabindex=-1 role=dialog aria-label=画集ビューア aria-modal=true aria-hidden=true "
+            "data-pv-focus-region "
             f"data-testid={test_id} data-zoom-generation=0 data-zoom-ready=false data-viewer-pending=false"
         ) as self.root:
                 with ui.row().classes("pv-viewer-header w-full items-center"):
@@ -58,22 +62,46 @@ class ArtworkViewer:
                     self.next_work.set_visibility(False)
                     self.next_work.set_enabled(False)
                     ui.space()
-                    self.counter = PageLabel().classes("pv-counter")
+                    with ui.row().classes('items-center gap-1 no-wrap pv-viewer-position'):
+                        self.counter = PageLabel().classes('pv-counter').props('data-testid=viewer-position')
+                        self.work_position = PageLabel().classes('pv-counter pv-viewer-work-position').props('aria-hidden=true')
+                        ui.element('span').classes('sr-only').props(
+                            'role=status aria-live=polite aria-atomic=true data-testid=viewer-position-announcement')
+                    self.spread_button = self.spread_menu = self.binding_right = self.binding_left = None
+                    self.cover_item = self.target_item = None
+                    if on_spread is not None:
+                        self.spread_button = PageButton('見開き', color=None, on_click=lambda: on_spread('viewer_layout')).props(
+                            'flat dense no-caps aria-pressed=false data-testid=viewer-spread').classes('pv-hit28 pv-spread-toggle')
                     self.quality_button = PageButton('原寸を表示', icon='high_quality', color=None).classes('pv-hit28').props(
                         'flat dense no-caps data-testid=viewer-quality-toggle '
                         'aria-label=現在のページを原寸で表示')
+                    self.quality_button.tooltip("高画質（原寸）に切り替え")
                     self.quality_button.set_enabled(False)
                     self.download_button = self._unavailable_action("download", "個別DL", "個別ダウンロード")
                     self.bookmark_button = self._unavailable_action("favorite_border", "ブクマ", "ブックマーク")
                     self.follow_button = self._unavailable_action("person_add", "フォロー", "作者フォロー")
-                    with ui.button(icon='more_vert', color=None).classes('pv-hit28').props('flat round aria-label=作品メニュー'):
-                        with ui.menu():
+                    with ui.button(icon='more_vert', color=None).classes('pv-hit28').props(
+                            'flat round aria-label=作品メニュー data-testid=viewer-work-menu') as work_menu_button:
+                        with bind_menu_open_focus(ui.menu()) as work_menu:
+                            focus_region(work_menu, work_menu_button)
+                            if on_spread is not None:
+                                self.spread_menu = PageMenuItem('見開き', on_click=lambda: on_spread('viewer_layout')).props(
+                                    'role=menuitemcheckbox aria-checked=false data-testid=viewer-spread-menu').classes('pv-spread-menu')
+                                self.binding_right = PageMenuItem('綴じ方向：右綴じ（既定）',
+                                    on_click=lambda: on_spread('viewer_binding', 'right')).props('role=menuitemradio')
+                                self.binding_left = PageMenuItem('綴じ方向：左綴じ',
+                                    on_click=lambda: on_spread('viewer_binding', 'left')).props('role=menuitemradio')
+                                self.cover_item = PageMenuItem('表紙を単独で表示', on_click=lambda: on_spread('viewer_cover')).props(
+                                    'role=menuitemcheckbox')
+                                self.target_item = PageMenuItem('操作対象ページを切替', on_click=lambda: on_spread('target'))
+                                self.target_item.set_visibility(False)
                             self.pixiv_link = PageLink('Pixivで作品を開く…', new_tab=True).classes('p-3 pv-focus-ring').props(
                                 'data-testid=viewer-pixiv-link')
                             self.pixiv_link.props['rel'] = 'noopener noreferrer'
                     self.close_button = ui.button(
                         icon="close", color=None
                     ).classes("pv-hit28").props("flat round aria-label=閉じる data-testid=viewer-close")
+                    self.close_button.tooltip("閉じる（Escでも可）")
                     self.close_button.on("click", on_close,
                                          js_handler=dismiss_focus_js(self.root, hide_immediately=True))
                 with ui.element("div").classes("pv-viewer-stage") as self.stage:
@@ -81,6 +109,8 @@ class ArtworkViewer:
                     self.previous_page = PageButton(
                         icon="chevron_left", on_click=on_previous, color=None
                     ).props("flat round aria-label=前のページ").classes("pv-viewer-page-prev pv-hit28")
+                    with self.previous_page:
+                        self.previous_nav_tip = PageTooltip("前のページ（←）")
                     with ui.element("div").classes("pv-viewer-viewport").props(
                         "data-testid=viewer-zoom-viewport role=region aria-label=作品画像の拡大と移動"
                     ) as self.viewport:
@@ -92,6 +122,8 @@ class ArtworkViewer:
                     self.next_page = PageButton(
                         icon="chevron_right", on_click=on_next, color=None
                     ).props("flat round aria-label=次のページ").classes("pv-viewer-page-next pv-hit28")
+                    with self.next_page:
+                        self.next_nav_tip = PageTooltip("次のページ（→）")
                     with ui.row().classes("pv-viewer-zoom-tools items-center").props(
                         "role=group aria-label=画像の拡大縮小"
                     ) as self.zoom_tools:
@@ -107,7 +139,11 @@ class ArtworkViewer:
                             "pv-viewer-zoom-help")
                         ui.tooltip("ホイール・＋／−で拡大縮小、0でリセット。拡大中はドラッグで移動")
                     self.zoom_tools.props(f"aria-describedby={self.zoom_help.html_id}")
-                    self.image_status = PageLabel().classes("pv-subtitle pv-viewer-status")
+                    with PageColumn().classes('pv-viewer-feedback items-center gap-2'):
+                        self.image_status = PageLabel().classes("pv-subtitle pv-viewer-status")
+                        self.page_recovery = self._recovery_controls('page')
+                    self.spread_status = PageLabel().classes('pv-spread-status pv-subtitle').props('role=status')
+                    self.spread_target = PageLabel().classes('pv-spread-target pv-subtitle').props('role=status')
                     self.retry_button = PageButton(
                         "画像を再読込", on_click=on_retry, color=None
                     ).props("flat").classes("pv-viewer-retry pv-hit28")
@@ -127,9 +163,13 @@ class ArtworkViewer:
                             for _ in range(3):
                                 ui.element('div').classes('pv-detail-skeleton-chip').props(
                                     'data-testid=viewer-detail-skeleton-chip')
+                        self.tags_heading = PageLabel('作品のタグ').classes('pv-subtitle')
                         self.tags = PageTags().classes("gap-1 flex-wrap").props('data-testid=viewer-detail-tags')
+                        self.ai_tags_heading = PageLabel('AI予測').classes('pv-subtitle')
+                        self.ai_tags = PageTags().classes('gap-1 flex-wrap').props('data-testid=viewer-detail-ai-tags')
                         self.numbers = PageLabel().props('data-testid=viewer-detail-numbers')
                         self.detail_status = PageLabel().props('role=status data-testid=viewer-detail-status')
+                        self.detail_recovery = self._recovery_controls('detail')
                 with ui.column().classes("pv-viewer-bottom w-full"):
                     with ui.row().classes("pv-viewer-info w-full items-center"):
                         self.title = PageLabel().classes("pv-view-title")
@@ -151,6 +191,8 @@ class ArtworkViewer:
                     self.action_status = PageLabel().classes('pv-subtitle')
                     self.action_status.set_visibility(False)
         self._detail_tags = ()
+        self._ai_predictions = ()
+        self._visible_ai_tags = ()
         self._details_open = False
         self._detail_numbers = dict(date=None, bookmarks=None, views=None, width=None, height=None, saved=None)
         self._detail_loading = False
@@ -158,25 +200,61 @@ class ArtworkViewer:
         self.set_details_open(False)
         self.set_status("")
 
+    @staticmethod
+    def _recovery_controls(area):
+        with PageRow().classes('items-center justify-center') as row:
+            retry = PageButton('再試行').props(f'outline data-testid=viewer-{area}-retry')
+            own = PageButton('自分のアカウントで開く').props(f'outline data-testid=viewer-{area}-own')
+            link = PageLink('Pixiv の作品ページ', new_tab=True).props(
+                f'rel="noopener noreferrer" data-testid=viewer-{area}-pixiv')
+        row.set_visibility(False)
+        return row, retry, own, link
+
     def bind_transport(self) -> None:
         """Start ordered updates once the controller has wired the initial elements."""
         self.page.bind(
-            self.root, self.counter, self.quality_button, self.download_button,
+            self.root, self.counter, self.work_position, self.quality_button, self.download_button,
             self.bookmark_button, self.follow_button, self.image, self.image_status,
-            self.retry_button, self.previous_page, self.next_page, self.previous_work, self.next_work, self.zoom_out,
+            self.retry_button, self.previous_page, self.next_page, self.previous_nav_tip, self.next_nav_tip,
+            self.previous_work, self.next_work, self.zoom_out,
             self.zoom_in, self.zoom_reset, self.action_status, self.details_panel,
-            self.description_skeleton, self.description, self.tags_skeleton, self.tags,
+            self.description_skeleton, self.description, self.tags_skeleton, self.tags_heading, self.tags,
+            self.ai_tags_heading, self.ai_tags,
             self.numbers, self.detail_status, self.details_button, self.title, self.author,
-            self.pixiv_link, *self.context_items.values(),
+            self.pixiv_link, *self.page_recovery, *self.detail_recovery, *self.context_items.values(),
+            self.spread_status, self.spread_target,
+            *(element for element in (self.spread_button, self.spread_menu, self.binding_right,
+                                      self.binding_left, self.cover_item, self.target_item) if element is not None),
         )
 
+    def set_spread_controls(self, *, enabled, rtl, cover, pair, target, reason) -> None:
+        self.spread_button.props['aria-pressed'] = str(enabled).lower()
+        for item, checked in ((self.spread_menu, enabled), (self.binding_right, rtl),
+                              (self.binding_left, not rtl), (self.cover_item, cover)):
+            item.props['aria-checked'] = str(checked).lower()
+        self.target_item.set_visibility(target is not None)
+        self.spread_status.set_text(reason)
+        self.spread_target.set_text(f'操作対象：ページ {target}' if target is not None else '')
+        self.set_navigation_labels('前の見開き' if pair else '前のページ',
+                                   '次の見開き' if pair else '次のページ')
+
+    def set_navigation_labels(self, previous, following):
+        self.previous_page.props['aria-label'] = previous
+        self.next_page.props['aria-label'] = following
+        self.previous_page.update()
+        self.next_page.update()
+        self.previous_nav_tip.set_text(previous + '（←）')
+        self.next_nav_tip.set_text(following + '（→）')
+
     def _build_context_menu(self, with_hide: bool) -> None:
-        """元 artbook_viewer.py:849-870 の右クリック 4 項目。"""
+        """画集ビューアの右クリックメニュー。"""
         entries = [
             MenuEntry('pixiv', 'Pixivで作品ページを開く…', href='', enabled=False,
                       testid='viewer-context-pixiv'),
-            MenuEntry('author', '作者ページを開く…', href='', enabled=False,
+            MenuEntry('author', '作者ページを開く', enabled=False,
                       testid='viewer-context-author'),
+            MenuEntry('pixiv_author', 'Pixivで作者ページを開く…', href='', enabled=False,
+                      testid='viewer-context-pixiv-author'),
         ]
         if with_hide:
             entries.append(MenuEntry('hide', '出さない',
@@ -186,17 +264,19 @@ class ArtworkViewer:
                                  enabled=False,
                                  testid='viewer-context-folder'))
         self.context_menu, self.context_items = build_context_menu(entries, testid='viewer-context-menu', item_type=PageMenuItem)
+        bind_menu_open_focus(self.context_menu)
         open_from_keyboard(self.root, self.context_menu)
 
     def set_context_target(self, artwork: Artwork, *, hide_ok: bool, folder_ok: bool) -> None:
         """作品を開くたびに、右クリック項目の遷移先と有効・無効を現在の作品へ合わせる。"""
         from ..viewer_metadata import pixiv_url
         for key, url in (('pixiv', pixiv_url(artwork.work_id)),
-                         ('author', pixiv_url(artwork.author_id, author=True) if artwork.author_id else None)):
+                         ('pixiv_author', pixiv_url(artwork.author_id, author=True))):
             item = self.context_items[key]
             if item.props.get('href') != (url or ''):
                 item.props['href'] = url or ''
             item.set_enabled(url is not None)
+        self.context_items['author'].set_enabled(pixiv_url(artwork.author_id, author=True) is not None)
         if 'hide' in self.context_items:
             self.context_items['hide'].set_enabled(bool(hide_ok))
         self.context_items['folder'].set_enabled(bool(folder_ok))
@@ -266,6 +346,13 @@ class ArtworkViewer:
                 const rect = viewport.getBoundingClientRect();
                 const image = currentImage();
                 if (!image || !rect.width || !rect.height) return {x: 0, y: 0};
+                if (image.closest('[data-pv-spread=true]')) {
+                    const images = [...plane.querySelectorAll('img[data-pv-displayed=true]')];
+                    const half = rect.width / 2;
+                    const height = Math.max(...images.map(node => Math.min(rect.height,
+                        half * node.naturalHeight / node.naturalWidth)));
+                    return {x: rect.width * (scale - 1) / 2, y: Math.max(0, (height * scale - rect.height) / 2)};
+                }
                 const fit = Math.min(rect.width / image.naturalWidth, rect.height / image.naturalHeight);
                 return {
                     x: Math.max(0, (image.naturalWidth * fit * scale - rect.width) / 2),
@@ -407,9 +494,47 @@ class ArtworkViewer:
             });
             observer.observe(viewer, {attributes:true, subtree:true,
                 attributeFilter:['data-zoom-generation', 'aria-hidden', 'disabled', 'aria-disabled']});
-            const resize = new ResizeObserver(paint);
+            let hadSpace;
+            let narrow;
+            const resize = new ResizeObserver(() => {
+                if (!viewport.clientWidth) return;
+                const nextNarrow = window.innerWidth < 960;
+                if (narrow !== nextNarrow) {
+                    const toggle = viewer.querySelector('[data-testid=viewer-spread]');
+                    const menu = viewer.querySelector('[data-testid=viewer-work-menu]');
+                    if (nextNarrow && toggle && document.activeElement === toggle) menu?.focus();
+                    viewer.dataset.pvNarrow = String(nextNarrow);
+                    narrow = nextNarrow;
+                }
+                const hasSpace = viewport.clientWidth >= 720;
+                if (hasSpace !== hadSpace) {
+                    hadSpace = hasSpace;
+                    viewer.dispatchEvent(new CustomEvent('pv-spread-resize', {detail:hasSpace}));
+                }
+                paint();
+            });
             resize.observe(viewport);
-            viewport.__pvZoomController = {reset, dispose() { observer.disconnect(); resize.disconnect(); }};
+            const position = viewer.querySelector('[data-testid=viewer-position]');
+            const announcement = viewer.querySelector('[data-testid=viewer-position-announcement]');
+            let announceTimer;
+            const announce = () => {
+                clearTimeout(announceTimer);
+                if (viewer.getAttribute('aria-hidden') === 'true') {
+                    announcement.textContent = '';
+                    return;
+                }
+                announceTimer = setTimeout(() => {
+                    const value = position.getAttribute('aria-label') || '';
+                    if (announcement.textContent !== value) announcement.textContent = value;
+                }, 180);
+            };
+            const positionObserver = new MutationObserver(announce);
+            positionObserver.observe(position, {attributes:true, attributeFilter:['aria-label']});
+            positionObserver.observe(viewer, {attributes:true, attributeFilter:['aria-hidden']});
+            viewport.__pvZoomController = {reset, dispose() {
+                observer.disconnect(); resize.disconnect(); positionObserver.disconnect(); clearTimeout(announceTimer);
+            }};
+            announce();
             reset();
         })();
         """.replace("__ROOT_ID__", self.root.html_id)
@@ -431,7 +556,7 @@ class ArtworkViewer:
             delete node.dataset.pvAutoRevealed;
             const generation = (node.__pvFocusGeneration || 0) + 1;
             node.__pvFocusGeneration = generation;
-            node.pvFocusOrigin = document.activeElement;
+            node.pvFocusOrigin ??= document.activeElement;
             requestAnimationFrame(() => {{
                 if (node.__pvFocusGeneration === generation && node.isConnected &&
                     node.getClientRects().length &&
@@ -461,7 +586,7 @@ class ArtworkViewer:
                 const previous = node.pvFocusOrigin;
                 node.pvFocusOrigin = null;
                 const atViewport = window.pvFocus.viewportVersion();
-                if ({str(restore_focus and was_open).lower()}) requestAnimationFrame(() => {{
+                if ({str(restore_focus and (was_open or pending)).lower()}) requestAnimationFrame(() => {{
                     if (node.__pvFocusGeneration === generation &&
                         node.getAttribute('aria-hidden') === 'true' && previous)
                         window.pvFocus.restore({{origin: previous, excluded: node, replaceFallback: node, atViewport}});
@@ -480,9 +605,12 @@ class ArtworkViewer:
                 const opener = {lookup};
                 const fallback = document.getElementById('{target.html_id}');
                 if (viewer.isConnected && viewer.__pvFocusGeneration === generation &&
-                    viewer.getAttribute('aria-hidden') === 'true')
+                    viewer.getAttribute('aria-hidden') === 'true') {{
                     window.pvFocus.restore({{origin: opener, excluded: viewer, alternatives: [fallback],
                                             replaceFallback: viewer, atViewport}});
+                    if (fallback?.hasAttribute('data-pv-return-probe') && document.activeElement !== fallback)
+                        fallback.dispatchEvent(new Event('pv-return-missed'));
+                }}
             }});
         }})()""")
 
@@ -495,6 +623,7 @@ class ArtworkViewer:
         self.author.props['title'] = artwork.author
         self.author.props['aria-label'] = f'作者を開く：{artwork.author}…'
         self.description.set_text(artwork.description)
+        self.set_ai_predictions(())
         self.set_detail_values(artwork.description,artwork.tags,artwork.create_date,artwork.bookmark_count)
         # A new work/page starts with its own allocation. Once a lazy read starts,
         # retain that bounded viewport through success, empty data, and failure.
@@ -504,9 +633,9 @@ class ArtworkViewer:
         self.pixiv_link.set_visibility(url is not None)
         if self.pixiv_link.props.get('href') != (url or ''):
             self.pixiv_link.props['href'] = url or ''
-        self.counter.set_text(f"{page_no + 1}/{artwork.page_count}")
-        self.counter._props["aria-label"] = f"ページ {page_no + 1} / {artwork.page_count}"
-        self.counter.update()
+        self.set_page_position((page_no,), artwork.page_count)
+        self.previous_page.set_visibility(artwork.page_count > 1)
+        self.next_page.set_visibility(artwork.page_count > 1)
         self.previous_page.set_enabled(page_no > 0)
         self.next_page.set_enabled(page_no + 1 < artwork.page_count)
 
@@ -516,11 +645,21 @@ class ArtworkViewer:
         self.previous_work.set_enabled(visible and has_previous)
         self.next_work.set_enabled(visible and has_next)
 
+    def set_page_position(self, pages, count, work_position=None):
+        span = str(pages[0] + 1) if len(pages) == 1 else f'{pages[0] + 1}–{pages[-1] + 1}'
+        work = f'· 作品 {work_position[0]} / {work_position[1]}' if work_position else ''
+        label = f'ページ {span} / {count}'
+        if work:
+            label += ' ' + work
+        self.counter.set_text(f'ページ {span} / {count}' if len(pages) > 1 else f'{span}/{count}')
+        self.counter.props.update({'aria-label': label, 'title': label})
+        self.work_position.set_text(work)
+
     def _render_detail_numbers(self) -> None:
         info = self._detail_numbers
         def known(value): return str(value) if value is not None else '不明'
         resolution = f"{info['width']} × {info['height']}" if info['width'] is not None and info['height'] is not None else '不明'
-        text = f"投稿日 {known(info['date'] or None)} · ブクマ {known(info['bookmarks'])} · 閲覧 {known(info['views'])} · 解像度 {resolution}"
+        text = f"投稿日 {format_local_date_or_time(info['date'])} · ブクマ {known(info['bookmarks'])} · 閲覧 {known(info['views'])} · 解像度 {resolution}"
         if info['saved'] is True:
             text += ' · 保存済み'
         elif info['saved'] is False:
@@ -531,12 +670,17 @@ class ArtworkViewer:
         self._detail_numbers['saved'] = saved
         self._render_detail_numbers()
 
+    def set_detail_resolution(self, width, height):
+        self._detail_numbers.update(width=width, height=height)
+        self._render_detail_numbers()
+
     def set_detail_values(self, description, tags, date=None, bookmarks=None, views=None, width=None, height=None, saved=None):
         self.description.set_text(description)
         tags = tuple(tags)
         if tags != self._detail_tags:
             self._detail_tags = tags
             self.tags.props['tags'] = list(tags)
+        self._apply_ai_predictions()
         self._detail_numbers.update(
             date=date, bookmarks=bookmarks, views=views, width=width, height=height,
             saved=self._detail_numbers['saved'] if saved is None else saved,
@@ -552,13 +696,34 @@ class ArtworkViewer:
             self.details_panel.classes(add='pv-viewer-details-reserved')
         self._sync_detail_visibility()
 
+    def set_ai_predictions(self, predictions):
+        self._ai_predictions = tuple(predictions)
+        self._apply_ai_predictions()
+
+    def _apply_ai_predictions(self):
+        from ..library_filters import normalize_tag
+        original = {normalize_tag(tag) for tag in self._detail_tags}
+        names = []
+        seen = set(original)
+        for name, _confidence in self._ai_predictions:
+            normalized = normalize_tag(name)
+            if normalized and normalized not in seen:
+                names.append(name)
+                seen.add(normalized)
+        self._visible_ai_tags = tuple(names)
+        self.ai_tags.props['tags'] = names
+        self._sync_detail_visibility()
+
     def _sync_detail_visibility(self) -> None:
         loading = self._details_open and self._detail_loading
         content = self._details_open and not self._detail_loading
         self.description_skeleton.set_visibility(loading)
         self.tags_skeleton.set_visibility(loading)
         self.description.set_visibility(content)
+        self.tags_heading.set_visibility(content)
         self.tags.set_visibility(content)
+        self.ai_tags_heading.set_visibility(content and bool(self._visible_ai_tags))
+        self.ai_tags.set_visibility(content and bool(self._visible_ai_tags))
 
     def set_details_open(self, opened: bool) -> None:
         self._details_open = bool(opened)

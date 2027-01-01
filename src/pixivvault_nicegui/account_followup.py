@@ -10,8 +10,8 @@ trigger_auto_sync / run_auto_sync_thread (6187-6209):
   24 hours have passed since the last sync (the sync timestamp is stored with
   the account's following data; an absent date means "sync").
 
-Every request goes through a reader that the binding builds on the same
-stop-gated path as the header authentication check, so the stop fence applies
+Ordinary Native startup uses the exact reader proven by the header. Other
+entry paths keep their separate stop-gated reader, so the stop fence applies
 exactly as for the manual "取得・更新". A bare binding has no such path and sends
 nothing. Cookie values are never read here.
 """
@@ -117,9 +117,12 @@ class AccountFollowup:
 
     # -- entry point ---------------------------------------------------------
 
-    async def after_confirmed(self, account, *, sync=True, reader_ready=False):
+    def _can_auto_sync(self):
+        return not getattr(self.binding, 'automatic_requests_deferred', False) and self.auto_sync_enabled()
+
+    async def after_confirmed(self, account, *, sync=True, reader_ready=False, startup_pin=None):
         """Called with the verified account ID after a startup/saved/received check."""
-        if self.binding._closed:
+        if self.binding._closed or getattr(self.binding, 'automatic_requests_deferred', False):
             return
         store = self._store()
         if store is None:
@@ -151,17 +154,17 @@ class AccountFollowup:
                 snapshot = await asyncio.to_thread(store.snapshot, account)
             except Exception:
                 return
-            if not self.binding._closed and self.auto_sync_enabled() and sync_is_due(snapshot.last_synced_at):
+            if not self.binding._closed and self._can_auto_sync() and sync_is_due(snapshot.last_synced_at):
                 from .shared_events import emit_shared
                 emit_shared(getattr(self, '_shared_event_services', None), '起動時フォローリスト自動同期を開始します...', level='info')
-                await self._sync(account, store, automatic=True)
+                await self._sync(account, store, automatic=True, startup_pin=startup_pin)
         finally:
             self._running = False
         await self._signal_following_ready(account, store)
 
     async def _signal_following_ready(self, account, store):
         callback = self.on_following_ready
-        if callback is None or self.binding._closed:
+        if callback is None or self.binding._closed or getattr(self.binding, 'automatic_requests_deferred', False):
             return
         if await asyncio.to_thread(callback, account, store):
             self.on_following_ready = None
@@ -231,16 +234,20 @@ class AccountFollowup:
         except Exception:
             pass
 
-    async def _sync(self, account, store, failed_notice=NOTICE_SYNC_FAILED, first_reader=None, *, automatic=False):
+    async def _sync(self, account, store, failed_notice=NOTICE_SYNC_FAILED, first_reader=None, *,
+                    automatic=False, startup_pin=None):
         """``_running`` is already set by the caller; always cleared here."""
         from .managed_network_stop_gate import ManagedNetworkGateBusy
         try:
             for attempt in range(self.busy_retries + 1):
-                if automatic and not self.auto_sync_enabled():
+                if automatic and not self._can_auto_sync():
                     return
                 try:
                     reader, first_reader = first_reader, None
-                    count = await self._attempt(account, store, reader, automatic=automatic)
+                    if startup_pin is None:
+                        count = await self._attempt(account, store, reader, automatic=automatic)
+                    else:
+                        count = await self._attempt_startup(account, store, startup_pin)
                 except (ManagedNetworkGateBusy, FollowingSyncError) as error:
                     transient = (isinstance(error, ManagedNetworkGateBusy)
                                  or type(error) is FollowingSyncError)
@@ -270,6 +277,30 @@ class AccountFollowup:
         finally:
             self._running = False
 
+    async def _attempt_startup(self, account, store, pin):
+        from .pixiv_read_client import _reuse_list_identity
+        from .request_policy import request_scope
+
+        owner, _proof = pin
+        services, reader = owner[:2]
+
+        def cancelled():
+            return self.binding._closed or not self._can_auto_sync()
+
+        def checkpoint():
+            if cancelled():
+                raise FollowingSyncCancelled()
+
+        def run():
+            # The services map owns the primary reader, not this sync.
+            with (request_scope(checkpoint=checkpoint, allow_retry=False),
+                  _reuse_list_identity(reader, services, account, 'following',
+                                       startup_pin=pin, following_store=store) as lease):
+                return store.sync(_PinnedReader(reader, account), cancelled=cancelled,
+                                  timeout=120, _verify_list_owner=lease.verify_selection)
+
+        return len((await asyncio.to_thread(run)).following)
+
     async def _attempt(self, account, store, reader=None, *, automatic=False):
         """One gated run; the saved list changes only when the whole fetch succeeded."""
         cookie = self.binding._configured_cookie()
@@ -280,14 +311,25 @@ class AccountFollowup:
         key = Event()
         try:
             if reader is None:
-                reader = await asyncio.to_thread(self._open_reader, cookie)
+                from .request_policy import request_scope
+
+                def check_current():
+                    if self.binding._closed or (automatic and not self._can_auto_sync()):
+                        raise FollowingSyncCancelled()
+
+                def open_reader():
+                    with request_scope(checkpoint=check_current, wait_for_local_read_gate=True):
+                        check_current()
+                        return self._open_reader(cookie)
+
+                reader = await asyncio.to_thread(open_reader)
             if reader is None:
                 return None  # no stop-gated path here: no request is made
             with self.binding._reader_lock:
                 self.binding._requests[key] = reader
             result = await asyncio.to_thread(
                 store.sync, _PinnedReader(reader, account),
-                cancelled=lambda: self.binding._closed or (automatic and not self.auto_sync_enabled()),
+                cancelled=lambda: self.binding._closed or (automatic and not self._can_auto_sync()),
                 timeout=120)
             return len(result.following)
         finally:
@@ -310,17 +352,17 @@ class AccountFollowup:
         if scope is None:
             return None
         from .managed_network_stop_profile_scope import _require_native_stop_owner
-        from .request_policy import request_gate_preflight
+        from .request_policy import check_read_gate, request_gate_preflight
 
         shared = binding.shared_network_stop_scope
         with request_gate_preflight(binding.auth_retry_policy, (scope.gate, shared.gate if shared else None),
                                     checks_selection=binding.auth_shared_stop_required):
             _require_native_stop_owner(scope.root, scope.profile_identity)
-            scope.require_allowed()
+            check_read_gate(scope.require_allowed)
             if binding.auth_shared_stop_required:
                 if shared is None:
                     return None
-                shared.require_allowed()
+                check_read_gate(shared.require_allowed)
                 from .managed_network_stop_shared_transport import create_shared_profile_reader
                 reader = create_shared_profile_reader(
                     scope, cookie_file, shared.gate, shared_owner_check=shared._check_owner)

@@ -8,6 +8,8 @@ the history never guesses a missing image or fetches anything from Pixiv.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from heapq import nlargest
 from pathlib import Path
 import re
 from zipfile import BadZipFile, ZipFile
@@ -18,6 +20,77 @@ from .local_media_adapter import ReadonlyLocalMediaCatalog
 
 _AUTHOR_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _STILL_TYPES = frozenset({"illust", "manga", "illustration"})
+HISTORY_LIMIT = 60
+
+
+def backup_time(value: str) -> datetime:
+    # Flet writes datetime.now().isoformat() in local time. Both managed
+    # receipts and viewer publications carry an explicit UTC offset.
+    try:
+        return datetime.fromisoformat(value).astimezone(timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _latest_by_author(entries):
+    latest = {}
+    for aid, saved_at, item in entries:
+        stamp = backup_time(saved_at)
+        if aid not in latest or stamp > latest[aid][0]:
+            latest[aid] = stamp, item
+    ids = nlargest(HISTORY_LIMIT, latest, key=lambda aid: (latest[aid][0], aid))
+    return tuple(latest[aid][1] for aid in ids)
+
+
+def recent_rows(*sources):
+    """Each source need only contribute its newest 60 distinct authors."""
+    return _latest_by_author((row['author_id'], row['saved_at'], row)
+                             for rows in sources for row in rows)
+
+
+def recent_managed_works(snapshot):
+    # Use the managed snapshot before composition. A shared work ID can have
+    # a different (even newer) last_backup in the old DB.
+    return _latest_by_author((work.author_id, work.last_backup, work)
+                             for work in snapshot.works if work.last_backup is not None)
+
+
+def managed_backup_rows(works, images):
+    """Use the first visible page in the already verified local catalog."""
+    rows, errors = [], []
+    for work in works:
+        try:
+            thumbnail = images.url(work.work_id, 0, 'thumb')
+        except (OSError, ValueError, RuntimeError):
+            errors.append('unavailable-managed-image')
+            continue
+        rows.append(dict(author_id=work.author_id, author_name=work.display_author_name,
+                         work_id=work.work_id, title=work.artwork.title,
+                         saved_at=work.last_backup, thumbnail=thumbnail,
+                         catalog_token=images.token))
+    return tuple(rows), tuple(errors)
+
+
+def merge_legacy_rows(rows, snapshot, legacy, images):
+    """Rank before skipping missing old images, as in Flet's LIMIT 60."""
+    saved = {row['author_id']: row for row in rows}
+    available = {row.author_id: row for row in legacy}
+    candidates = recent_rows(rows, (
+        dict(author_id=author.author_id, saved_at=author.last_backup)
+        for author in snapshot.authors))
+    result = []
+    for candidate in candidates:
+        aid = candidate['author_id']
+        if candidate is saved.get(aid):
+            result.append(candidate)
+        elif aid in available:
+            row = available[aid]
+            result.append(dict(candidate, author_name=row.author_name, thumbnail=row.thumbnail,
+                               work_id=row.work_id, legacy=row, images=images))
+        elif aid in saved:
+            # The old save is newer, but only the managed copy has an image.
+            result.append(dict(saved[aid], saved_at=candidate['saved_at']))
+    return tuple(result), len(candidates) - len(result)
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,11 +149,11 @@ def _display_name(snapshot: LibrarySnapshot, author_id: str, source: Path,
 
 
 def _recent_authors(snapshot: LibrarySnapshot):
-    return sorted(
+    return nlargest(
+        HISTORY_LIMIT,
         (author for author in snapshot.authors if author.last_backup is not None),
-        key=lambda author: (author.last_backup or "", author.author_id),
-        reverse=True,
-    )[:60]
+        key=lambda author: (backup_time(author.last_backup), author.author_id),
+    )
 
 
 def backup_history_snapshot(snapshot: LibrarySnapshot) -> LibrarySnapshot:

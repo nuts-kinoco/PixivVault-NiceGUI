@@ -103,6 +103,50 @@ def _release_owner_lock(descriptor: int) -> None:
         fcntl.flock(descriptor, fcntl.LOCK_UN)
 
 
+# A current in-process lock is already validated under exclusive ownership.
+# Keep only file identity while held. Do not read a mandatory-locked byte as data.
+_HELD_GUARDS = set()
+_GUARD_STATE = Lock()
+
+def portable_guard_value(path):
+    path = native_io_path(Path(path))
+    _safe_path(path, file=True)
+    info = path.stat()
+    if (path.name != _OWNER or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or info.st_size != 1 or _read_bounded(path.parent / MARKER,4096) != _MARKER_BYTES):
+        raise UgoiraStorageError()
+    key = (info.st_dev,info.st_ino)
+    with _GUARD_STATE:
+        if key in _HELD_GUARDS:
+            return b'0'
+    # Never reserve the writer's byte during collection. An unlocked
+    # corrupt guard still fails; a real Windows byte-range lock can be
+    # identified separately from general access denial, read or disk errors.
+    with path.open('rb', buffering=0) as stream:
+        opened=os.fstat(stream.fileno())
+        if (opened.st_dev,opened.st_ino,opened.st_nlink,opened.st_size) != (*key,1,1):
+            raise UgoiraStorageError()
+        if not _portable_guard_is_valid(stream):
+            raise UgoiraStorageError()
+    return b'0'
+
+
+def _portable_guard_is_valid(stream):
+    if os.name!='nt':
+        return stream.read(2)==b'0'
+    import ctypes, msvcrt
+    from ctypes import wintypes as T
+    read=ctypes.WinDLL('kernel32',use_last_error=True).ReadFile
+    read.argtypes=[T.HANDLE,T.LPVOID,T.DWORD,ctypes.POINTER(T.DWORD),T.LPVOID]
+    read.restype=T.BOOL
+    buf=ctypes.create_string_buffer(2);count=T.DWORD()
+    if read(msvcrt.get_osfhandle(stream.fileno()),buf,2,ctypes.byref(count),None):
+        return count.value==1 and buf.raw[:1]==b'0'
+    code=ctypes.get_last_error()
+    if code==33: # ERROR_LOCK_VIOLATION; checked owner marker, file identity and length.
+        return True
+    raise ctypes.WinError(code)
+
 @contextmanager
 def _owner_lock(root: Path, *, create: bool = True):
     """One exclusive OS lock for writes and reconciliation across instances.
@@ -140,7 +184,14 @@ def _owner_lock(root: Path, *, create: bool = True):
         os.lseek(descriptor, 0, os.SEEK_SET)
         if os.fstat(descriptor).st_size != 1 or os.read(descriptor, 2) != b'0':
             raise UgoiraStorageError()
-        yield
+        key=(info.st_dev,info.st_ino)
+        with _GUARD_STATE:
+            _HELD_GUARDS.add(key)
+        try:
+            yield
+        finally:
+            with _GUARD_STATE:
+                _HELD_GUARDS.discard(key)
     finally:
         try:
             if locked:

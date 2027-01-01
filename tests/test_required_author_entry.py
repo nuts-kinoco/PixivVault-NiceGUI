@@ -11,13 +11,14 @@ from pixivvault_nicegui.recommendation_state import RecommendationController, Re
 from pixivvault_nicegui.ui.author_browse_view import AuthorBrowseView
 from pixivvault_nicegui.ui.recommend_view import RecommendView
 from test_ranking_ui import Pin
+from test_x_ctx_recommend_20261118 import click, ctx_items
 from dataclasses import replace
 
 
 def setup():
     calls, accepted = [], []
     class Reader:
-        def require_identity(self):self._verified_identity = '7'; return self._verified_identity
+        def require_identity(self):return '7'
         def get_user_works(self, aid, **kw):
             calls.append(('read', aid))
             return [dict(id='11', user_id=aid, title='Generated', user_name='Author')]
@@ -48,15 +49,15 @@ async def test_recommend_context_author_entry_opens_without_enqueue_and_guards_o
         with client:
             view=RecommendView(s);view.active=True
             await view.refresh()
-            buttons=[n for n in view.body.descendants() if n.props.get('data-testid')=='recommend-author-superlike-11']
+            buttons = [entry for entry in ctx_items(view, 'superlike', '11')
+                       if entry.props.get('data-testid') == 'recommend-author-superlike-11']
             assert len(buttons)==1
-            generation=view._render_generation
-            await view.open_author_page('11',generation=generation)
+            await click(buttons[0])
             assert view._author_browser.visible and view._author_browser.author_id=='91'
             assert not accepted
             view._author_browser.hide();view.render()
             before=list(calls)
-            await view.open_author_page('11',generation=generation)
+            await click(buttons[0])
             assert calls==before and not view._author_browser.visible
             view.close()
     finally:client.delete();s.close()
@@ -87,13 +88,12 @@ async def test_gallery_context_opens_author_and_rejects_hidden_card():
     try:
         with client:
             view=GalleryView(s)
-            buttons=view.cards[art.work_id].data['menu']
-            assert [button['testid'] for button in buttons] == ['gallery-author-open']
-            event = dict(work_id=art.work_id, action='author', epoch=view.grid.render_epoch)
-            await view.dispatch_card_event(event)
+            buttons=[entry for entry in view.cards[art.work_id].data['menu'] if entry['testid']=='gallery-author-open' and entry['enabled']]
+            assert len(buttons)==1
+            await view.open_card_author(art,view.state)
             assert view._author_browser.author_id=='91'
             view._author_browser.hide();view.search('no matching generated title')
-            before=list(calls);await view.dispatch_card_event(event)
+            before=list(calls);await view.open_card_author(art,view.state)
             assert calls==before and not view._author_browser.visible
             view.close()
     finally:client.delete();s.close()
@@ -110,7 +110,7 @@ async def test_bookmark_author_context_uses_only_current_visible_card():
             state=BookmarkState(local=(),cached_remote=(art,))
             view=BookmarkView(state,on_author=lambda item:opened.append(item))
             view.render()
-            assert any(item['testid'] == 'bookmark-author-open' for item in view.cards[art.work_id]['menu'])
+            assert any(entry['testid']=='bookmark-author-open' and entry['enabled'] for entry in view.cards[art.work_id]['menu'])
             token=view._session
             assert await view.open_author(art.work_id,token)
             assert opened==[art]
@@ -151,38 +151,3 @@ async def test_author_overlay_close_during_preview_does_not_enqueue():
             view.close();release.set()
             assert not await task and not accepted
     finally:release.set();client.delete();s.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('entry', ['viewer', 'recommendation'])
-async def test_author_entry_can_browse_borrowed_without_an_own_reader(entry, monkeypatch):
-    from pixivvault_nicegui.ui.gallery import GalleryView
-    from test_p3_viewer_author import AuthorPremium
-
-    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
-    s, calls, accepted = setup()
-    s.live_client.close()
-    s.live_client = None
-    vault = s.external_vault = AuthorPremium()
-    art = replace(s.artworks[0], author_id='91')
-    s.artworks = (art,)
-    client = Client(ui.page(f'/_borrowed_author_entry_{entry}'))
-    try:
-        with client:
-            if entry == 'viewer':
-                view = GalleryView(s)
-                assert view.cards[art.work_id].data['menu'][0]['enabled']
-                await view.dispatch_card_event(dict(work_id=art.work_id, action='author',
-                                                    epoch=view.grid.render_epoch))
-            else:
-                view = RecommendView(s)
-                view.active = True
-                await view.refresh()
-                await view.open_author_page('11', generation=view._render_generation)
-            assert tuple(view._author_browser.gallery.cards) == ('101',)
-            assert vault.calls == [('91', 0, None, True)] and calls == accepted == []
-            view.close()
-    finally:
-        s.external_vault = None
-        client.delete()
-        s.close()

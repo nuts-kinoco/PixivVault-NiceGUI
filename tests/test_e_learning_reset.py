@@ -149,6 +149,9 @@ async def test_reset_dialog_text_gate_and_execution(tmp_path, monkeypatch):
             assert not v.active
             assert r.item_label.text == '学習状況のリセット'
             assert r.button.text == '学習状況をリセット'
+            assert 'pv-warning-action' in r.button.classes and r.button.props.get('outline')
+            assert 'pv-btn-danger' in r.execute_button.classes
+            assert r.execute_button.props.get('color') is None
             await r.refresh()
             assert r.desc.text == 'まだ判定がありません。'
             assert not r.button.enabled

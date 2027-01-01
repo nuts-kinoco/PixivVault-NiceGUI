@@ -261,6 +261,9 @@ async def test_sort_menu_has_the_five_original_choices_and_each_one_orders_the_t
                     'last_downloaded': ['12', '11', '13'], 'favorite': ['12', '11', '13']}
         for key, order in expected.items():
             assert view.set_sort(key)
+            if key == 'work_count':
+                assert list(view._rows) == order[::-1]
+                view.set_sort_dir(False)
             assert [a['user_id'] for a in view.shown_authors()] == order, key
             assert list(view._rows) == order, key
             assert view.sort_label.text == U.SORT_LABELS[key]
@@ -633,7 +636,9 @@ async def test_an_author_that_could_not_be_listed_is_shown_as_failed_not_done(tm
         view.tick()
         status = {c.props['data-user-id']: c.props['data-status'] for c in by_testid(client)['unified-chip']}
         assert status == {'41': 'done', '42': 'failed'}
-        assert [e.text for e in client.elements.values() if getattr(e, 'text', None) in ('完了', '失敗')] == ['完了', '失敗']
+        assert view._chips['41']['status'].text == '完了'
+        assert view._chips['42']['status'].text == '取得失敗（通信・認証などを確認）'
+        assert view.band_status.text == '取得できなかった作者が 1 人います。'
         assert '取得に失敗した作者 1 人' in view.band_summary.text
         await view.reload(force_counts=True)
         stamped = {a['user_id']: a['last_downloaded'] for a in view.authors}

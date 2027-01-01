@@ -294,8 +294,10 @@ class RunProgress:
         self.counts = {}
         self.kind = "authors"        # "bookmarks": 行は公開(1)/非公開(2)。件数は作品単位
         self.work_title = ""
+        self.work_position = 0
         self.finished_authors = set()
         self.failed_authors = set()      # 一覧取得などで失敗した作者（元と同じく先へ進むが、「完了」とは言わない）
+        self.author_errors = {}
         self.elapsed = 0.0
 
     @property
@@ -309,6 +311,7 @@ class RunProgress:
         elif name == "author_start":
             self.current = str(event["author_id"])
             self.work_idx = self.work_total = 0
+            self.work_position = 0
             self.work_title = ""
             if self.state == "paused":
                 self.state, self.pause_reason = "running", ""
@@ -317,16 +320,21 @@ class RunProgress:
             self.work_total = sum(int(c.get(k, 0)) for k in ("n_new", "n_updated", "n_restored", "n_missing"))
         elif name == "work_info":
             self.work_title = str(event.get("title") or "")
+            self.work_position = int(event.get("position", 0))
+            if self.kind == "authors" and event.get("queued"):
+                self.work_total = int(event["queued"])
         elif name == "work_progress":
             self.work_idx = int(event.get("done", 0)) + 1
             self.work_total = max(self.work_total, int(event.get("queued", 0)))
-            if event.get("title"):
-                self.work_title = str(event["title"])
+            self.work_position = int(event.get("position", 0))
+            if "title" in event:
+                self.work_title = str(event["title"] or "")
         elif name in ("author_done", "author_failed"):
             self.done += 1
             self.finished_authors.add(str(event["author_id"]))
             if name == "author_failed":
                 self.failed_authors.add(str(event["author_id"]))
+                self.author_errors[str(event["author_id"])] = event.get("error_code", "")
             self.current = None
         elif name == "run_paused":
             self.state, self.pause_reason = "paused", str(event.get("reason", ""))
@@ -356,14 +364,17 @@ def end_message(outcome, error_code=""):
     if outcome == "failed" and error_code == "author_account_mismatch":
         return "確認したアカウントが異なるため、作者の取得を中止しました。ログイン中のアカウントを確認してください。"
     if outcome == "failed" and error_code:
-        return f"失敗しました: {error_code}"
+        from .job_failure import job_failure_text
+        return job_failure_text(error_code) or '保存に失敗しました。実行結果と保存先を確認し、もう一度実行してください。'
     return END_MESSAGES.get(outcome, "")
 
 
 PAUSE_TEXT = {
+    "process_rate_stopped": "アクセス制限（HTTP 429）で一時停止しました。アプリの再起動後に手動で再開してください。",
     "": "一時停止しています。",
     "user": "一時停止しています。",
-    "network_stopped": "通信が止まっているため、一時停止しています。復旧後に「再開」を押してください。",
+    "network_stopped": "通信が停止しているため、一括取得を一時停止しています。「取得停止の確認・回復」が使える場合は、状態を確認してください。",
+    "network_gate_busy": "別の処理が通信記録を使用中のため、一時停止しています。少し待ってから「再開」を押してください。",
     "network_gate_unavailable": "通信の安全確認ができないため、一時停止しています。",
 }
 
@@ -372,6 +383,8 @@ def status_text(state, *, pause_reason="", index=0, total=0, outcome_code=""):
     """進捗帯の見出し 1 行。停止は元の文言（UD:1070）を維持し、終わったら「停止しました。」。"""
     if state == "idle":
         return "待機中"
+    if state == "unconfirmed":
+        return "ダウンロードの結果を確認できていません。"
     if state == "running":
         return f"{index} / {total} 人目…" if total else "実行中…"
     if state == "paused":

@@ -16,10 +16,19 @@ from nicegui import ui
 from .view_lifetime import register_view_cleanup
 from ..pixiv_actions import ActionBusy, ActionError, ActionNeedsReconciliation
 from ..pixiv_write_client import WriteIntent
-from .pixiv_action_request import PixivActionRequest, pixiv_action_failure_message, pixiv_action_services
+from .pixiv_action_request import PixivActionRequest, observed_state_message, pixiv_action_failure_message, pixiv_action_services
 
 _HUBS = WeakKeyDictionary()
 _UNKNOWN = object()
+_RESULT_LABELS = {'bookmark': 'ブクマ結果を確認', 'follow': 'フォロー結果を確認'}
+_ACTION_TIPS = {
+    'bookmark_add': '表示中の作品をPixivでブックマークします',
+    'bookmark_delete': '表示中の作品のブックマークを解除します',
+    'follow': '表示中の作者をPixivでフォローします',
+    'unfollow': '表示中の作者のフォローを解除します',
+    'observe_bookmark': 'Pixivで現在の状態を確認し、未登録ならブックマークします',
+    'observe_follow': 'Pixivで現在の状態を確認し、未フォローならフォローします',
+}
 
 
 def _id(value):
@@ -164,6 +173,9 @@ def refresh_client_pixiv_actions(services, client=None):
 
 class PixivActionButtons:
     """Reusable viewer/card controls borrowing one app-wide coordinator."""
+    bookmark_add_icon = 'favorite_border'
+    bookmark_remove_icon = 'favorite'
+
     def __init__(self, services, *, bookmark_button=None, follow_button=None,
                  notice=None, prefix='pixiv-action'):
         services = pixiv_action_services(services)
@@ -172,7 +184,7 @@ class PixivActionButtons:
         self.actions = getattr(services, 'pixiv_actions', None)
         self.hub = _client_hub(services, self.client)
         self.bookmark = bookmark_button if bookmark_button is not None else ui.button(
-            'ブクマ', icon='favorite_border', color=None).props('flat dense no-caps')
+            'ブクマ', icon=self.bookmark_add_icon, color=None).props('flat dense no-caps')
         self.follow = follow_button if follow_button is not None else ui.button(
             'フォロー', icon='person_add', color=None).props('flat dense no-caps')
         self.notice = notice if notice is not None else ui.label().classes('pv-subtitle')
@@ -323,7 +335,7 @@ class PixivActionButtons:
                         if (outcome is not None and outcome.intent.account_id == account
                                 and outcome.intent.target_id == target_id):
                             prior = outcome.intent
-                        label = 'ブクマ結果を確認' if kind == 'bookmark' else 'フォロー結果を確認'
+                        label = _RESULT_LABELS[kind]
                         action = 'reconcile'
                     elif self._confirm_unknown and observed is None:
                         action = 'observe_bookmark' if kind == 'bookmark' else 'observe_follow'
@@ -379,7 +391,7 @@ class PixivActionButtons:
             if button.text != label:
                 button.set_text(label)
             if kind == 'bookmark':
-                icon = 'favorite' if observed is True else 'favorite_border'
+                icon = self.bookmark_remove_icon if observed is True else self.bookmark_add_icon
                 if button.props.get('icon') != icon:
                     button.props(f'icon={icon}')
             if button.enabled != enabled:
@@ -395,8 +407,11 @@ class PixivActionButtons:
                 if 'title' in button.props:
                     button.props.pop('title', None)
                     changed = True
-                tip_text = ('表示中の作品をPixivでブックマークします' if kind == 'bookmark'
-                            else '表示中の作者をPixivでフォローします')
+                if selection.action == 'reconcile':
+                    operation = 'ブックマーク' if kind == 'bookmark' else 'フォロー'
+                    tip_text = f'再送せずにPixivで{operation}結果を確認します'
+                else:
+                    tip_text = _ACTION_TIPS[selection.action]
             else:
                 if button.props.get('data-disabled-reason') != disabled_reason:
                     button.props['data-disabled-reason'] = disabled_reason
@@ -469,26 +484,30 @@ class PixivActionButtons:
                 messages = {
                     'confirmed': 'Pixivへの変更を確認しました。',
                     'already': 'Pixivでは既にこの状態でした。',
-                    'observed': 'Pixivの現在の状態を確認しました。',
-                    'indeterminate': '送信結果を確認できません。結果を確認してから次の操作を行ってください。',
+                    'observed': observed_state_message(kind, outcome),
+                    'indeterminate': '送信結果を確認できません。',
                     'rejected': '変更できませんでした。状態や接続を確認してから再操作できます。',
                     'cancelled': '送信前に操作を取り消しました。',
                 }
                 message = messages.get(outcome.status, '結果を確認できませんでした。')
+                if (kind == 'follow' and outcome.status in ('confirmed', 'already')
+                        and type(getattr(outcome, 'remote_state', None)) is bool):
+                    message += ' ' + observed_state_message(kind, outcome)
                 if (outcome.status == 'indeterminate' and kind == 'follow'
                         and type(outcome.remote_state) is bool):
                     current = 'フォロー中' if outcome.remote_state else '未フォロー'
-                    message = (f'Pixivの現在の状態は「{current}」です。送信結果は未確定です。'
-                               '「結果を確認」で確認してから次の操作を行ってください。')
+                    message = f'Pixivの現在の状態は「{current}」です。送信結果は未確定です。'
                 if outcome.local_warning:
                     message += ' ローカルのフォロー記録は更新できませんでした。設定からフォローを同期してください。'
                 if outcome.status in ('rejected', 'indeterminate'):
                     message = pixiv_action_failure_message(outcome, message)
+                if outcome.status == 'indeterminate':
+                    message += f'「{_RESULT_LABELS[kind]}」を押してください。'
                 self._message(message)
             return outcome.status in ('confirmed', 'already', 'observed')
         except ActionNeedsReconciliation:
             if not cancelled():
-                self._safe_message('先の送信結果が未確認です。結果を確認してください。')
+                self._safe_message(f'先の送信結果が未確認です。「{_RESULT_LABELS[kind]}」を押してください。')
             return False
         except ActionBusy:
             if not cancelled():

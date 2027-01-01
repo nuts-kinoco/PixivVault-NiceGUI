@@ -51,7 +51,7 @@ async def test_real_refresh_failure_after_cache_write_failure(tmp_path, monkeypa
             await view._refresh_bookmarks_async(epoch)
             assert view.bookmarks.cards
             assert '取得に失敗' in view.bookmarks.message.text
-            assert '保存済み' not in view.bookmarks.message.text
+            assert '取得済みのブックマーク一覧' not in view.bookmarks.message.text
             assert '保存を確認できません' in view.bookmarks.persistence_status.text
             monkeypatch.setattr(services._bookmark_cache_store, 'write', original_write)
             source.fail = False
@@ -61,7 +61,7 @@ async def test_real_refresh_failure_after_cache_write_failure(tmp_path, monkeypa
             source.fail = True
             epoch = view.bookmark_state.begin_fetch()
             await view._refresh_bookmarks_async(epoch)
-            assert '保存済み' in view.bookmarks.message.text
+            assert '取得済みのブックマーク一覧' in view.bookmarks.message.text
             assert not view.bookmarks.persistence_status.text
     finally:
         if view: view.close()
@@ -88,7 +88,7 @@ async def test_unconfigured_cache_is_not_called_saved(monkeypatch):
             epoch = view.bookmark_state.begin_fetch()
             await view._refresh_bookmarks_async(epoch)
             assert view.bookmarks.cards and '取得に失敗' in view.bookmarks.message.text
-            assert '保存済み' not in view.bookmarks.message.text
+            assert '取得済みのブックマーク一覧' not in view.bookmarks.message.text
     finally:
         if view: view.close()
         client.delete(); services.close()

@@ -7,6 +7,7 @@ from dataclasses import dataclass,field,replace
 from datetime import datetime
 import time
 from .pixiv_read_client import HTTPStatusRejected, MAX_OPERATION_SECONDS, read_deadline_scope
+from .managed_network_stop_gate import ManagedNetworkGateStorageError, ManagedNetworkStopped
 from .request_policy import request_scope
 from .bookmark_remote_adapter import RemoteBookmark, borrowed_work_unavailable, positive_id, thumbnail_url
 from .premium_read import (BorrowedReadUnavailable, VaultError, borrow_enabled, borrowed_search_order_label,
@@ -19,7 +20,9 @@ SORTS={'rank':'公式順','rating_count':'評価数','view_count':'閲覧数','m
 class RankingUnavailable(ValueError):
     def __init__(self, message='このモードは利用できません。', *, code=None): self.code=code; super().__init__(message)
 class RankingReadFailed(ValueError):
-    def __init__(self,code=None): self.code=code;super().__init__('ranking read failed')
+    def __init__(self,code=None,*,display_refusal=None):
+        self.code=code; self.display_refusal=display_refusal
+        super().__init__('ranking read failed')
 
 @dataclass(frozen=True)
 class RankingQuery:
@@ -230,7 +233,7 @@ class RankingSource:
         borrowable = bool(query.tag or query.content=='illust')
         if previous is not None and (previous.query!=query or previous.exhausted or page!=previous.page+1):
             raise RankingReadFailed('stale-page')
-        if own_once and (not scoped or page!=1 or previous is not None or borrow_only):
+        if own_once and (not borrowable or self.reader is None or page!=1 or previous is not None or borrow_only):
             raise RankingReadFailed('stale-page')
         route = 'own'
         try:
@@ -256,12 +259,17 @@ class RankingSource:
                     epoch = self._borrow_epoch()
                     if previous is not None and previous.borrow_epoch != epoch:
                         raise VaultError('stale-page')
+                    vault = self.vault
+
                     def check_session():
-                        if not borrow_enabled(self.vault) or self._borrow_epoch() != epoch:
+                        if self.vault is not vault or not borrow_enabled(vault) or self._borrow_epoch() != epoch:
                             raise VaultError('stale-page')
+                        if read_checkpoint is not None:
+                            read_checkpoint()
 
                     with (read_deadline_scope(deadline),
-                          request_scope(checkpoint=read_checkpoint,before_send=check_session,allow_retry=False)):
+                          request_scope(checkpoint=check_session, before_send=check_session,
+                                        allow_retry=False, wait_for_local_read_gate=True)):
                         if read_checkpoint is not None:
                             read_checkpoint()
                         result = replace(self._borrowed_page(query,page,previous), borrow_epoch=epoch)
@@ -271,14 +279,25 @@ class RankingSource:
                     return result
                 except VaultError as error:
                     raise borrow_failure(self.vault,error,self.reader,self._own_note(query)) from None
+            reader, vault = self.reader, self.vault
+
             def check_own_route():
-                if route == 'own' and borrow_enabled(self.vault):
+                if (self.reader is not reader or self.vault is not vault or getattr(reader, '_closed', False)
+                        or route == 'own' and borrow_enabled(vault)):
                     raise VaultError('stale-page')
-            with own_read_scope(self.vault,explicit=route=='own-once'), request_scope(before_send=check_own_route):
-                return self._own_page(query,page,deadline,route,scoped)
-        except (BorrowedReadUnavailable, RankingUnavailable):
+                if read_checkpoint is not None:
+                    read_checkpoint()
+            if read_checkpoint is not None:
+                read_checkpoint()
+            with (own_read_scope(self.vault,explicit=route=='own-once'),
+                  request_scope(checkpoint=check_own_route, before_send=check_own_route,
+                                wait_for_local_read_gate=True)):
+                return self._own_page(query,page,deadline,route,scoped or route=='own-once')
+        except (BorrowedReadUnavailable, RankingUnavailable, ManagedNetworkStopped):
             raise
         except Exception as error:
+            if isinstance(error, HTTPStatusRejected) and getattr(error, 'process_rate_stopped', False):
+                raise
             status=getattr(error,'status_code',None)
             if status is None:status=getattr(getattr(error,'response',None),'status_code',None)
             if status==404 and not query.tag:
@@ -286,7 +305,12 @@ class RankingSource:
                     '公式小説ランキング · 評価数=ブックマーク数' if query.content=='novel'
                     else '公式ランキング（本人の経路）' if scoped else '公式ランキング',route=route)
                 raise RankingUnavailable() from None
-            raise RankingReadFailed(getattr(error,'code',None)) from None
+            # Keep the known refusal type for display; preserve the same error boundary.
+            from .managed_network_stop_transport import StaleCredentialReader
+            display_refusal = error if (isinstance(error, VaultError) or (
+                isinstance(error, ManagedNetworkGateStorageError)
+                and not isinstance(error, StaleCredentialReader))) else None
+            raise RankingReadFailed(getattr(error,'code',None), display_refusal=display_refusal) from None
 
     def _own_page(self,query,page,deadline,route,scoped):
         if query.tag and page!=1:raise RankingUnavailable()
@@ -335,7 +359,7 @@ class RankingSource:
         return RankingPage(query,page,tuple(rows),bool(query.tag) or len(raw)==0,
             ('公式小説ランキング · 評価数=ブックマーク数 · 閲覧数/伸びしろ未取得'
              if query.content=='novel' else
-             '新着順のみ（本人の経路）・人気順は使えません' if query.tag
+             '新着順のみ（非プレミアムのため人気順は使えません）' if query.tag
              else '公式ランキング（本人の経路）' if scoped
              else '公式ランキング'),route=route)
 

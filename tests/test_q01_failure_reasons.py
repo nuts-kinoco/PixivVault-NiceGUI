@@ -78,7 +78,7 @@ def test_reason_survives_restart_without_reexecution(tmp_path):
 
 
 @pytest.mark.parametrize("failed_only", [False, True])
-def test_actual_queue_and_failed_tooltips(failed_only):
+def test_actual_queue_and_failed_tooltips(failed_only, nicegui_unit_client):
     from nicegui import ui
     from pixivvault_nicegui.ui.job_views import QueueView
     jobs = tuple(JobSnapshot(str(i), "pixiv-illust", str(i + 1), "synthetic",
@@ -132,7 +132,7 @@ def test_classifier_never_reads_exception_text_or_cause():
         assert job_failure_code(carried) == "runner_failed"
 
 
-def test_unknown_stored_codes_keep_legacy_tooltip_fallbacks():
+def test_unknown_stored_codes_keep_legacy_tooltip_fallbacks(nicegui_unit_client):
     from nicegui import ui
     from pixivvault_nicegui.ui.job_views import QueueView
     codes = [PRIVATE, ["disk_full"], "storage_unavailable", "runner_failed"]

@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from .account_scope import AccountMismatch, AccountScope, OwnedListing, require_same_account
 from .author_download import Difference, decide_difference
+from .retained_save import RetainedAlreadySaved, retained_save
 from .job_service import UNFINISHED
 from .fs_paths import native_io_path
 
@@ -66,6 +67,7 @@ class AuthorMediaCandidate:
     author_setting_revision: int | None = field(default=None, repr=False, compare=False)
     author_setting_target: str | None = field(default=None, repr=False, compare=False)
     account_id: str | None = field(default=None, repr=False, compare=False)
+    unavailable: bool = field(default=False, repr=False, compare=False)
 
     @property
     def key(self):
@@ -73,7 +75,7 @@ class AuthorMediaCandidate:
 
     @property
     def eligible(self):
-        return self.difference in (Difference.NEW, Difference.UPDATED, Difference.RESTORED, Difference.MISSING)
+        return not self.unavailable and self.difference in (Difference.NEW, Difference.UPDATED, Difference.RESTORED, Difference.MISSING)
 
     def deferred_work(self):
         return dict(id=self.key, update_date=self.update_date, page_count=self.page_count,
@@ -258,24 +260,39 @@ class AuthorMediaService:
         output = []
         bridge = getattr(s,'legacy_author_bridge',None)
         legacy_known = bridge.observe_author(author_id, ()).saved if new_only and bridge is not None else {}
+        def retained_artwork_matches(row, date, *, allow_archive_only=True):
+            return retained_save(s, 'illustration', identifier(row['id']), author_id,
+                                 page_count=row.get('page_count'), illustration_type=row.get('type'),
+                                 update_date=date, allow_archive_only=allow_archive_only) is not None
+
         def known(row):
             wid = identifier(row['id'])
             date = row.get('update_date')
             if not date:return False
             if row.get('type') == 'novel':
                 proof = self._proof('novel',wid,novel_format)
+                # A historical novel can suppress its own duplicate, but absent
+                # historical revision must not end the remote inventory scan.
                 return proof is not None and self._date(media_key('novel',wid),proof) == date
             if row.get('type') == 2:
                 proof = self._proof('ugoira',wid,ugoira_format)
-                return proof is not None and self._date(media_key('ugoira',wid),proof) == date
-            current = s.managed_downloads.verified_saved_receipt(wid)
+                return ((proof is not None and self._date(media_key('ugoira',wid),proof) == date)
+                        or (proof is None and retained_save(s, 'ugoira', wid, author_id,
+                                                            output_format=ugoira_format, update_date=date) is not None))
+            current = (getattr(s.managed_downloads, 'saved_receipt_for_diff', None) or s.managed_downloads.verified_saved_receipt)(wid)
             old = legacy_known.get(wid)
-            return ((current is not None and current[3] == date) or
-                    (current is None and old is not None and not old.deleted and old.files_present is True and old.update_date == date))
+            return ((current is not None and (len(current) < 6 or current[5]) and current[3] == date) or
+                    (current is None and old is not None and not old.deleted and old.files_present is True and old.update_date == date) or
+                    (current is None and old is None and retained_artwork_matches(row, date, allow_archive_only=False)))
         if target_type in ('both','illust'):
             scope.verify_current(s)
-            works = (reader.get_user_works(author_id,early_exit_checker=known) if new_only
-                     else reader.get_author_artworks_complete(author_id))
+            with_unavailable = getattr(reader, 'get_author_artworks_with_unavailable', None)
+            if new_only:
+                works = (with_unavailable(author_id, early_exit_checker=known)
+                         if with_unavailable is not None
+                         else reader.get_user_works(author_id, early_exit_checker=known))
+            else:
+                works = (with_unavailable or reader.get_author_artworks_complete)(author_id)
             scope.verify_current(s)
             bridge = getattr(s,'legacy_author_bridge',None)
             legacy = {}
@@ -283,33 +300,54 @@ class AuthorMediaService:
                 bridge.assert_source_unchanged()
                 legacy = legacy_known if new_only else bridge.observe_author(author_id,works).saved
             for work in works:
+                if work.get('is_masked', False) is not False:
+                    work = dict(work, type=work.get('type', 0), page_count=work.get('page_count', 1))
                 if work['user_id'] != author_id or type(work['type']) is not int or work['type'] not in (0,1,2):
                     raise ValueError('complete author identity changed')
                 wid = identifier(work['id'])
+                if work.get('is_masked', False) is not False:
+                    # An inaccessible work still belongs to the inventory. It is
+                    # listed as undecided and is never eligible for saving.
+                    output.append(AuthorMediaCandidate('illustration',wid,author_id,'',work['page_count'],wid,
+                        Difference.UNKNOWN,work_type=work['type'],account_id=account,unavailable=True))
+                    continue
                 date = work.get('update_date') or ''
                 kind = 'ugoira' if work['type'] == 2 else 'illustration'
                 payload, prior, fmt = None, None, ''
                 if kind == 'illustration':
-                    current = s.managed_downloads.verified_saved_receipt(wid)
+                    current = (getattr(s.managed_downloads, 'saved_receipt_for_diff', None) or s.managed_downloads.verified_saved_receipt)(wid)
                     old = legacy.get(wid) if current is None else None
                     prior = None if current is None else current[2]
-                    difference = decide_difference(saved=current is not None or old is not None,
-                        remote_update_date=date, saved_update_date=current[3] if current else old.update_date if old else None,
-                        deleted=old.deleted if old else False, files_present=True if current else old.files_present if old else None)
+                    if current is not None and len(current) > 5 and current[5] is False and date:
+                        difference = Difference.MISSING
+                    else:
+                        difference = decide_difference(saved=current is not None or old is not None,
+                            remote_update_date=date,
+                            saved_update_date=current[3] if current else old.update_date if old else None,
+                            deleted=old.deleted if old else False,
+                            files_present=True if current else old.files_present if old else None)
+                    storage = getattr(s.managed_downloads, 'author_storage', None)
+                    if current is None and old is None:
+                        if retained_artwork_matches(work, date):
+                            difference = Difference.SKIPPED
+                        elif storage:
+                            difference = storage.existing(author_id, wid, work.get('title'), work['page_count'])
                     payload = dict(work, expected_relative_receipt=current[0] if current else None,
                                    expected_receipt_sha256=prior)
                 elif getattr(s,'ugoira',None) is not None:
                     fmt = ugoira_format
-                    payload = s.ugoira.preview(wid, author_id, fmt)
+                    # The listing already supplies the revision. Work details do not
+                    # carry updateDate; the manifest is read once, on admission.
                     proof = self._proof(kind,wid,fmt)
                     prior = canonical(proof) if proof else None
                     difference = decide_difference(saved=proof is not None, remote_update_date=date,
                         saved_update_date=self._date(media_key(kind,wid),proof), files_present=True if proof else None)
-                    if not date or payload.spec.get('update_date') != date:
-                        difference = Difference.UNKNOWN
+                    if date and proof is None and retained_save(s, kind, wid, author_id,
+                                                         output_format=fmt, update_date=date) is not None:
+                        difference = Difference.SKIPPED
                 else:
                     difference = Difference.UNKNOWN
-                if not date:
+                if not date and difference != Difference.SKIPPED:
                     difference = Difference.UNKNOWN
                 output.append(AuthorMediaCandidate(kind,wid,author_id,date,work['page_count'],work.get('title') or wid,
                     difference,fmt,prior,payload,work['type'],account_id=account))
@@ -317,38 +355,32 @@ class AuthorMediaService:
             # Complete profile listing is required even when novel storage is
             # disabled: a missing owner is explicit UNKNOWN, not silent loss.
             scope.verify_current(s)
-            ids = (tuple(row['id'] for row in reader.get_user_novels(author_id,early_exit_checker=known))
-                   if new_only else reader.get_author_novel_ids(author_id))
+            novels = reader.get_user_novels(author_id,early_exit_checker=known if new_only else None)
             scope.verify_current(s)
-            for wid in ids:
-                identifier(wid)
+            for row in novels:
+                wid = identifier(row['id'])
+                if row['user_id'] != author_id:
+                    raise ValueError('complete author identity changed')
+                if row.get('is_masked', False) is not False:
+                    output.append(AuthorMediaCandidate('novel',wid,author_id,'',1,wid,Difference.UNKNOWN,
+                                                       novel_format,account_id=account,unavailable=True))
+                    continue
                 if getattr(s,'novel_jobs',None) is None:
                     output.append(AuthorMediaCandidate('novel',wid,author_id,'',1,wid,Difference.UNKNOWN,
                                                        novel_format,account_id=account))
                     continue
-                from .novel_save_presentation import NovelSavePresentation
-                from .managed_novel_jobs import _canonical, _hash
-                source = s.novel_fixture_source
-                source.select(wid,author_id)
-                body = source.fetch(wid)
-                date = body.get('updateDate') or ''
-                presentation = NovelSavePresentation(s)
-                selection = presentation.preview(wid,novel_format)
-                from .novel_save_presentation import _fingerprint
-                from .media_parity_policy import parse_novel_detail
-                if selection.fingerprint != _fingerprint(parse_novel_detail(body,work_id=wid,expected_author_id=author_id),body["userName"]):
-                    raise ValueError("novel changed during preview")
-                # The second detail fetched by preview must match the accepted
-                # source fingerprint; enqueue rechecks it before owner CAS.
-                selection = replace(selection, intent=replace(selection.intent,
-                    expected_source_sha256=_hash(_canonical(body))))
+                # The text is read and pinned on admission, never for a mere diff.
+                date = row.get('update_date') or ''
                 proof = self._proof('novel',wid,novel_format)
                 difference = decide_difference(saved=proof is not None,remote_update_date=date,
                     saved_update_date=self._date(media_key('novel',wid),proof),files_present=True if proof else None)
-                if type(date) is not str or not date:
+                if not date:
                     difference = Difference.UNKNOWN
-                output.append(AuthorMediaCandidate('novel',wid,author_id,date,1,selection.title,difference,novel_format,
-                    canonical(proof) if proof else None,selection,account_id=account))
+                elif proof is None and retained_save(s, 'novel', wid, author_id,
+                                                   output_format=novel_format) is not None:
+                    difference = Difference.SKIPPED
+                output.append(AuthorMediaCandidate('novel',wid,author_id,date,1,row.get('title') or wid,difference,novel_format,
+                    canonical(proof) if proof else None,account_id=account))
         if setting is not None:
             if self.author_target(author_id) != setting:
                 raise AuthorTargetChanged('author settings changed; preview again')
@@ -367,26 +399,21 @@ class AuthorMediaService:
                     or revision['illustration_type']!=candidate.work_type
                     or revision['page_count']!=candidate.page_count):
                 raise ValueError('author revision identity changed')
-            current=s.managed_downloads.verified_saved_receipt(wid)
+            current=(getattr(s.managed_downloads, 'saved_receipt_for_diff', None) or s.managed_downloads.verified_saved_receipt)(wid)
             return replace(candidate,update_date=revision['update_date'],
                 prior_token=current[2] if current else None,
                 payload=dict(candidate.payload,expected_relative_receipt=current[0] if current else None))
         proof=self._proof(kind,wid,candidate.output_format)
         prior=canonical(proof) if proof else None
         if kind=='ugoira':
-            selection=s.ugoira.preview(wid,aid,candidate.output_format)
+            selection=s.ugoira.preview(wid,aid,candidate.output_format, listing_revision=candidate.update_date)
             return replace(candidate,payload=selection,prior_token=prior,
-                           update_date=selection.spec.get('update_date') or '')
-        from .novel_save_presentation import NovelSavePresentation, _fingerprint
-        from .managed_novel_jobs import _canonical, _hash
-        from .media_parity_policy import parse_novel_detail
-        s.novel_fixture_source.select(wid,aid)
-        body=s.novel_fixture_source.fetch(wid)
-        selection=NovelSavePresentation(s).preview(wid,candidate.output_format)
-        if selection.fingerprint!=_fingerprint(parse_novel_detail(body,work_id=wid,expected_author_id=aid),body['userName']):
-            raise ValueError('novel changed during admission')
-        selection=replace(selection,intent=replace(selection.intent,expected_source_sha256=_hash(_canonical(body))))
-        return replace(candidate,payload=selection,prior_token=prior,update_date=body.get('updateDate') or '')
+                           update_date=selection.spec.get('update_date') or candidate.update_date)
+        from .novel_save_presentation import NovelSavePresentation
+        body=s.novel_fixture_source.fetch_selected(wid,aid)
+        selection=NovelSavePresentation(s).preview_author_body(wid,aid,candidate.output_format,body)
+        return replace(candidate,payload=selection,prior_token=prior,
+                       update_date=body.get('updateDate') or candidate.update_date)
 
     def _existing_admission(self, candidate, operation_id, spec, jobs):
         with self._db() as db:
@@ -436,7 +463,11 @@ class AuthorMediaService:
                 raise RuntimeError('managed aggregate queue capacity reached')
 
         match = self._refresh_candidate(candidate, reader)
-        if match is None or not match.eligible or canonical(match.admission()) != spec:
+        # Detail pins exist only after this read. The admitted job owns them.
+        if match is None:
+            raise ValueError('author selection revision changed')
+        checked = match if candidate.payload is not None else replace(match, payload=None)
+        if not match.eligible or canonical(checked.admission()) != spec:
             raise ValueError('author selection revision changed')
         record = None
         if candidate.kind == 'illustration':
@@ -444,6 +475,8 @@ class AuthorMediaService:
             if (record.author_id != candidate.author_id or record.illustration_type != candidate.work_type
                     or record.page_count != candidate.page_count or not record.page_count_known):
                 raise ValueError('author detail changed')
+        novel_gate_checked = (s._check_novel_admission_outside_lock(operation_id)
+                              if candidate.kind == 'novel' else False)
         request_checkpoint()
         with getattr(s, '_media_admission_lock', nullcontext()), self.lock:
             self._open()
@@ -458,11 +491,17 @@ class AuthorMediaService:
             self._check_admission_setting(candidate)
             if sum(j.state in UNFINISHED for j in s.jobs.snapshot()) >= max_items:
                 raise RuntimeError('managed aggregate queue capacity reached')
-            return self._commit_admission(candidate, operation_id, spec, jobs, match, record, scope, origin)
+            return self._commit_admission(candidate, operation_id, spec, jobs, match, record, scope, origin,
+                                          novel_gate_checked=novel_gate_checked)
 
-    def _commit_admission(self, candidate, operation_id, spec, jobs, match, record, scope, origin):
+    def _commit_admission(self, candidate, operation_id, spec, jobs, match, record, scope, origin,
+                          *, novel_gate_checked=False):
         from .managed_download_requests import ManagedAuthorIntent
         s = self.services
+        if match.prior_token is None and retained_save(s, match.kind, match.work_id, match.author_id,
+                page_count=match.page_count, illustration_type=match.work_type,
+                output_format=match.output_format, update_date=match.update_date) is not None:
+            raise RetainedAlreadySaved()
         with self._db() as db:
             db.execute('INSERT OR IGNORE INTO admissions(operation_id,media_key,spec) VALUES(?,?,?)',
                        (operation_id, candidate.key, spec))
@@ -472,7 +511,7 @@ class AuthorMediaService:
         if candidate.kind == 'illustration':
             owner = uuid4().hex
             with s.managed_downloads.work_lock(candidate.work_id):
-                current = s.managed_downloads.verified_saved_receipt(candidate.work_id)
+                current = (getattr(s.managed_downloads, 'saved_receipt_for_diff', None) or s.managed_downloads.verified_saved_receipt)(candidate.work_id)
                 if (current[2] if current else None) != candidate.prior_token:
                     raise ValueError('author receipt changed')
                 if scope is not None:
@@ -485,7 +524,7 @@ class AuthorMediaService:
                 finally:
                     s.release_managed_owner(owner)
         elif candidate.kind == 'novel':
-            job = s.enqueue_novel_export(match.payload.intent, operation_id)
+            job = s._enqueue_novel_export_locked(match.payload.intent, operation_id, novel_gate_checked)
         else:
             job = s.ugoira.enqueue_selection(match.payload, operation_id)
         return job, job.job_id not in before, self._bind(candidate, operation_id, job)

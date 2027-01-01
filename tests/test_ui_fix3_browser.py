@@ -134,18 +134,31 @@ def test_dialog_focus_ring_tab_cycle_and_escape(browser_page, tmp_path):
     expect(page.get_by_test_id('job-delete').first).to_be_focused()
 
 
-@pytest.mark.parametrize('application', ['delete'], indirect=True, scope='module')
+@pytest.mark.parametrize('application', ['delete'], indirect=True, scope='function')
 def test_queue_delete_moves_focus_after_row_is_removed(browser_page):
     page, expect, _ = browser_page
-    opener = page.get_by_test_id('job-delete').first
-    job = opener.get_attribute('data-job-id')
-    opener.press('Enter')
-    confirm = page.get_by_test_id('job-delete-confirm')
-    expect(confirm).to_be_visible()
-    page.keyboard.press('Tab')
-    expect(confirm).to_be_focused()
-    page.keyboard.press('Enter')
-    expect(page.locator(f'[data-testid=job-delete][data-job-id={json.dumps(job)}]')).to_have_count(0)
+    # Each theme starts with both rows. A surviving neighbor takes priority.
+    buttons = page.get_by_test_id('job-delete')
+    expect(buttons).to_have_count(2)
+    first, second = (buttons.nth(i).get_attribute('data-job-id') for i in range(2))
+    assert first and second and first != second
+
+    def delete(job):
+        button = page.locator(f'[data-testid=job-delete][data-job-id={json.dumps(job)}]')
+        button.press('Enter')
+        confirm = page.get_by_test_id('job-delete-confirm')
+        expect(confirm).to_be_visible()
+        page.keyboard.press('Tab')
+        expect(confirm).to_be_focused()
+        page.keyboard.press('Enter')
+        expect(button).to_have_count(0)
+
+    delete(first)
+    expect(buttons).to_have_count(1)
+    expect(buttons).to_have_attribute('data-job-id', second)
+    expect(buttons).to_be_focused()
+    delete(second)
+    expect(buttons).to_have_count(0)
     expect(page.get_by_test_id('queue-select-mode')).to_be_focused()
 
 
@@ -201,8 +214,21 @@ def test_download_controls_fit_at_effective_200_percent_width(browser_page):
     author.wait_for(state='visible')
     left = page.get_by_test_id('unified-left')
     assert left.evaluate('el => el.scrollWidth <= el.clientWidth'), 'author tools overflow their panel'
+    # The owner-approved execution panel is initially collapsed at every width.
+    toggle = page.get_by_test_id('unified-panel-toggle')
+    panel = page.get_by_test_id('unified-right')
+    expect(toggle).to_have_attribute('aria-expanded', 'false')
+    expect(panel).to_be_hidden()
+    toggle.press('Enter')
+    expect(toggle).to_have_attribute('aria-expanded', 'true')
+    expect(page.get_by_test_id('unified-panel-close')).to_be_focused()
+    expect(panel).to_be_visible()
+    assert panel.evaluate('el => el.scrollWidth <= el.clientWidth'), 'execution tools overflow their panel'
     page.get_by_test_id('unified-run').scroll_into_view_if_needed()
     expect(page.get_by_test_id('unified-run')).to_be_in_viewport()
+    page.keyboard.press('Escape')
+    expect(toggle).to_be_focused()
+    expect(panel).to_be_hidden()
 
 
 def test_queue_delete_hit_area_at_effective_200_percent_width(browser_page):
@@ -287,6 +313,12 @@ def test_near_duplicate_five_medium_images_are_visible_in_one_row(browser_page, 
     group = panel.get_by_test_id('duplicate-near-group').first
     thumbnails = group.get_by_test_id('duplicate-thumbnail')
     expect(thumbnails).to_have_count(5)
+    assert group.evaluate('''node => {
+        for (let e = node; e; e = e.parentElement) {
+            if (e.scrollWidth > e.clientWidth + 1) return false;
+        }
+        return true;
+    }''')
     assert '+5枚' in group.inner_text()
     boxes = thumbnails.evaluate_all('nodes => nodes.map(node => node.getBoundingClientRect().toJSON())')
     assert len(boxes) == 5

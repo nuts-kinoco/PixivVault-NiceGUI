@@ -12,6 +12,7 @@ PASSWORD='generated-password'
 def records(v):
     return {p.relative_to(v.root).as_posix():p.read_bytes() for p in (v.root/'known-results').rglob('*.enc')}
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 def test_recovery_authentication_does_not_advance_pending_or_enable_auto_unlock(tmp_path,monkeypatch):
     v,wire,scope=interrupted_result(tmp_path,monkeypatch)
     try:
@@ -22,6 +23,7 @@ def test_recovery_authentication_does_not_advance_pending_or_enable_auto_unlock(
         assert v._keeper is None and v._keeper_stop.is_set()
     finally:v.close()
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 @pytest.mark.parametrize('operation',['unlock','unlock-lock','configure'])
 def test_metadata_changes_preserve_authenticated_result_without_copying_records(tmp_path,monkeypatch,operation):
     v,wire,scope=interrupted_result(tmp_path,monkeypatch)
@@ -41,6 +43,7 @@ def test_metadata_changes_preserve_authenticated_result_without_copying_records(
         assert records(v)==original and wire.calls==calls and v._keeper is None
     finally:v.close()
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 @pytest.mark.parametrize('known',[True,False])
 def test_legacy_auto_unlock_does_not_enable_premium_or_start_keeper(tmp_path,monkeypatch,known):
     from pixivvault_nicegui.services import ApplicationServices
@@ -65,6 +68,7 @@ def test_legacy_auto_unlock_does_not_enable_premium_or_start_keeper(tmp_path,mon
     finally:
         if services is not None:services.close()
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 @pytest.mark.parametrize('fault',['link-partial','replace-after'])
 def test_metadata_commit_interruption_keeps_old_or_linked_recovery(tmp_path,monkeypatch,fault):
     import pixivvault_nicegui.external_vault as module
@@ -97,6 +101,7 @@ def test_metadata_commit_interruption_keeps_old_or_linked_recovery(tmp_path,monk
         assert records(v)==before and wire.calls==calls and not v.status()['oauth_review_required']
     finally:v.close()
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 @pytest.mark.parametrize('change',['corrupt-link','different-pending-data'])
 def test_invalid_origin_never_recovers_or_replays(tmp_path,monkeypatch,change):
     v,wire,_=interrupted_result(tmp_path,monkeypatch)

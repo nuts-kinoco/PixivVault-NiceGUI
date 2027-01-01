@@ -21,7 +21,7 @@ from pixivvault_nicegui.visual_preference_store import VisualPreferenceStore
 from pixivvault_nicegui.visual_preference_worker import VisualPreferenceWorker, _PREPROCESSING_VERSION
 from test_gpuarb_remote_media import png
 from test_x_ctx_ranking_20261118 import click
-from test_x_ctx_recommend_20261118 import make, open_view
+from test_x_ctx_recommend_20261118 import click as click_card, item, make, open_view
 
 
 SHA = 'a' * 64
@@ -49,9 +49,8 @@ async def test_twelve_initial_cards_and_only_changed_shelf_rebuilt(tmp_path):
             view = await open_view(services)
 
             def cards(kind):
-                prefix = f'recommend-open-{kind}-'
-                return [el.id for el in view.body.descendants()
-                        if (el.props.get('data-testid') or '').startswith(prefix)]
+                return [(binding.grid.id, card['key']) for binding in view._action_bindings[kind]
+                        for card in binding.grid.props['cards']]
 
             certain, superlike = cards('certain'), cards('superlike')
             assert len(certain) == len(superlike) == 12
@@ -180,13 +179,13 @@ def test_projected_slots_keep_exact_fake_transport_trace(tmp_path, scenario):
 
 
 def _rendered(view):
-    return [node for node in view.body.descendants()
-            if str(node.props.get('data-testid', '')).startswith('recommend-thumb-certain-')]
+    return [card.copy() for binding in view._action_bindings.get('certain', ())
+            for card in binding.grid.props['cards'] if card['src']]
 
 
 def _load_rendered(registry, images):
     for image in images:
-        target = urlsplit(image.props['src'])
+        target = urlsplit(image['src'])
         _, _, work_id, _, _ = target.path.split('/')
         catalog, = parse_qs(target.query)['catalog']
         registry.get_versioned(catalog, work_id, 0, 'thumb')
@@ -269,9 +268,9 @@ async def test_view_projected_order_keeps_normal_thumbnail_urls_and_protected_po
         with client:
             view = await open_view(services)
             original = _rendered(view)
-            original_ids = [node.props['data-testid'] for node in original]
-            base_urls = [node.props['src'] for node in original]
-            assert original_ids == [f'recommend-thumb-certain-{wid}' for wid in '123456']
+            original_ids = [node['work_id'] for node in original]
+            base_urls = [node['src'] for node in original]
+            assert original_ids == list('123456')
             _load_rendered(services.images, original)
             assert len(sent) == 6 and all(method == 'GET' for method, _ in sent)
 
@@ -279,19 +278,19 @@ async def test_view_projected_order_keeps_normal_thumbnail_urls_and_protected_po
             assert _rendered(view) == original
             view._saving.add('1')
             await view.refresh()
-            assert _rendered(view)[0].props['data-testid'] == original_ids[0]
+            assert _rendered(view)[0]['work_id'] == original_ids[0]
             view._saving.remove('1')
             await view.refresh()
             projected = _rendered(view)
-            assert [node.props['src'] for node in projected] == base_urls
-            projected_ids = [node.props['data-testid'] for node in projected]
-            assert projected_ids[0].endswith('-2') and set(projected_ids) == set(original_ids)
-            assert projected[0].props['img-style'] == {'opacity': 0}
-            assert projected[0].style['background-image'].startswith('url(data:image/png;base64,')
+            assert [node['src'] for node in projected] == base_urls
+            projected_ids = [node['work_id'] for node in projected]
+            assert projected_ids[0] == '2' and set(projected_ids) == set(original_ids)
+            assert projected[0]['hide_original'] is True
+            assert projected[0]['visual_src'].startswith('data:image/png;base64,')
             _load_rendered(services.images, projected)
-            favorites = [node.props['data-testid'] for node in view.body.descendants()
-                         if str(node.props.get('data-testid', '')).startswith('recommend-work-superlike-')]
-            assert favorites == ['recommend-work-superlike-2', 'recommend-work-superlike-1']
+            favorites = [card['work_id'] for binding in view._action_bindings['superlike']
+                         for card in binding.grid.props['cards']]
+            assert favorites == ['2', '1']
             view.render()
 
             await view.open_work('2', generation=view._render_generation)
@@ -302,13 +301,13 @@ async def test_view_projected_order_keeps_normal_thumbnail_urls_and_protected_po
             view.render(preserve_viewer=True)
             restored = _rendered(view)
             assert view._recommend_viewer.selection is selection
-            assert [node.props['data-testid'] for node in restored] == [original_ids[1], original_ids[0], *original_ids[2:]]
-            assert [node.props['src'] for node in restored] == base_urls
-            assert 'background-image' in restored[0].style
+            assert [node['work_id'] for node in restored] == [original_ids[1], original_ids[0], *original_ids[2:]]
+            assert [node['src'] for node in restored] == base_urls
+            assert restored[0]['visual_src'] is not None
             await view.refresh()
             assert view._recommend_viewer.selection is None
-            assert [node.props['data-testid'] for node in _rendered(view)] == original_ids
-            assert all('background-image' not in node.style for node in _rendered(view))
+            assert [node['work_id'] for node in _rendered(view)] == original_ids
+            assert all(node['visual_src'] is None for node in _rendered(view))
             assert len(sent) == 6
             assert model_check_threads and get_ident() not in model_check_threads
             await asyncio.to_thread(worker.flush_events)
@@ -370,8 +369,11 @@ def test_ready_image_supersedes_author_and_wrong_model_bypasses_correction(tmp_p
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('protected', ['viewer', 'save', 'hide'])
-async def test_on_miss_keeps_only_the_active_operation_in_position(tmp_path, monkeypatch, protected):
+@pytest.mark.parametrize('protected,miss', [
+    ('viewer', 'evict'), ('save', 'evict'), ('viewer', 'remove'), ('save', 'remove'),
+    ('hide', 'remove'), ('confirm', 'remove'), ('detail', 'remove'),
+])
+async def test_on_miss_defers_reorder_until_card_operation_finishes(tmp_path, monkeypatch, protected, miss):
     monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
     visual, worker, _ = _visual(tmp_path / 'visual', lambda: True)
     services = make(tmp_path)
@@ -385,31 +387,83 @@ async def test_on_miss_keeps_only_the_active_operation_in_position(tmp_path, mon
                   ('superlike', (RecommendationGroup('favorites', 'favorites', (_work(7),)),))), unavailable=())
     services.recommendations.source.load = lambda: base
     client = Client(ui.page('/_gpu_recommend_active_operation'))
+    entered, release = Event(), Event()
+    operation = None
+
+    def detail(work_id):
+        entered.set()
+        assert release.wait(5)
+        return _work(int(work_id))
+
+    async def enqueue(work_id, operation, *, is_current):
+        entered.set()
+        assert await asyncio.to_thread(release.wait, 5)
+        return work_id if is_current() else None
+
     try:
         with client:
-            view = await open_view(services)
+            view = await open_view(services, on_enqueue=enqueue)
             _load_rendered(services.images, _rendered(view))
             await view.refresh()
             assert [_suffix(node) for node in _rendered(view)] == list('234561')
+            binding = view._action_bindings['certain'][0]
             if protected == 'viewer':
-                await view.open_work('2', generation=view._render_generation)
+                await view.open_work('2', generation=binding.generation)
                 assert view._recommend_viewer.selection.artwork.work_id == '2'
             elif protected == 'save':
-                view._saving.add('2')
+                operation = asyncio.create_task(view.save_work(
+                    '2', card_current=binding.card_current, wait_for_save=False))
+            elif protected == 'detail':
+                monkeypatch.setattr(view._media, 'needs_detail', lambda wid: True)
+                monkeypatch.setattr(view._media, 'read_detail', detail)
+                operation = asyncio.create_task(view.open_work('2', generation=binding.generation))
             else:
-                view.ask_hide_reason('2')
+                await click_card(item(view, 'certain', '2', '出さない（理由をつける）'))
                 assert view._pending_hide[0] == '2'
-            if protected == 'hide':
-                services.recommendations.source.load = lambda: replace(base, sections=base.sections[:1])
-            else:
+            if operation is not None:
+                assert await asyncio.to_thread(entered.wait, 5)
+            if miss == 'evict':
                 cache.configure(len(png()) * 2)
+            else:
+                services.recommendations.source.load = lambda: replace(base, sections=base.sections[:1])
             await view.refresh(preserve_viewer=protected == 'viewer')
-            assert [_suffix(node) for node in _rendered(view)] == list('213456')
+            assert binding.card_current() and not binding.grid.is_deleted
+            assert [_suffix(node) for node in _rendered(view)] == list('234561')
+            if protected == 'detail':
+                release.set()
+                await operation
+                assert view._recommend_viewer.selection.artwork.work_id == '2'
+            else:
+                # The projection still anchors just the active work. Publishing
+                # it now would destroy the grid that owns the pending action.
+                unit = next(u for u in view._visual_display[2] if u.kind == 'certain')
+                assert [slot.work.work_id for slot in unit.slots] == list('213456')
+                if miss == 'remove':
+                    assert not view._action_bindings['superlike']
             worker.store.invalidate('undo')
-            await view.refresh(preserve_viewer=protected == 'viewer')
-            assert [_suffix(node) for node in _rendered(view)] == list('123456')
+            if protected not in ('hide', 'detail'):
+                await view.refresh(preserve_viewer=True)
+            assert binding.card_current()
+            if protected == 'confirm':
+                await view.choose_hide_reason('style')
+                assert '2' in services.recommendations.snapshot()['hidden_works']
+            elif protected == 'hide':
+                view.hide_dialog.set_value(False)
+            elif protected == 'save':
+                release.set()
+                assert await operation
+            else:
+                view._recommend_viewer.close_viewer()
+            async with asyncio.timeout(5):
+                while binding.card_current() or view.busy:
+                    await asyncio.sleep(.01)
+            expected = '13456' if protected == 'confirm' else '123456'
+            assert [_suffix(node) for node in _rendered(view)] == list(expected)
             await asyncio.to_thread(worker.flush_events)
     finally:
+        release.set()
+        if operation is not None:
+            await operation
         client.delete()
         services.close()
         worker.flush_events()
@@ -417,7 +471,7 @@ async def test_on_miss_keeps_only_the_active_operation_in_position(tmp_path, mon
 
 
 def _suffix(node):
-    return node.props['data-testid'].rsplit('-', 1)[1]
+    return node['work_id']
 
 
 @pytest.mark.asyncio
@@ -802,8 +856,8 @@ async def test_view_exposure_record_failure_stays_off_ui_thread(tmp_path, monkey
     try:
         with client:
             view = await open_view(services)
-            assert any(node.props.get('data-testid') == 'recommend-work-certain-12'
-                       for node in view.body.descendants())
+            assert any(card['work_id'] == '12' for binding in view._action_bindings['certain']
+                       for card in binding.grid.props['cards'])
             assert await asyncio.to_thread(started.wait, 5)
             assert all(tid != get_ident() for tid in threads)
             await asyncio.to_thread(worker.flush_events, require_complete=False)
@@ -926,7 +980,7 @@ async def test_view_rechecks_at_publication_of_a_prepared_snapshot(tmp_path, mon
     try:
         with client:
             view = await open_view(services)
-            original = [node.props['data-testid'] for node in _rendered(view)]
+            original = [node['work_id'] for node in _rendered(view)]
             _load_rendered(services.images, _rendered(view))
             await asyncio.to_thread(worker.flush_events)
             if boundary in {'delayed_account_binding', 'purge_after_prepare'}:
@@ -987,9 +1041,9 @@ async def test_view_rechecks_at_publication_of_a_prepared_snapshot(tmp_path, mon
                 monkeypatch.setattr(visual, 'project', invalidate_after_project)
                 await view.refresh()
                 if boundary == 'source_revoked':
-                    original.remove('recommend-thumb-certain-2')
-            assert [node.props['data-testid'] for node in _rendered(view)] == original
-            assert all('background-image' not in node.style for node in _rendered(view))
+                    original.remove('2')
+            assert [node['work_id'] for node in _rendered(view)] == original
+            assert all(node['visual_src'] is None for node in _rendered(view))
             await asyncio.to_thread(worker.flush_events)
             worker.flush_events()
             if boundary == 'purge_during_projection':
@@ -1051,7 +1105,7 @@ async def test_saved_overlay_revoked_after_model_projection_does_not_publish(tmp
             monkeypatch.setattr(visual, 'is_current', revoke_after_projection)
             await view.refresh()
             assert [_suffix(node) for node in _rendered(view)] == ['1']
-            assert all('background-image' not in node.style for node in _rendered(view))
+            assert all(node['visual_src'] is None for node in _rendered(view))
             await asyncio.to_thread(worker.flush_events)
             saved = worker.store.events()[-1].payload['candidates'][1]
             assert saved['work_id'] == '2' and saved['image_available'] is False

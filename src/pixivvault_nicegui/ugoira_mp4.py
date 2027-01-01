@@ -91,8 +91,12 @@ def render_mp4(raw,inspection,stage,codec_python,checkpoint, *, backend='opencv'
                 source_sha256=hashlib.sha256(raw).hexdigest())
     _write(stage/'source.zip',raw)
     _write(stage/'plan.json',json.dumps(plan).encode())
+    # Keep the native S: temp boundary even when the user selected a different
+    # output drive. Standalone codecs still use their validated stage.
+    from .native_startup import native_temp
+    temp = str(native_temp or stage)
     env=os.environ.copy()
-    env.update(PYTHONDONTWRITEBYTECODE='1',PYTHONUTF8='1',TEMP=str(stage),TMP=str(stage))
+    env.update(PYTHONDONTWRITEBYTECODE='1', PYTHONUTF8='1', TEMP=temp, TMP=temp, TMPDIR=temp)
     env[CODEC_TOKEN_ENV] = token
     env.pop('PYTHONPATH',None)
     process=None

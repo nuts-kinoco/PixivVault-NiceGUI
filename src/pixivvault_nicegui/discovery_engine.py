@@ -30,28 +30,28 @@ logger = logging.getLogger(__name__)
 
 _MOCK_POOL = [
     {
-        "work_id": "mock-1", "title": "無題の連作 第3話", "author_name": "花見坂 いろは",
-        "author_id": "mock-author-1", "thumbnail_url": None,
+        "work_id": "990000000000000001", "title": "無題の連作 第3話", "author_name": "架空の作者A",
+        "author_id": "990000000000000101", "thumbnail_url": None,
         "tags": ["オリジナル", "和風", "連作"], "bookmark_count": 812,
     },
     {
-        "work_id": "mock-2", "title": "夜行バスと君の話", "author_name": "青野 すばる",
-        "author_id": "mock-author-2", "thumbnail_url": None,
+        "work_id": "990000000000000002", "title": "夜行バスと君の話", "author_name": "架空の作者B",
+        "author_id": "990000000000000102", "thumbnail_url": None,
         "tags": ["オリジナル", "エッセイ漫画", "旅"], "bookmark_count": 231,
     },
     {
-        "work_id": "mock-3", "title": "百鬼夜行スケッチ", "author_name": "宵宮 かなで",
-        "author_id": "mock-author-3", "thumbnail_url": None,
+        "work_id": "990000000000000003", "title": "百鬼夜行スケッチ", "author_name": "架空の作者C",
+        "author_id": "990000000000000103", "thumbnail_url": None,
         "tags": ["妖怪", "線画", "モノクロ"], "bookmark_count": 1502,
     },
     {
-        "work_id": "mock-4", "title": "喫茶ノスタルジア", "author_name": "花見坂 いろは",
-        "author_id": "mock-author-1", "thumbnail_url": None,
+        "work_id": "990000000000000004", "title": "喫茶ノスタルジア", "author_name": "架空の作者D",
+        "author_id": "990000000000000104", "thumbnail_url": None,
         "tags": ["オリジナル", "喫茶店", "背景"], "bookmark_count": 640,
     },
     {
-        "work_id": "mock-5", "title": "たそがれ通信 #12", "author_name": "白樺 ミナト",
-        "author_id": "mock-author-4", "thumbnail_url": None,
+        "work_id": "990000000000000005", "title": "たそがれ通信 #12", "author_name": "架空の作者E",
+        "author_id": "990000000000000105", "thumbnail_url": None,
         "tags": ["連作", "水彩", "空"], "bookmark_count": 98,
     },
 ]

@@ -49,31 +49,18 @@ class StubSource:
         raise AssertionError('test must not execute quarantines or mutation')
 
 
+def assert_mode_label(view, mode, count):
+    titles = {'undecidable': '自動判定できないもの', 'near': '似た画像の候補'}
+    title = titles[mode]
+    button = view.mode_buttons[mode]
+    child_labels = [node.text for node in button.descendants() if isinstance(node, ui.label)]
+    assert child_labels == [title, count]
+    assert button.props['aria-label'] == f'{title}（{count}）'
+
+
 async def loaded(view):
     task=view._undecidable_task
     if task is not None:await task
-
-
-@pytest.mark.asyncio
-async def test_low_selection_updates_existing_checkboxes_without_rebuilding_groups():
-    source = StubSource()
-    client = Client(ui.page('/_duplicate_incremental_low'))
-    try:
-        with client:
-            view = DuplicateView(source)
-            view.set_active(True)
-            await view.scan()
-            view.set_mode('near')
-            before = [node.id for node in view.rows.descendants()]
-            view.select_group_low(source.near.groups[0].group_id, view.selection_revision)
-            assert [node.id for node in view.rows.descendants()] == before
-            view.select_low()
-            assert [node.id for node in view.rows.descendants()] == before
-            boxes = [node for node in view.rows.descendants() if isinstance(node, ui.checkbox)]
-            assert sum(bool(box.value) for box in boxes) == 2
-            assert '2組・2枚' in view.summary.text
-    finally:
-        client.delete()
 
 
 @pytest.mark.asyncio
@@ -87,8 +74,8 @@ async def test_two_original_modes_read_distinct_evidence_keep_size_and_near_sele
         await loaded(view)
         assert view.mode=='undecidable'
         assert view.undecidable_state=='ready' and source.reads==1
-        assert '決められないもの（1）' in view.mode_buttons['undecidable'].text
-        assert '近似重複の候補（–）' in view.mode_buttons['near'].text
+        assert_mode_label(view, 'undecidable', '1')
+        assert_mode_label(view, 'near', '–')
         assert not view.mode_buttons['near'].enabled
         assert view.undecidable_panel.visible and not view.near_panel.visible
         assert '1 / 1 組' in view.undecidable_notice.text
@@ -117,7 +104,7 @@ async def test_two_original_modes_read_distinct_evidence_keep_size_and_near_sele
         view.set_mode('undecidable')
         assert view.selections[group_id]=={first.key}
         assert view.selection_revision==revision
-        assert '決められないもの（1）' in view.mode_buttons['undecidable'].text
+        assert_mode_label(view, 'undecidable', '1')
         view.filter('102')  # Original undecidable search is candidate work_id.
         assert '1 / 1 組' in view.undecidable_notice.text
         view.filter('known artist')
@@ -157,7 +144,7 @@ async def test_managed_mode_discloses_missing_legacy_db_and_keeps_near_available
         assert view.undecidable_state=='unavailable'
         assert '未接続' in view.undecidable_notice.text
         assert not list(view.undecidable_rows.descendants())
-        assert '（–）' in view.mode_buttons['undecidable'].text
+        assert_mode_label(view, 'undecidable', '–')
         await view.scan()
         assert view.mode_buttons['near'].enabled
         view.set_mode('near')
@@ -180,11 +167,11 @@ async def test_explicit_old_ledger_with_no_unresolved_rows_reports_verified_zero
         await loaded(view)
         assert view.undecidable_state=='ready'
         assert view.undecidable_groups==()
-        assert view.mode_buttons['undecidable'].text.endswith('（0）')
-        assert '決められないものはありません' in [
+        assert_mode_label(view, 'undecidable', '0')
+        assert '自動判定できないものはありません' in [
             node.text for node in view.undecidable_rows.descendants() if isinstance(node,ui.label)
         ]
-        assert view.mode_buttons['near'].text.endswith('（–）')
+        assert_mode_label(view, 'near', '–')
     finally:
         client.delete()
 
@@ -201,7 +188,7 @@ async def test_bad_legacy_snapshot_never_becomes_zero_and_retry_recovers():
         await loaded(view)
         assert view.undecidable_state=='error' and '読み込めませんでした' in view.undecidable_notice.text
         assert view.undecidable_groups is None
-        assert '（–）' in view.mode_buttons['undecidable'].text
+        assert_mode_label(view, 'undecidable', '–')
         await view.scan()
         view.set_mode('near')
         assert len(view.thumbnails)==4
@@ -245,4 +232,77 @@ async def test_inactive_stale_undecidable_read_cannot_repaint_new_visit():
         assert not view.active and view.closed
     finally:
         release.set()
+        client.delete()
+
+
+@pytest.mark.asyncio
+async def test_changed_selection_during_confirm_cannot_move_stale_items():
+    from threading import Event
+    from types import SimpleNamespace
+
+    source = StubSource()
+    entered_plan, release_plan = Event(), Event()
+    planned, moved = [], []
+    excluded_group, kept_group = source.near.groups
+    excluded, kept = excluded_group.items[0], kept_group.items[0]
+
+    def plan(scan, selected, query):
+        planned.append(selected)
+        if len(planned) == 1:
+            entered_plan.set()
+            if not release_plan.wait(15):
+                raise TimeoutError('test did not release the first plan')
+        groups = tuple(g for g in scan.groups if g.group_id in selected)
+        items = tuple(item for g in groups for item in g.items
+                      if item.key in selected[g.group_id])
+        return SimpleNamespace(mutation_allowed=True, groups=groups, items=items,
+                               remaining=groups, bytes_count=1, backup_bytes=0,
+                               scan_id=scan.scan_id)
+
+    source.plan = plan
+    source.execute = lambda *args, **kwargs: moved.append((args, kwargs))
+    client = Client(ui.page('/_d5_inflight_selection'))
+    task = None
+    try:
+        with client:
+            view = DuplicateView(source)
+            view.set_active(True)
+            await loaded(view)
+            await view.scan()
+            view.set_mode('near')
+            rev = view.selection_revision
+            view.toggle(excluded_group.group_id, excluded.key, True, rev)
+            view.toggle(kept_group.group_id, kept.key, True, rev)
+            task = asyncio.create_task(view.confirm())
+            assert await asyncio.to_thread(entered_plan.wait, 10)
+            assert not task.done() and view.busy
+            view.toggle(excluded_group.group_id, excluded.key, False, rev)
+            release_plan.set()
+            await asyncio.wait_for(task, 10)
+
+            before = {excluded_group.group_id: frozenset({excluded.key}),
+                      kept_group.group_id: frozenset({kept.key})}
+            after = {kept_group.group_id: frozenset({kept.key})}
+            assert planned == [before]
+            assert not view.busy and not view._planning_selection
+            assert view._selected() == after
+            assert view._confirmation is None
+            assert not view.confirm_dialog.value
+            assert view.notice.text.startswith('選択が変わりました。')
+            await view.execute_confirmation()
+            assert moved == []
+
+            # The guarded path must still allow an explicit fresh confirmation.
+            await view.confirm()
+            assert planned == [before, after]
+            assert view._confirmation is not None
+            assert view._confirmation[0].items == (kept,)
+            assert view.confirm_dialog.value
+            view.cancel_confirmation()
+            assert moved == []
+            view.close()
+    finally:
+        release_plan.set()
+        if task is not None and not task.done():
+            await asyncio.gather(task, return_exceptions=True)
         client.delete()

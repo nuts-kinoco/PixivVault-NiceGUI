@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import inspect
 
+from .acquisition_stop import propagate_stop, stop_code
 from .learning_service import notify_shadow
 from .library_media_registry import PinnedLibraryImages
 from .remote_media import RemoteBookmarkImages, RemoteImageNotFound
@@ -66,6 +67,7 @@ class PrefetchResult:
     status: str
     fetched: int=0
     failed: int=0
+    stop_status: int | None = None
 
 
 class LearningImagePrefetch:
@@ -78,6 +80,8 @@ class LearningImagePrefetch:
         self.thumbnail_candidates = frozenset()
         self.queue=();self.active=False;self.closed=False;self.running=False
         self._generation=0
+        # Keep the acquisition signal separate from per-work lookup statistics.
+        self.terminal_stop: PrefetchResult | None = None
 
     def configure(self):
         values=self.preferences.snapshot().values
@@ -126,7 +130,8 @@ class LearningImagePrefetch:
         try:
             image = await asyncio.to_thread(fetch)
             checkpoint()
-        except Exception:
+        except Exception as error:
+            propagate_stop(error)
             return  # Optional analysis must not replace the normal prefetch result.
         if image is not None:
             notify_shadow(submit, work_id, 0, image, route='prefetch_thumbnail')
@@ -134,6 +139,7 @@ class LearningImagePrefetch:
     async def run(self):
         if self.running:return PrefetchResult('busy')
         if self.closed or not self.active:return PrefetchResult('stopped')
+        self.terminal_stop = None
         self.running=True;fetched=failed=0;attempted=set()
         try:
             while not self.closed and self.active:
@@ -147,11 +153,14 @@ class LearningImagePrefetch:
                 if self.pin.prefetch_stats()['full']:return PrefetchResult('full',fetched,failed)
                 attempted.add(target)
                 epoch=self._generation
+                resolving_metadata = False
                 try:
                     await self._prefetch_thumbnail(target, epoch)
                     if self.closed or not self.active or epoch != self._generation or target not in self.queue:
                         continue
                     image = None
+                    needs_metadata = getattr(self.pin, 'needs_metadata', None)
+                    resolving_metadata = bool(needs_metadata and needs_metadata(target))
                     on_image = (notify_shadow(self.image_observer, route='prefetch_observer')
                                 if self.image_observer is not None else self.on_image)
                     if on_image is None:
@@ -161,7 +170,19 @@ class LearningImagePrefetch:
                 except RemoteImageNotFound:
                     failed += 1
                     continue
-                except Exception:
+                except Exception as error:
+                    reason = stop_code(error)
+                    if reason:
+                        self.stop()
+                        status = error.status_code if reason == 'network_stopped' else None
+                        self.terminal_stop = PrefetchResult(reason, fetched, failed, status)
+                        # Keep the original per-work result: a failed initial
+                        # lookup or durable refusal counts as one failed work.
+                        # UI reads terminal_stop, never infers a retry from
+                        # these counters. No view fallback after a refusal.
+                        if resolving_metadata or reason != 'process_rate_stopped':
+                            return PrefetchResult('failed', fetched, failed + 1)
+                        return self.terminal_stop
                     failed+=1
                     return PrefetchResult('failed',fetched,failed)
                 if self.closed or not self.active or epoch!=self._generation:continue

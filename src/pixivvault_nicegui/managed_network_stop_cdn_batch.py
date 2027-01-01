@@ -15,7 +15,7 @@ from urllib.error import HTTPError
 from .gate_refusal_state import gate_refusal_scope
 from .image_concurrency import CDN_PREPARATION_SLOTS, DisplayImageConcurrency
 from .managed_network_stop_gate import (
-    ManagedNetworkGateBusy, ManagedNetworkGateStorageError, ManagedNetworkStopped,
+    ManagedNetworkGateBusy, ManagedNetworkGateStorageError, ManagedNetworkStopped, RetryAfterPending,
     STOP_STATUSES, _attach_gate_cleanup, _carry_gate_cleanup, _http_gate_rejection,
     _display_stop_turn, _report_stop_authority, _run_gate_cleanup, _serial_stop_pending,
 )
@@ -140,7 +140,9 @@ class _Batch:
     def require_storage(self):
         if self.failure is not None:
             error = self.failure
-            if isinstance(error, (ManagedNetworkGateBusy, ManagedNetworkStopped)):
+            if isinstance(error, RetryAfterPending):
+                failure = RetryAfterPending(error.remaining)
+            elif isinstance(error, (ManagedNetworkGateBusy, ManagedNetworkStopped)):
                 failure = (ManagedNetworkStopped(error.status_code, authority=error.authority)
                            if isinstance(error, ManagedNetworkStopped) else
                            ManagedNetworkGateBusy(str(error), authority=error.authority))
@@ -196,10 +198,21 @@ class _Batch:
                 owner.abort()
         return rejection
 
-    def settle_error(self, error):
+    def settle_error(self, exchange, error):
+        from .job_service import JobCancelled, JobRequestPaused
+        from .request_policy import _SerialGetNotSent
+
         cleanup = _cleanup_unverified(error)
+        # Only the actual owned request can attest that a local checkpoint
+        # stopped it before the socket send boundary. An opaque callback, a
+        # possibly-sent request or any teardown/STOP evidence stays fenced.
+        owner = exchange.owner
+        cause = error.error if isinstance(error, _SerialGetNotSent) else error
+        known_unsent = (self.admission._owned_wire and owner is not None
+                        and not owner.send_started and not owner.response_started
+                        and isinstance(cause, (JobCancelled, JobRequestPaused)))
         unknown = (getattr(error, 'stop_status_unverified', False)
-                   or not isinstance(error, (PixivReadError, TimeoutError)))
+                   or (not known_unsent and not isinstance(error, (PixivReadError, TimeoutError))))
         with self.changed:
             if cleanup or unknown:
                 self.retain = True
@@ -245,6 +258,12 @@ class ParallelCdnRequests:
 
     @contextmanager
     def owner_context(self, batch):
+        from .native_get_drain import owns_shared_get
+        with owns_shared_get(), self._drain_owned_context(batch):
+            yield
+
+    @contextmanager
+    def _drain_owned_context(self, batch):
         from .managed_network_stop_shared_transport import _transfer_known_stop
 
         shared, local = self.shared, self.local
@@ -342,6 +361,11 @@ class ParallelCdnRequests:
                 _attach_gate_cleanup(primary, batch.final_error)
 
     def __call__(self, request, timeout, limit, deadline):
+        from .native_get_drain import owns_shared_get
+        with owns_shared_get():
+            return self._owned_call(request, timeout, limit, deadline)
+
+    def _owned_call(self, request, timeout, limit, deadline):
         _validate_destination(request.full_url, 'image')
         if (request.get_method() != 'GET' or request.data is not None
                 or request.has_header('Cookie') or request.has_header('Authorization')):
@@ -356,6 +380,7 @@ class ParallelCdnRequests:
                 # keep the current batch open ahead of a waiting serial GET.
 
     def _dispatch(self, request, timeout, limit, deadline):
+        from .retry_after import retry_owner
         exchange = self._join(deadline)
         batch = exchange.batch
         primary = None
@@ -370,7 +395,8 @@ class ParallelCdnRequests:
             observe_token = _HTTP_STOP_OBSERVER.set(exchange.observe)
             exchange_token = _ACTIVE_CDN_EXCHANGE.set(exchange)
             try:
-                return self._read(exchange, request, timeout, limit, deadline)
+                with retry_owner(self.shared, lock=batch.changed):
+                    return self._read(exchange, request, timeout, limit, deadline)
             finally:
                 _ACTIVE_CDN_EXCHANGE.reset(exchange_token)
                 _HTTP_STOP_OBSERVER.reset(observe_token)
@@ -395,7 +421,7 @@ class ParallelCdnRequests:
                         exchange.observe(error.status_code)
                 raise
         except BaseException as error:
-            batch.settle_error(error)
+            batch.settle_error(exchange, error)
             if exchange.observed is None:
                 raise
             with batch.changed:

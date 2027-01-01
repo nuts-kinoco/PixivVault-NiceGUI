@@ -31,8 +31,9 @@ def test_shipped_expectations_load_and_cover_every_nav_tab_and_settings():
         ids = data["screens"][tab]["testids"]
         assert ids, tab  # a screen with no expected element would never fail
     assert data["screens"]["startup"]["kind"] == "startup"
-    # header items the task names: auth label, DB banner, borrow toggle
-    for needed in ("auth-status", "db-status-banner", "premium-borrow-toggle"):
+    # The production DB banner is absent during ordinary managed startup.
+    assert "db-status-banner" not in data["global"]["testids"]
+    for needed in ("auth-status", "premium-borrow-toggle"):
         assert needed in data["global"]["testids"]
 
 

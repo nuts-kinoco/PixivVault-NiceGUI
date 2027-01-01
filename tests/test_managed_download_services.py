@@ -30,7 +30,7 @@ class FakeSource:
 
     def verify_identity(self):
         self.calls.append("identity")
-        self._verified_identity = '12'
+        self._verified_identity = "12"
         return self._verified_identity
 
     def get_bookmarked_works(self, identity, rest_type):

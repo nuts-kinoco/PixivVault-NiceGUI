@@ -192,34 +192,20 @@ def test_old_learning_capture_cannot_erase_new_exposure_gap(tmp_path, monkeypatc
 def test_gpu_worker_uses_token_lease_without_pixiv_dispatch(tmp_path, monkeypatch, failure):
     from struct import pack
 
-    trace = tmp_path / 'lease.trace'
-    script = tmp_path / 'lease.py'
-    script.write_text("""
-import argparse
-import json
-from pathlib import Path
-from time import time
+    from contextlib import contextmanager
+    events = []
 
-parser = argparse.ArgumentParser()
-parser.add_argument('command', choices=('acquire', 'release'))
-parser.add_argument('--owner', required=True)
-parser.add_argument('--pid', required=True, type=int)
-parser.add_argument('--vram-gib')
-parser.add_argument('--minutes')
-parser.add_argument('--wait')
-parser.add_argument('--token')
-args = parser.parse_args()
-assert args.owner == 'PV' and args.pid > 0
-if args.command == 'acquire':
-    assert args.token is None
-    print('acquired', json.dumps({'token': 'synthetic-grant', 'expires': time() + 120}))
-else:
-    assert args.token == 'synthetic-grant'
-with Path(__file__).with_suffix('.trace').open('a') as output:
-    output.write(args.command + '\\n')
-""", encoding='utf-8')
-    lease = gpu_arbiter.SharedGpuLease(script)
-    monkeypatch.setattr(gpu_arbiter, 'SharedGpuLease', lambda: lease)
+    class Lease:
+        @contextmanager
+        def acquire(self, cancel):
+            events.append('acquire')
+            try:
+                yield SimpleNamespace(expires=gpu_arbiter.time() + 600, renew=lambda: gpu_arbiter.time() + 600)
+            finally:
+                events.append('release')
+
+    arbiter = gpu_arbiter.GpuInferenceArbiter(shared_lease=Lease())
+    monkeypatch.setattr(wiring, 'DEFAULT_GPU_ARBITER', arbiter)
     dispatched = []
 
     def transport(request, *_):
@@ -229,23 +215,30 @@ with Path(__file__).with_suffix('.trace').open('a') as output:
     class Predictor:
         def __init__(self, *_, provider, **__):
             assert provider == 'cuda'
-            assert trace.read_text().splitlines() == ['acquire']
+            self.resident = False
 
         def infer_with_meta(self, _image):
-            assert trace.read_text().splitlines() == ['acquire']
-            if failure:
-                raise wiring.EgaraInferenceError('synthetic prediction failure')
-            return {wiring.STYLE: pack('<1024f', 1., *([0.] * 1023))}, 'cuda'
+            with arbiter.acquire(self):
+                assert events == ['acquire']
+                arbiter.retain_session(self)
+                self.resident = True
+                if failure:
+                    raise wiring.EgaraInferenceError('synthetic prediction failure')
+                return {wiring.STYLE: pack('<1024f', 1., *([0.] * 1023))}, 'cuda'
 
         def close(self):
-            with trace.open('a') as output:
-                output.write('close\n')
+            if self.resident:
+                events.append('close')
+                self.resident = False
+                arbiter.forget_session(self)
+
+        release_session = close
 
     monkeypatch.setattr(wiring, 'EgaraInference', Predictor)
     services = _services(tmp_path, transport)
     worker = services.visual_preference_worker
     try:
-        assert not trace.exists() and worker._thread is None
+        assert not events and worker._thread is None
         services.start_visual_preference()
         assert worker.submit_image('1', 0, SimpleNamespace(variant='regular_view', data=png()))
         if failure:
@@ -255,7 +248,7 @@ with Path(__file__).with_suffix('.trace').open('a') as output:
             wait_for(lambda: worker.store.progress()[0] == 1)
     finally:
         services.close()
-    assert trace.read_text().splitlines() == ['acquire', 'close', 'release']
+    assert events == ['acquire', 'close', 'release']
     assert dispatched == []
 
 
@@ -274,12 +267,20 @@ async def test_busy_gpu_keeps_base_recommendations_without_extra_get(tmp_path, m
             gpu_arbiter.check_gpu_stop(cancel)
             yield
 
-    def predictor(*_, **__):
-        predictor_called.set()
-        raise AssertionError('predictor loaded on a busy GPU')
+    arbiter = gpu_arbiter.GpuInferenceArbiter(shared_lease=BusyLease())
 
-    monkeypatch.setattr(gpu_arbiter, 'SharedGpuLease', BusyLease)
-    monkeypatch.setattr(wiring, 'EgaraInference', predictor)
+    class Predictor:
+        def __init__(self, *_a, **_kw):
+            pass
+        def infer_with_meta(self, _image):
+            with arbiter.acquire(self):
+                predictor_called.set()
+                raise AssertionError('native inference ran on a busy GPU')
+        def close(self):
+            pass
+
+    monkeypatch.setattr(wiring, 'DEFAULT_GPU_ARBITER', arbiter)
+    monkeypatch.setattr(wiring, 'EgaraInference', Predictor)
     sent = []
     image = png()
 
