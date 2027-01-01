@@ -205,6 +205,61 @@ def validate(self, database):
     assert not _sidecar_sql_references(tree, 'other.py')
 
 
+def _retained_queue_sql(tree, relative):
+    """Identify the single history read on the in-memory portable queue copy."""
+    found = {}
+    if relative != 'job_service.py':
+        return found
+    for fn in tree.body:
+        if not isinstance(fn, ast.FunctionDef) or fn.name != 'portable_retained_queue':
+            continue
+        for block in fn.body:
+            if not isinstance(block, ast.With) or len(block.items) != 1:
+                continue
+            item = block.items[0]
+            if not (isinstance(item.optional_vars, ast.Name) and item.optional_vars.id == 'target'
+                    and ast.unparse(item.context_expr) == "closing(sqlite3.connect(':memory:'))"):
+                continue
+            if any(isinstance(n, ast.Name) and n.id == 'target' and isinstance(n.ctx, (ast.Store, ast.Del))
+                   for stmt in block.body for n in ast.walk(stmt)):
+                continue
+            # Only the direct iteration source, never a nested function or captured callback.
+            for stmt in block.body:
+                if not isinstance(stmt, ast.Assign) or not isinstance(stmt.value, ast.ListComp):
+                    continue
+                call = stmt.value.generators[0].iter
+                if isinstance(call, ast.Call) and ast.unparse(call) == "target.execute('SELECT job_id FROM job_history')":
+                    found[call.func] = (relative, fn.name, call.func.value.id, call.args[0].value)
+    return found
+
+
+@pytest.mark.parametrize('variant', [
+    'owned', 'other-file', 'other-function', 'other-db', 'rebound', 'other-query',
+    'dynamic-query', 'callback', 'additional-callback', 'duplicate',
+])
+def test_retained_queue_sql_guard_is_exact(variant):
+    call = "target.execute('SELECT job_id FROM job_history')"
+    line = f"        invalid = [jid for jid, in {call} if jid not in history]\n"
+    body = line
+    if variant == 'rebound':
+        body = '        target = other\n' + line
+    elif variant in ('other-query', 'dynamic-query'):
+        body = line.replace(call, "target.execute('SELECT 1')" if variant == 'other-query' else 'target.execute(query)')
+    elif variant == 'callback':
+        body = '        callback = target.execute\n'
+    elif variant == 'additional-callback':
+        body += '        callback = target.execute\n'
+    elif variant == 'duplicate':
+        body += line
+    owner = 'other' if variant == 'other-function' else 'portable_retained_queue'
+    db = 'file.db' if variant == 'other-db' else ':memory:'
+    tree = ast.parse(f"def {owner}():\n    with closing(sqlite3.connect({db!r})) as target:\n" + body)
+    allowed = _retained_queue_sql(tree, 'other.py' if variant == 'other-file' else 'job_service.py')
+    refs = {n for n in ast.walk(tree) if isinstance(n, ast.Attribute) and n.attr == 'execute'}
+    # Same two conditions as the real gate: one identified read, no unexpected raw call.
+    assert (len(allowed) == 1 and not refs.difference(allowed)) == (variant == 'owned')
+
+
 def test_only_shared_action_request_can_call_pixiv_execute():
     root = Path(__file__).resolve().parents[1] / 'src' / 'pixivvault_nicegui'
     # SQL receivers are allowed only in their current owners. Match the other
@@ -260,6 +315,7 @@ def test_only_shared_action_request_can_call_pixiv_execute():
         relative = path.relative_to(root).as_posix()
         tree = ast.parse(path.read_bytes(), filename=str(path))
         backup_sql = _backup_sql_references(tree, relative)
+        backup_sql.update(_retained_queue_sql(tree, relative))
         portable_sql = _portable_backup_sql(tree, relative)
         sidecar_sql = _sidecar_sql_references(tree, relative)
         ai_sql = {node.func: ast.unparse(node) for node in ast.walk(tree)
@@ -310,6 +366,7 @@ def test_only_shared_action_request_can_call_pixiv_execute():
         (*copy, 'dst', 'PRAGMA integrity_check'),
         (*verify, 'conn', 'PRAGMA query_only=ON'),
         (*verify, 'conn', 'PRAGMA integrity_check'),
+        ('job_service.py', 'portable_retained_queue', 'target', 'SELECT job_id FROM job_history'),
     ])
     assert sorted(sidecar_calls) == sorted([
         ('require_main_bootstrap', "connection.execute('PRAGMA journal_mode')"),
