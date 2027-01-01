@@ -162,6 +162,14 @@ def portable_retained_queue(source, retained):
                         ','.join('?' for _ in columns.split(','))+')',
                         (row for row in rows if row[id_column] in selected))
         target.commit()
+        # A broken historical publication is not evidence against its neighbours.
+        # Source is read-only: filter only this in-memory recovery copy; owner
+        # startup and all ordinary callers continue to use strict validation.
+        live, _, history = read_job_records(target, skip_invalid_history=True)
+        invalid = [jid for jid, in target.execute('SELECT job_id FROM job_history') if jid not in history]
+        target.executemany('DELETE FROM job_history WHERE job_id=?',((jid,) for jid in invalid))
+        target.executemany('DELETE FROM operations WHERE job_id=?',((jid,) for jid in invalid if jid not in live))
+        target.commit()
         read_job_records(target)
         return target.serialize()
 
@@ -178,7 +186,25 @@ def verify_job_schema(connection, *, current_only=False):
         raise JobStorageError('unverified recovery database')
 
 
-def read_job_records(connection):
+def _verified_history(jid,payload,bindings,bound):
+    if len(payload)>8192:raise ValueError()
+    item=_decode_job(payload)
+    if (item.job_id!=jid or jid not in bound or item.state not in ('done','error','stopped')
+        or type(item.attempt) is not int or item.attempt<1
+        or type(item.revision) is not int or item.revision<1
+        or type(item.control_revision) is not int or item.control_revision<1
+        or type(item.done) is not int or type(item.total) is not int or not 0<=item.done<=item.total):raise ValueError()
+    if re.fullmatch(r'[a-f0-9]{32}',jid) is None:raise ValueError()
+    _plain(item.kind,maximum=32);_plain(item.target_id,maximum=128);_plain(item.title,empty=True)
+    _plain(item.error_code,maximum=128,empty=True)
+    if item.result is not None:_plain(item.result,maximum=2048,empty=True)
+    if item.paused_from is not None:raise ValueError()
+    fingerprint=json.dumps((item.kind,item.target_id,item.title),ensure_ascii=True)
+    if (jid,fingerprint) not in bindings:raise ValueError()
+    return item
+
+
+def read_job_records(connection, *, skip_invalid_history=False):
     try:
         jobs = {}
         for job_id, payload in connection.execute("SELECT job_id,payload FROM jobs ORDER BY ordinal"):
@@ -208,21 +234,10 @@ def read_job_records(connection):
         historical = (connection.execute('SELECT job_id,payload FROM job_history') if
                       connection.execute('PRAGMA user_version').fetchone()[0] != 1 else ())
         for jid,payload in historical:
-            if len(payload)>8192:raise ValueError()
-            item=_decode_job(payload)
-            if (item.job_id!=jid or jid not in bound or item.state not in ('done','error','stopped')
-                or type(item.attempt) is not int or item.attempt<1
-                or type(item.revision) is not int or item.revision<1
-                or type(item.control_revision) is not int or item.control_revision<1
-                or type(item.done) is not int or type(item.total) is not int or not 0<=item.done<=item.total):raise ValueError()
-            if re.fullmatch(r'[a-f0-9]{32}',jid) is None:raise ValueError()
-            _plain(item.kind,maximum=32);_plain(item.target_id,maximum=128);_plain(item.title,empty=True)
-            _plain(item.error_code,maximum=128,empty=True)
-            if item.result is not None:_plain(item.result,maximum=2048,empty=True)
-            if item.paused_from is not None:raise ValueError()
-            fingerprint=json.dumps((item.kind,item.target_id,item.title),ensure_ascii=True)
-            if (jid,fingerprint) not in bindings:raise ValueError()
-            history[jid]=item
+            try:
+                history[jid]=_verified_history(jid,payload,bindings,bound)
+            except (ValueError,TypeError,KeyError):
+                if not skip_invalid_history:raise
         return jobs, operations, history
     except (ValueError, TypeError, sqlite3.Error):
         raise JobStorageError("saved job state rejected") from None

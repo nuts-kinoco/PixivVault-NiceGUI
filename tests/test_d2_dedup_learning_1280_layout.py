@@ -358,6 +358,37 @@ def test_compact_shared_stop_leaves_navigation_and_recovery_reachable(page_1280)
         expect(page.get_by_test_id('shared-get-recovery-unavailable')).to_be_visible()
 
 
+
+def test_compact_focused_navigation_stays_visible_on_resize(page_1280):
+    page, expect, _ = page_1280
+    page.set_viewport_size({'width': 628, 'height': 620})
+    page.goto(page.url + '&_d2_retry=shared', wait_until='domcontentloaded')
+    page.wait_for_function('window.did_handshake === true', timeout=10000)
+    expect(page.get_by_test_id('request-retry-status')).to_have_text('前の通信結果が不明。詳細を確認')
+    toggle = page.get_by_test_id('nav-toggle')
+    toggle.press('Enter')
+    expect(toggle).to_contain_text('画面一覧を閉じる')
+    target = page.get_by_test_id('tab-bookmarks')
+    for _ in range(14):
+        if target.evaluate('el => document.activeElement === el'):
+            break
+        page.keyboard.press('Tab')
+    expect(target).to_be_focused()
+    expect(target).to_be_in_viewport()
+    page.set_viewport_size({'width': 628, 'height': 394})
+    # Existing focus should be visible and usable without pressing Tab again.
+    expect(target).to_be_focused()
+    expect(target).to_be_in_viewport()
+    assert target.evaluate('''el => {
+        const b=el.getBoundingClientRect();
+        return b.top >= 0 && b.bottom <= innerHeight &&
+            el.contains(document.elementFromPoint((b.left+b.right)/2, (b.top+b.bottom)/2));
+    }''')
+    target.click(trial=True)
+    page.keyboard.press('Escape')
+    expect(toggle).to_be_focused()
+
+
 if __name__ == '__main__':
     assert len(sys.argv) == 4 and sys.argv[1] == '--serve-port'
     serve_port = p5.serve_port

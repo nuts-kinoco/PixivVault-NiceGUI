@@ -73,7 +73,9 @@ def verify(stage, records, targets):
             for row in rows:
                 intent = ManagedNovelJobs.accepted_intent(journal,row,by_job.get(row.job_id,()))
                 stored = journal['jobs'].get(row.job_id)
-                if stored: require(stored['fingerprint'] == ManagedNovelJobs._fingerprint(row,intent))
+                if stored:
+                    require(stored['fingerprint'] == ManagedNovelJobs._fingerprint(row,intent))
+                    require(ManagedNovelJobs.publication_within_attempt(row,stored['pending']))
                 if row.state != 'done': continue
                 require(intent.target in journal['active'])
                 proof = journal['jobs'][row.job_id]['pending']

@@ -496,13 +496,16 @@ class ManagedNovelJobs:
             "job_id": job.job_id, "fingerprint": row["fingerprint"], "proof": proof}
         self._write(value)
 
+    @staticmethod
+    def publication_within_attempt(job, pending):
+        return pending is None or pending['attempt'] <= job.attempt
+
     def _restore(self):
         for job in self.jobs.snapshot():
             intent = self._intent(job)
             self._bind(job, intent)
             pending = self._journal["jobs"][job.job_id]["pending"]
-            if pending is not None:
-                _require(pending["attempt"] <= job.attempt)
+            _require(self.publication_within_attempt(job, pending))
             if job.state == "done":
                 _require(pending is not None and job.result == pending["relative_receipt"])
                 _require(self._verified(intent, pending) is not None)

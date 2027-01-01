@@ -690,6 +690,9 @@ class DemoShell:
         except OSError:
             backing_up = False
             backup_reason = 'バックアップ元を確認できません。保存先の接続と読み取り権限を確認してください。'
+        except (ValueError, RecursionError):
+            backing_up = False
+            backup_reason = 'バックアップ元の保存記録を読み取れません。設定と復元ガイドは利用できます。'
         return dict(
             novel_notice=getattr(services, 'novel_startup_notice', lambda: '')(),
             clear_cache=services.clear_shared_image_cache if services.shared_image_cache else None,

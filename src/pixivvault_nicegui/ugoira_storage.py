@@ -119,10 +119,33 @@ def portable_guard_value(path):
     with _GUARD_STATE:
         if key in _HELD_GUARDS:
             return b'0'
-    # No confirmed same-process owner: validate using the owner's ordinary,
-    # read-only, nonblocking acquisition. Never guess or replace a foreign byte.
-    with _owner_lock(path.parent,create=False):
-        return b'0'
+    # Never reserve the writer's byte during collection. An unlocked
+    # corrupt guard still fails; a real Windows byte-range lock can be
+    # identified separately from general access denial, read or disk errors.
+    with path.open('rb', buffering=0) as stream:
+        opened=os.fstat(stream.fileno())
+        if (opened.st_dev,opened.st_ino,opened.st_nlink,opened.st_size) != (*key,1,1):
+            raise UgoiraStorageError()
+        if not _portable_guard_is_valid(stream):
+            raise UgoiraStorageError()
+    return b'0'
+
+
+def _portable_guard_is_valid(stream):
+    if os.name!='nt':
+        return stream.read(2)==b'0'
+    import ctypes, msvcrt
+    from ctypes import wintypes as T
+    read=ctypes.WinDLL('kernel32',use_last_error=True).ReadFile
+    read.argtypes=[T.HANDLE,T.LPVOID,T.DWORD,ctypes.POINTER(T.DWORD),T.LPVOID]
+    read.restype=T.BOOL
+    buf=ctypes.create_string_buffer(2);count=T.DWORD()
+    if read(msvcrt.get_osfhandle(stream.fileno()),buf,2,ctypes.byref(count),None):
+        return count.value==1 and buf.raw[:1]==b'0'
+    code=ctypes.get_last_error()
+    if code==33: # ERROR_LOCK_VIOLATION; checked owner marker, file identity and length.
+        return True
+    raise ctypes.WinError(code)
 
 @contextmanager
 def _owner_lock(root: Path, *, create: bool = True):

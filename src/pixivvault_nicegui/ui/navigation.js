@@ -4,6 +4,24 @@
     const root = node => node?.closest?.('[data-pv-navigation]');
     const toggle = region => region?.querySelector('[data-testid=nav-toggle]');
     const opened = region => toggle(region)?.getAttribute('aria-expanded') === 'true';
+    // A compact menu can extend beyond the short shell. Native Tab scrolling
+    // is not repeated when the viewport shrinks after focus has already moved.
+    function revealFocusedTab() {
+        if (!narrow.matches) return;
+        const tab = document.activeElement?.closest?.('.pv-nav .pv-tab');
+        if (!tab || !opened(root(tab)) || !tab.matches(':focus-visible')) return;
+        const bounds = tab.getBoundingClientRect();
+        const menu = tab.closest('.pv-nav').getBoundingClientRect();
+        if (bounds.top < Math.max(0, menu.top) || bounds.bottom > Math.min(innerHeight, menu.bottom))
+            tab.scrollIntoView({block: 'nearest', inline: 'nearest', behavior: 'instant'});
+    }
+    document.addEventListener('focusin', event => {
+        if (narrow.matches && event.target.closest?.('.pv-nav .pv-tab'))
+            requestAnimationFrame(revealFocusedTab);
+    });
+    window.addEventListener('resize', () => {
+        if (narrow.matches) requestAnimationFrame(revealFocusedTab);
+    });
     function setOpen(region, value, restore = false) {
         const button = toggle(region);
         if (!button) return;
