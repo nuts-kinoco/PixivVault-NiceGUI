@@ -779,7 +779,7 @@ class ManagedNovelJobs:
             active = deepcopy(self._journal["active"].get(target))
             if active is None:
                 return None
-            accepted = self.active_intent(self._journal,target,active)
+            accepted = ManagedNovelJobs.active_intent(self._journal,target,active)
         # Never wait for the storage writer while holding the journal lock:
         # save's pre-rename hook needs the journal while owning storage.
         saved = self._verified(accepted, active["proof"])
