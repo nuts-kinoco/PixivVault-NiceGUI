@@ -12,7 +12,7 @@ import pytest
 from pixivvault_nicegui import lightweight_backup as backup
 from pixivvault_nicegui.managed_novel_jobs import ManagedNovelJobs, NovelJobIntent, PinnedNovelSource
 from pixivvault_nicegui.novel_save_presentation import NovelSavePresentation
-from test_rev233_portable_records import guide_locations, profile
+from test_rev233_portable_records import app, guide_locations, profile
 from test_rev247_live_recovery import settled
 
 FORMATS = {'101': 'TXT', '102': 'EPUB', '103': 'BOTH'}
@@ -115,10 +115,11 @@ def check_archive(saved, payloads):
     return unit
 
 
-@pytest.mark.parametrize('reason', ['history', 'missing'])
-def test_pinned_output_names_survive_retained_roundtrip(tmp_path_factory, reason, record_property):
+@pytest.mark.parametrize(('reason', 'authenticated'), [('history', True), ('missing', True), ('history', False)])
+def test_pinned_output_names_survive_retained_roundtrip(tmp_path_factory, reason, authenticated, record_property):
     area = tmp_path_factory.mktemp('q1')
-    p, q = profile(area / 'src'), profile(area / 'dst')
+    p, q = profile(area / 'src'), profile(area / 'dst', authenticated=authenticated)
+    reopen = native if authenticated else app
     root = p.roots['novel_download_root']
     payloads, reader, calls_before = source_works(root, reason)
     assert len(payloads) == 6
@@ -129,12 +130,12 @@ def test_pinned_output_names_survive_retained_roundtrip(tmp_path_factory, reason
         out = area / 'backup'
         out.mkdir()
         archive = check_archive(s.create_lightweight_backup(out), payloads)
-    with closing(native(q)) as new:
+    with closing(reopen(q)) as new:
         dest = guide_locations(new)['data/jobs/novels']
         assert dest == q.roots['novel_download_root']
     shutil.copytree(archive, dest, dirs_exist_ok=True)
-    with closing(native(q)) as restored:
-        assert restored.novel_jobs is not None
+    with closing(reopen(q)) as restored:
+        assert (restored.novel_jobs is not None) == authenticated
         assert_books(restored)
         out = area / 'next'
         out.mkdir()

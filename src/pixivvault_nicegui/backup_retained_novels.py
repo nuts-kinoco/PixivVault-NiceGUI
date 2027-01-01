@@ -30,6 +30,7 @@ def records(services,root):
     mark=io/RECOVERY
     if not isolated and not mark.is_file():return False,[]
     from .novel_storage import ROOT_MARKER
+    read_only = False
     if isolated:
         readers=getattr(services,'_retained_novels',None)
         pairs=readers.read_sources(None) if readers else ()
@@ -39,13 +40,25 @@ def records(services,root):
         wanted=None
     else:
         owner=getattr(services,'novel_jobs',None)
-        if owner is None:return False,[]
+        readers=getattr(services,'_retained_novels',None)
+        if owner is None and readers is None:return False,[]
         from .lightweight_backup import _reject_links
         _reject_links(mark,require_regular=True)
         manifest=json.loads(_read_bounded(mark,_MAX_LEDGER))
         if not isinstance(manifest,dict) or set(manifest)!={'version','works'} or manifest['version']!=1 or not isinstance(manifest['works'],dict):
             raise ValueError('invalid retained novel source index')
-        wanted=manifest['works'];items=owner.saved_entries()
+        wanted = manifest['works']
+        if owner is None:
+            # A portable restore may be reopened before its writer is
+            # configured. Verify its bodies without pruning its restored queue.
+            read_only = True
+            group = next((pair for pair in readers.read_sources(None, only_parent=root.parent.parent)
+                          if logical_path(pair[0].root) == root), None)
+            if not wanted or group is None or not group[1]:
+                raise ValueError('restored retained novel source unavailable')
+            owner, items = group
+        else:
+            items = owner.saved_entries()
     if not items:return isolated,[]
     journal_file=io/'novel-journal.json'
     journal=ManagedNovelJobs._decode_journal(_read_bounded(journal_file,_MAX_LEDGER))
@@ -74,6 +87,8 @@ def records(services,root):
             (root/relative.parent/'completion.json',(relative.parent/'completion.json').as_posix(),'json',None,None)])
         keep[key]=row; jid=row['job_id'];selected_jobs[jid]=journal['jobs'][jid]
         for op in by_spec.get(packet(intent.spec()),()):intents[op]=journal['intents'][op]
+    if read_only and keep.keys() != wanted.keys():
+        raise ValueError('incomplete restored retained novel source')
     if not keep:return isolated,[]
     index=packet({'version':1,'works':{key:row['proof']['sha256'] for key,row in keep.items()}})
     result=[(root/'novel-journal.json',RECOVERY,'json',index,None),*bodies]

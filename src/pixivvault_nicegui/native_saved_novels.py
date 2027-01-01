@@ -261,10 +261,13 @@ class RetainedNovelLibrary:
             return (owner is not None and self._readers.get(getattr(owner, 'parent', None)) is owner
                     and (self.startup is None or not self.startup.failed))
 
-    def read_sources(self, active_owner):
+    def read_sources(self, active_owner, *, only_parent=None):
+        """Read visible novels, optionally from just one save parent."""
         with self._lock:
             result = []
             for parent in self.locations.readonly_parents(has_writer=active_owner is not None):
+                if only_parent is not None and parent != only_parent:
+                    continue
                 try:
                     if self.startup is not None:
                         if self.startup.failed or parent not in self._verified:

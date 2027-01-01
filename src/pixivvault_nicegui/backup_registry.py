@@ -94,17 +94,33 @@ def default_batch_root(services, managed_root):
     anchor = following if following is not None and not getattr(services, '_native_save_generation', 0) else managed_root
     return Path(anchor).parent / 'batch-runs' if anchor is not None else None
 
-def unit_roots(services, managed):
-    from .native_profile import STORAGE_FOLDER, STORAGE_MARKER, STORAGE_IDENTITY, _owned_marker
+def unit_roots(services):
+    from .native_profile import (ROOT_NAMES, STORAGE_FOLDER, STORAGE_MARKER, STORAGE_IDENTITY,
+                                 _owned_marker, effective_native_root)
     def attr(name):
         v = getattr(services, name, None)
         return Path(v) if v is not None else None
     def effective(owner, field, fallback):
         v = getattr(getattr(services, owner, None), field, None)
         return Path(v) if v is not None else fallback
-    native = managed.parent if managed is not None and managed.parent.name == STORAGE_FOLDER else None
-    if native is not None and any(native_io_path(native / n).is_dir() for n in ('author-storage','ai-facts')):
-        _owned_marker(native_io_path(native), STORAGE_MARKER, STORAGE_IDENTITY)
+    managed = effective('managed_downloads', 'root', attr('pixiv_download_root'))
+    retained = getattr(services, '_native_saved_artworks', None)
+    retained_parent = getattr(retained, 'active_parent', None) if managed is None else None
+    if retained_parent is not None:
+        # The no-Cookie launch omits writable media roots. Use the same
+        # profile-bound current save parent as the read-only library.
+        from .native_saved_artworks import assert_native_saved_parent
+        native = assert_native_saved_parent(retained_parent, retained.profile_scope) / STORAGE_FOLDER
+        managed = native / ROOT_NAMES['pixiv_download_root']
+        native_owned = True
+    else:
+        native = managed.parent if managed is not None and managed.parent.name == STORAGE_FOLDER else None
+        native_owned = native is not None and (
+            native_io_path(native / STORAGE_MARKER).is_file()
+            or any(native_io_path(native / n).is_dir() for n in ('author-storage', 'ai-facts'))
+        )
+        if native_owned:
+            _owned_marker(native_io_path(native), STORAGE_MARKER, STORAGE_IDENTITY)
     roots = dict(managed=managed, author=native/'author-storage' if native else None,
         ai=native/'ai-facts' if native else None,
         following=effective('following_sync', 'root', attr('following_sync_root')),
@@ -120,23 +136,20 @@ def unit_roots(services, managed):
         extension=effective('extension_commands','root',managed/'extension-commands' if managed else None))
     pdb = effective('preferences','path',None)
     if pdb: roots['preferences'] = pdb.parent
-    if native is not None and native_io_path(native/STORAGE_MARKER).is_file():
+    if native_owned:
         # In native layouts unopened views may have no in-memory owner and no
         # constructor argument yet. The marked storage root is authoritative;
         # explicit per-service roots (including startup stores) still win.
-        # A retained-only novel library is not an active writer. Its unverified
-        # job database is intentionally protected, not enrolled as a new writer.
-        from .native_profile import ROOT_NAMES
-        _owned_marker(native_io_path(native), STORAGE_MARKER, STORAGE_IDENTITY)
+        profile = attr('profile_root')
+        if profile is None:
+            profile = getattr(getattr(getattr(services,'native_profile',None),'store',None),'root',None)
         for key, field in (('following','following_sync_root'), ('discovery','discovery_root'),
                 ('preferences','preferences_root'), ('recommendations','recommendation_preferences_root'),
                 ('ugoira','ugoira_root'),('exports','save_export_root'),('legacy_exports','legacy_zip_export_root')):
             if roots[key] is None:
-                from .native_profile import effective_native_root
-                profile = attr('profile_root')
-                if profile is None:
-                    profile = getattr(getattr(getattr(services,'native_profile',None),'store',None),'root',None)
                 roots[key] = effective_native_root(profile, field, native / ROOT_NAMES[field])
+        if retained_parent is not None and roots['novels'] is None:
+            roots['novels'] = native / ROOT_NAMES['novel_download_root']
     if roots['learning'] == roots['discovery']: roots['learning'] = None
     return roots
 

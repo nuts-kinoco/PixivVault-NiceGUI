@@ -34,6 +34,7 @@ _SHA256_RE = re.compile(r'[0-9a-f]{64}\Z')
 from . import backup_registry, backup_unit_verify
 from .backup_retained_novels import is_retained_body_path
 _MANAGED_RECORDS = tuple((n, backup_registry.kind(n)) for n in backup_registry.MANAGED_FIXED)
+_MANAGED_LAYOUT_DIRS = ('outputs', 'generations', 'incomplete', 'generation-incomplete')
 _MAX_MANIFEST_BYTES = 32 * 1024 * 1024
 _MAX_SINGLE_FILE_BYTES = 512 * 1024 * 1024
 _DISK_MARGIN_BYTES = 64 * 1024
@@ -101,7 +102,9 @@ RESTORE_GUIDE_SECTIONS = (
         '同じ戻し先に複数のまとまりがある場合は一緒に配置します。片方でもう片方を置き換えません。'
         '保存先にある空のフォルダも含めます。起動時ストアや個別指定のルートを使っていた場合は、その同じ種類の保存先に戻します。',
         *(f'・data/{u.destination} → PixivVault-NiceGUI/{u.native_target}' for u in backup_registry.UNITS),
-        '・管理保存領域の空フォルダ、quarantine/operations、および author-storage も一組で戻します。'
+        '・manifest のファイル一覧に空フォルダは載りません。data/storage/managed に含まれる '
+        + '、'.join(_MANAGED_LAYOUT_DIRS) + ' は空でも戻します。'
+        'quarantine/operations と author-storage も一組で戻します。'
         '別に保全した作者 ZIP は保存先フォルダ直下（PixivVault-NiceGUI の隣）に、元の名前で置きます。'
         '非ZIPの作者フォルダ「作者名(ID)」と「☆ブックマーク(ID)」も保存先直下（PixivVault-NiceGUI の隣）の元の位置に戻します。'
         '索引で同じファイルを指す作者側と☆側の組は、ハードリンク関係を保って戻します。別々のファイルとしてコピーするだけでは同じ実体になりません。'
@@ -120,7 +123,7 @@ def restore_guide_sections(services=None):
     """Return the target machine's effective roots, not the source's private paths."""
     if services is None:
         return RESTORE_GUIDE_SECTIONS
-    roots = backup_registry.unit_roots(services, _managed_root(services))
+    roots = backup_registry.unit_roots(services)
     lookup = {f'・data/{u.destination} → PixivVault-NiceGUI/{u.native_target}':
               f'・data/{u.destination} → {roots[u.root_key]}' for u in backup_registry.UNITS
               if roots.get(u.root_key) is not None}
@@ -649,13 +652,7 @@ def _add_if_file(
     targets.append(BackupTarget(category=category, source=logical_path(source), relpath=relpath, kind=kind))
 
 
-def _managed_root(services) -> Path | None:
-    managed = getattr(services, 'managed_downloads', None)
-    root = managed.root if managed is not None else getattr(services, 'pixiv_download_root', None)
-    return Path(root) if root else None
-
-
-def collect_service_backup_targets(services, *, _only_roots=None) -> tuple[tuple[BackupTarget, ...], tuple[Path, ...]]:
+def collect_service_backup_targets(services, *, _only_roots=None, _roots=None) -> tuple[tuple[BackupTarget, ...], tuple[Path, ...]]:
     """Collect allowlisted lightweight data files from ApplicationServices (no images/secrets)."""
     targets: list[BackupTarget] = []
     seen: set[str] = set()
@@ -684,7 +681,7 @@ def collect_service_backup_targets(services, *, _only_roots=None) -> tuple[tuple
     if native_profile is not None and getattr(native_profile, 'store', None) is not None:
         protect(native_profile.store.root)
 
-    roots = backup_registry.unit_roots(services, _managed_root(services))
+    roots = backup_registry.unit_roots(services) if _roots is None else _roots
     for unit in backup_registry.UNITS:
         if _only_roots is not None and unit.root_key not in _only_roots:
             continue
@@ -777,13 +774,15 @@ def create_service_backup(services, destination, *, _before_publish=None):
     """Try a verified cut from owner indices to immutable records, without blocking jobs."""
     from .managed_root_writer import writer_fence
     import time
-    root=_managed_root(services);locked=root is not None and native_io_path(root).is_dir()
     previous_failure=None
     for attempt in range(6):
         try:
+            roots = backup_registry.unit_roots(services)
+            root = roots['managed']
+            locked = root is not None and native_io_path(root).is_dir()
             with ExitStack() as locks:
                 if locked:locks.enter_context(writer_fence(root))
-                targets,protected=collect_service_backup_targets(services)
+                targets,protected=collect_service_backup_targets(services, _roots=roots)
                 def refreshed():
                     return collect_service_backup_targets(services)[0]
                 def copied(stage,entries):
@@ -913,7 +912,7 @@ def create_lightweight_backup(
         # Recreate the layout only, never copy incomplete transactions or media.
         staged_root = io_stage / 'data/storage/managed'
         if (staged_root / 'active-generations.json').is_file():
-            for folder in ('outputs', 'generations', 'incomplete', 'generation-incomplete'):
+            for folder in _MANAGED_LAYOUT_DIRS:
                 (staged_root / folder).mkdir(exist_ok=True)
 
         categories_payload = [

@@ -38,7 +38,7 @@ from stage5_generated_shared_owner import generated_shared_scope
 from test_author_storage_20261219 import open_writer, Job, Context, record, png, wait_job
 from test_managed_quarantine import plan_for
 
-def profile(z):
+def profile(z, *, authenticated=True):
     z.mkdir(); parent=z/'save';parent.mkdir(); profile=z/'profile'; cred=z/'cred'/'generated.txt'; cred.parent.mkdir()
     cred.write_text('# Netscape HTTP Cookie File\n.pixiv.net\tTRUE\t/\tTRUE\t'+str(int(time.time())+86400)+'\tPHPSESSID\t55_syntheticOnly\n',encoding='utf8')
     NativeProfileStore(profile).close(); scope=ManagedProfileNetworkStopScope(profile)
@@ -48,7 +48,7 @@ def profile(z):
     result = NS(z=z,parent=parent,prof=profile,cred=cred,scope=scope,shared=shared,calls=[])
     with closing(NativeProfileStore(profile)) as store:
         with closing(app(result)): pass
-        snap=store.update(cookie_file=cred,save_parent=parent,expected_revision=0)
+        snap=store.update(cookie_file=cred if authenticated else None,save_parent=parent,expected_revision=0)
         prepare_native_storage_binding(scope,parent)
         planned=provision_storage(snap,profile,defer_default_model=True)
         bind_new_native_storage(scope,parent)
@@ -113,6 +113,76 @@ def settings(s, *, seed=False):
 def read_manifest(saved):
     assert backup.verify_backup(saved.path)==saved
     return {e['path']:e['sha256'] for e in json.loads(saved.manifest_path.read_bytes())['files']}
+
+def test_next_backup_after_restore_without_cookie(tmp_path, record_property):
+    from pixivvault_nicegui.backup_unit_verify import jobs
+    from pixivvault_nicegui.batch_runs import BatchRunLedger
+    from pixivvault_nicegui.managed_novel_jobs import ManagedNovelJobs
+    from pixivvault_nicegui.novel_save_presentation import NovelSavePresentation
+
+    source = profile(tmp_path / 's')
+    restored = profile(tmp_path / 'r', authenticated=False)
+    with closing(open_writer(source.parent)) as owner:
+        owner.run(Job('310'), Context())
+    novel_root = source.roots['novel_download_root']
+    with closing(ManagedNovelJobs(novel_root, build_novel_ui_fixture())) as owner:
+        for fmt in ('TXT', 'EPUB'):
+            job = owner.enqueue(NovelJobIntent('123', FIXTURE_AUTHORS['123'], fmt), 'a3-' + fmt)
+            wait_job(owner, job)
+    with closing(BatchRunLedger(source.base / 'batch-runs')) as ledger:
+        run = ledger.begin_run('authors', 'manual', 'illust', ['456'], account_id='55')
+        ledger.set_run_state(run, 'done')
+    out = tmp_path / 'backup'
+    out.mkdir()
+    with closing(app(source)) as services:
+        services.preferences.set_setting('novel_save_format', 'txt')
+        asyncio.run(services.discovery.record_view('310', artwork=replace(record(), remote_id='310')))
+        first = services.create_lightweight_backup(out)
+    original = read_manifest(first)
+    for prefix in ('storage/author-storage', 'storage/managed', 'jobs/novels',
+                   'jobs/batch-runs', 'learning/discovery', 'learning/recommendations', 'preferences'):
+        assert any(name.startswith(f'data/{prefix}/') for name in original)
+
+    with closing(app(restored)) as configured:
+        destinations = guide_locations(configured)
+    for unit in reg.UNITS:
+        key = 'data/' + unit.destination
+        contents = first.path / key
+        if contents.is_dir():
+            # The fixed guide uses paths relative to the selected save parent
+            # for units whose effective root is not available yet.
+            shutil.copytree(contents, restored.parent / destinations[key], dirs_exist_ok=True)
+    for archive in source.parent.glob('*.zip'):
+        shutil.copy2(archive, restored.parent / archive.name)
+    for body in (novel_root / 'exports' / 'outputs').glob('*/*'):
+        if body.suffix in ('.txt', '.epub'):
+            shutil.copy2(body, restored.roots['novel_download_root'] / body.relative_to(novel_root))
+
+    with closing(app(restored)) as reopened:
+        assert reopened.managed_downloads is reopened.novel_jobs is reopened.live_client is None
+        assert reopened.preferences.get_setting('novel_save_format') == 'txt'
+        view = NovelSavePresentation(reopened, library=True)
+        books = view.library()
+        assert {book.output_format for book in books} == {'TXT', 'EPUB'}
+        assert all(view.read_saved(book) for book in books)
+        rows, _ = jobs(restored.roots['novel_download_root'])
+        assert sorted(row.state for row in rows) == ['done', 'done']
+        second = reopened.create_lightweight_backup(out)
+        assert reopened.managed_downloads is reopened.novel_jobs is reopened.live_client is None
+
+    next_members = read_manifest(second)
+    record_property('original_files', len(original))
+    record_property('next_files', len(next_members))
+    assert not source.calls and not restored.calls
+    assert len(next_members) == len(original)
+    assert next_members.keys() == original.keys()
+    assert destinations['data/storage/managed'] == restored.roots['pixiv_download_root']
+    assert destinations['data/jobs/novels'] == restored.roots['novel_download_root']
+    for saved in (first, second):
+        history = saved.path / 'data' / 'learning' / 'discovery' / 'learning.sqlite3'
+        with closing(sqlite3.connect(history.as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
+            assert db.execute('SELECT SUM(open_count) FROM discovery_view_history').fetchone() == (1,)
+
 
 @pytest.fixture(scope='module')
 def recorded(tmp_path_factory):
