@@ -1,4 +1,5 @@
 """Practical ugoira selection -> durable queue -> PR35 exports -> verified library."""
+from .portable_record_cut import record_commit, record_scope
 from .fs_paths import native_io_path
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -98,6 +99,7 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
         if saved is None and self.retained_lookup is not None:
             saved = self.retained_lookup(wid, aid, output, update_date=spec.get('update_date'))
         return UgoiraSelection(spec,saved)
+    @record_commit(lambda self: self.root)
     def enqueue_selection(self,selection,operation_id,*,reuse_saved=False,return_created=False):
         if type(selection) is not UgoiraSelection: raise ManagedUgoiraError()
         if type(operation_id) is not str or not 1<=len(operation_id)<=128 or any(ord(c)<32 for c in operation_id): raise ManagedUgoiraError()

@@ -1,6 +1,7 @@
 """Native artwork destinations. Only the private ledger owns temporary files."""
 from __future__ import annotations
 
+from .portable_record_cut import record_commit, record_scope
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager, ExitStack
@@ -30,6 +31,8 @@ from .managed_root_writer import writer_fence
 from .native_profile import STORAGE_FOLDER, STORAGE_MARKER, STORAGE_IDENTITY, _owned_marker
 
 LEDGER = 'author-storage'
+BOOKMARK_PREFIX = 'bookmark-'
+BOOKMARK_RECORD = BOOKMARK_PREFIX + r'[0-9a-f]{64}'
 _STAGE_RECORD = re.compile(r'[a-f0-9]{32}\.stage\Z')
 # New stages can be attributed by file ID; previous unlabeled .part files
 # are never swept. Leave a short recovery window in case an OS handle remains.
@@ -1572,13 +1575,18 @@ class AuthorStorage:
             return Difference.MISSING if max(pages) <= count else Difference.UNKNOWN
         return Difference.UNKNOWN if uncertain else Difference.NEW
 
+    @staticmethod
+    def bookmark_record(operation):
+        return BOOKMARK_PREFIX + sha256(operation.encode()).hexdigest()
+
+    @record_commit(lambda self: self.writer.root)
     def remember_bookmark(self, operation, aid, kind, wid):
         exports = self.services.save_exports
         account = exports.account
         if not account or not _ID.fullmatch(account):
             raise ValueError('bookmark account not verified')
         layout = self.services.preferences.get_setting('bookmark_download_mode', 'direct')
-        path = self.ledger / ('bookmark-' + sha256(operation.encode()).hexdigest())
+        path = self.ledger / self.bookmark_record(operation)
         value = [aid, kind, wid, account, layout]
         if path.exists():
             if _load(path) != value:
@@ -1589,7 +1597,7 @@ class AuthorStorage:
     def bookmark_for(self, job, kind='illustration', wid=None, aid=None):
         owner = self.services.author_media.owner_jobs(kind)
         for operation in owner.operation_ids(job.job_id):
-            path = self.ledger / ('bookmark-' + sha256(operation.encode()).hexdigest())
+            path = self.ledger / self.bookmark_record(operation)
             if path.exists():
                 author, media, work, account, layout = _load(path)
                 if (author != aid or media != kind or work != (wid or job.target_id)

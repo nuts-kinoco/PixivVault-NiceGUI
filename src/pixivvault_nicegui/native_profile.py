@@ -395,6 +395,19 @@ def provision_storage(snapshot: NativeProfileSnapshot, profile_root: Path, *, de
     return paths
 
 
+EARLY_STORES = {'preferences_root':'preferences',
+                'recommendation_preferences_root':'recommendations',
+                'following_sync_root':'following', 'external_vault_root':'vault'}
+
+def effective_native_root(profile_root, key, configured):
+    """The same cold-start decision used by launch, record inventory and restore advice."""
+    suffix = EARLY_STORES.get(key)
+    if suffix is None or profile_root is None:
+        return configured
+    profile = Path(profile_root)
+    early = profile.with_name(f'{profile.name}-startup-{suffix}')
+    return early if configured is None or early.exists() else configured
+
 def native_kwargs(snapshot: NativeProfileSnapshot, profile_root: Path, *, defer_default_model=False) -> dict:
     """Pure, opt-in flat RunConfig kwargs for the native launcher/--check.
 
@@ -426,15 +439,12 @@ def native_kwargs(snapshot: NativeProfileSnapshot, profile_root: Path, *, defer_
             values['recommendation_preferences_root'] = plan['recommendation_preferences_root']
     # These local settings can be used before configuring authenticated media.
     # Retain first-run stores after setup and preserve existing managed stores.
-    profile = Path(profile_root)
-    startup_stores = [('preferences_root', 'preferences'),
-                      ('recommendation_preferences_root', 'recommendations'),
-                      ('external_vault_root', 'vault')]
-    if snapshot.cookie_file is not None:
-        startup_stores.append(('following_sync_root', 'following'))
-    for key, suffix in startup_stores:
-        startup_root = profile.with_name(f'{profile.name}-startup-{suffix}')
-        if key in values and not startup_root.exists():
+    for key in EARLY_STORES:
+        if key == 'following_sync_root' and snapshot.cookie_file is None:
+            continue
+        configured = values.get(key)
+        startup_root = effective_native_root(profile_root, key, configured)
+        if configured is not None and startup_root == configured:
             continue
         require_inside(startup_root)
         _assert_chain(startup_root)

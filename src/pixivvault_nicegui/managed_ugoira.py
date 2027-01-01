@@ -6,6 +6,7 @@ and a CPU codec (an explicit interpreter or the bundled native executable)
 are required; no ambient credentials or default library are consulted.
 """
 from __future__ import annotations
+from .portable_record_cut import record_commit, record_scope
 from .fs_paths import native_io_path,logical_path
 
 from .request_policy import job_request_runner
@@ -458,6 +459,7 @@ class ManagedUgoiraJobs:
             raise ManagedUgoiraError()
         return raw, manifest, packet['output'], inspection
 
+    @record_commit(lambda self: self.root)
     def enqueue(self, operation_id, raw_zip, manifest, *, output='frames'):
         if (type(operation_id) is not str or not 1 <= len(operation_id) <= 128
                 or any(ord(char) < 32 or ord(char) == 127 for char in operation_id)
@@ -727,7 +729,7 @@ class ManagedUgoiraJobs:
                 raise ManagedUgoiraError()
             _fsync_dir(stage)
             context.checkpoint()
-            with self._artifact:
+            with record_scope(self.root), self._artifact:
                 storage._publish_directory(stage, target)
                 self._reservations[target] = self._reservations.pop(stage)
                 reserved = target
@@ -836,7 +838,7 @@ class ManagedUgoiraJobs:
             _write(stage/'receipt.json',receipt)
             _fsync_dir(stage)
             context.checkpoint()
-            with self._artifact:
+            with record_scope(self.root), self._artifact:
                 storage._publish_directory(stage,target)
                 self._reservations[target]=self._reservations.pop(stage)
                 reserved=target

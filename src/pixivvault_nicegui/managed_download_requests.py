@@ -210,6 +210,30 @@ class ManagedDownloadRequests:
         except Exception as error:
             raise _failure('managed intent root rejected', error, operation) from None
 
+    @classmethod
+    def portable_reader(cls, folder, metadata_root):
+        """Manifest entries have already passed the backup reader's identity and path checks."""
+        reader=cls.__new__(cls)
+        reader.folder=Path(folder)
+        reader.root=Path(metadata_root)
+        reader._lock=Lock()
+        return reader
+
+    def accepted_records(self, rows, operation_ids):
+        accepted = {}
+        for job in rows:
+            if job.kind != 'pixiv-illust':
+                raise ValueError('foreign job in managed download history')
+            ids = operation_ids(job.job_id)
+            if not ids: raise ValueError('managed job has no durable accepted request')
+            values = [self.load(key) for key in ids]
+            first = values[0]
+            if (first.work_id != job.target_id or first.title != job.title or
+                    any(not self.equivalent(first, item) for item in values)):
+                raise ValueError('managed job request identity mismatch')
+            accepted[job.job_id] = first
+        return accepted
+
     @staticmethod
     def equivalent(a: RemoteBookmark, b: RemoteBookmark) -> bool:
         return _intent_spec(a) == _intent_spec(b)

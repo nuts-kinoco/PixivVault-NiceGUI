@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 from .fs_paths import native_io_path
+from .author_storage import BOOKMARK_RECORD
 from .legacy_zip_export import EXPORT_MARKER
 from . import batch_runs, failed_record_dismissals, following_sync, discovery_sidecars
 
@@ -20,7 +21,7 @@ TOKENS = {
     'intent': H64 + r'\.json', 'publication':H64+r'\.export\.json',
     'viewer-export':H64+r'\.viewer-export\.json', 'bookmark':H64+r'\.bookmark\.json',
     'zip-pending':H64+r'\.zip-pending\.json', 'zip-mutation':r'zip-mutation-'+H32+r'\.json',
-    'hash': H64, 'op': H32, 'request.json': r'[^/\\:]+\.json',
+    'hash': H64, 'bookmark-request':BOOKMARK_RECORD, 'op': H32, 'request.json': r'[^/\\:]+\.json',
     'generation': r'work-[^/\\:]+',
     'headjournal': r'active-generations-' + H32 + r'\.journal',
     'headmark': r'active-generations-' + H32 + r'\.mark',
@@ -59,7 +60,7 @@ UNITS = (
         '.pixivvault-observed-ai-v1/<hash>', 'quarantine/.pixivvault-managed-quarantine.json',
         'quarantine/operations/<op>/manifest.json', 'viewer-pages/.pixivvault-viewer-pages.json',
         'viewer-pages/<viewer>/receipt.json') + DISMISSALS),
-    Unit('storage/author-storage', 'author-storage', 'author', ('<id.json>',)),
+    Unit('storage/author-storage', 'author-storage', 'author', ('<id.json>','<bookmark-request>')),
     Unit('storage/ai-facts', 'ai-facts', 'ai', ('id', '<hash>')),
     Unit('storage/legacy-zip-exports','legacy-zip-exports','legacy_exports',(EXPORT_MARKER,)),
     Unit('jobs/exports','export-staging','exports',(EXPORT_MARKER, 'jobs.sqlite3',
@@ -130,7 +131,12 @@ def unit_roots(services, managed):
         for key, field in (('following','following_sync_root'), ('discovery','discovery_root'),
                 ('preferences','preferences_root'), ('recommendations','recommendation_preferences_root'),
                 ('ugoira','ugoira_root'),('exports','save_export_root'),('legacy_exports','legacy_zip_export_root')):
-            if roots[key] is None: roots[key] = native / ROOT_NAMES[field]
+            if roots[key] is None:
+                from .native_profile import effective_native_root
+                profile = attr('profile_root')
+                if profile is None:
+                    profile = getattr(getattr(getattr(services,'native_profile',None),'store',None),'root',None)
+                roots[key] = effective_native_root(profile, field, native / ROOT_NAMES[field])
     if roots['learning'] == roots['discovery']: roots['learning'] = None
     return roots
 
@@ -181,6 +187,11 @@ def exclusion(relative):
     # holds only caches/media. Unknown files remain excluded from collection
     # and UNCLASSIFIED in the inventory test, including under the vault.
     top=parts[0]
+    if top=='author-storage' and len(parts)==2:
+        if re.fullmatch(H32+r'\.(?:part|stage|done)',n):return 'uncommitted author publication or completed journal guard'
+        if re.fullmatch(WID+r'\.pending',n):return 'unsettled author journal: backup refuses while active'
+    if top in ('export-staging','ugoira') and re.fullmatch(H32+r'-[1-9][0-9]*\.io-error\.json',n):
+        return 'job I/O failure diagnostic, not a portable record'
     if top=='external-vault' and (n in ('CURRENT','EXTERNAL_VAULT_V1','settings.json')
             or n.endswith(('.enc','.dpapi','.salt'))): return 'vault identity, ciphertext or account settings'
     if top=='image-cache' and (n=='.pixivvault-thumbnail-cache' or re.fullmatch(H64+r'\.cache',n)):
@@ -189,7 +200,10 @@ def exclusion(relative):
         return 'derived embeddings and their index identity'
     if top=='legacy-library-copies' and n.endswith(('.db','.sqlite3')): return 'separately preserved legacy read-only database'
     if top in ('export-staging','legacy-zip-exports') and '.incomplete' in parts: return 'uncommitted output staging'
-    if top=='export-staging' and parts[1:3]==['projection','.bodies'] and re.fullmatch(H64,n):
+    if top=='export-staging' and parts[1:3]==['projection','.bodies'] and (
+            (len(parts)==5 and re.fullmatch(H64,parts[3]) and re.fullmatch(r'[0-9]+',n)) or
+            (len(parts)==5 and re.fullmatch(r'(?:novel|ugoira)-'+WID,parts[3]) and re.fullmatch(H64,n)) or
+            (len(parts)==4 and re.fullmatch(H64,n))):
         return 'separately kept projection body (content-addressed; may be hard-linked)'
     if top=='export-staging' and 'projection' in parts and n=='ugoira_meta.json': return 'separately preserved frame export metadata'
     if n in ('.pixivvault-native-storage.json','.pixivvault-profile-stop-binding.v1') or 'network-stop' in n or 'user-stop' in n:
@@ -204,5 +218,5 @@ def exclusion(relative):
         return 'transient staging or diagnostics'
     if any(x in ('legacy-quarantine','legacy-ledger') for x in parts): return 'path-bound legacy data'
     if n in ('learning-reset-backup.sqlite3','learning-reset-backup.pending.sqlite3'): return 'a previous reset snapshot, not the live learning database'
-    if n == 'pixiv-follow-response-log.jsonl': return 'transient response log'
+    if n in ('pixiv-follow-response-log.jsonl','pixiv-comm-failure-log.jsonl'): return 'transient response log'
     return None

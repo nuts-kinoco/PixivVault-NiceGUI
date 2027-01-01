@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .portable_record_cut import record_commit, record_scope
 import asyncio
 from collections import OrderedDict
 import logging
@@ -837,18 +838,8 @@ class ApplicationServices:
                     terminal_callback=self._managed_job_finished)
                 self.jobs = self.static_jobs
                 self._managed_requests = ManagedDownloadRequests(self.managed_downloads.root)
-                for job in self.jobs.snapshot():
-                    if job.kind != "pixiv-illust":
-                        raise ValueError("foreign job in managed download history")
-                    identifiers = self.jobs.operation_ids(job.job_id)
-                    if not identifiers:
-                        raise ValueError("managed job has no durable accepted request")
-                    recovered = [self._managed_requests.load(key) for key in identifiers]
-                    first = recovered[0]
-                    if (first.work_id != job.target_id or first.title != job.title or
-                            any(not self._managed_requests.equivalent(first, item) for item in recovered)):
-                        raise ValueError("managed job request identity mismatch")
-                    self._managed_job_records[job.job_id] = first
+                self._managed_job_records.update(self._managed_requests.accepted_records(
+                    self.jobs.snapshot(), self.jobs.operation_ids))
                 self._reconcile_interrupted_author_jobs()
                 if _startup is None:
                     snapshot, catalog, local = self._build_managed_library()
@@ -3050,7 +3041,7 @@ class ApplicationServices:
             if not quiet() or getattr(getattr(exports, 'jobs', None), 'operation_count', 0) != baseline[1]:
                 self._retire_baseline = None
                 return None  # the scan queued ZIP / projection work: let it finish first
-        with self._media_admission_lock:
+        with record_scope(self.managed_downloads.root), self._media_admission_lock:
             if not quiet():
                 return None
             done = [job_id for job_id in ids
@@ -3756,7 +3747,7 @@ class ApplicationServices:
             raise ValueError('managed folder queue owner unavailable')
         native = self.native_profile
         require_native_storage_binding(native.managed_network_stop_scope, self.managed_downloads.root)
-        with self._managed_enqueue_lock:
+        with record_scope(self.managed_downloads.root), self._managed_enqueue_lock:
             rows = queue.folder_handoff_snapshot(jobs)
             records = []
             for job, operations in rows:
@@ -3774,7 +3765,7 @@ class ApplicationServices:
         if self.static_jobs is None or self.managed_downloads is None:
             raise ValueError('old queue owner unavailable')
         require_native_storage_binding(self.native_profile.managed_network_stop_scope, self.managed_downloads.root)
-        with self._managed_enqueue_lock:
+        with record_scope(self.managed_downloads.root), self._managed_enqueue_lock:
             for row in manifest:
                 saved = [self._managed_requests.load(operation) for operation in row['operations']]
                 if not saved or any(_fingerprint(record) != row['request'] for record in saved):
@@ -3788,7 +3779,7 @@ class ApplicationServices:
         if queue is None or self.managed_downloads is None or self.managed_network_stop is None:
             raise ValueError('managed folder queue owner unavailable')
         require_native_storage_binding(self.native_profile.managed_network_stop_scope, self.managed_downloads.root)
-        with self._managed_enqueue_lock:
+        with record_scope(self.managed_downloads.root), self._managed_enqueue_lock:
             if any(not self._check_managed_admission_gate(job) for job, _ in rows):
                 raise ValueError('managed folder handoff admission denied')
             for (job, operations), accepted in zip(rows, records, strict=True):
@@ -3982,7 +3973,7 @@ class ApplicationServices:
             raise ValueError('invalid managed selection')
         stage = 'work_lock'
         try:
-            with self._media_admission_lock, self.managed_downloads.work_lock(selection.work_id):
+            with record_scope(self.managed_downloads.root), self._media_admission_lock, self.managed_downloads.work_lock(selection.work_id):
                 stage = 'capacity'
                 self._assert_media_capacity(self.static_jobs, operation_id, 'pixiv-illust', selection.work_id)
                 stage = None

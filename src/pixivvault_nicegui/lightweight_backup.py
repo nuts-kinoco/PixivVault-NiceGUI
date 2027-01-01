@@ -102,7 +102,9 @@ RESTORE_GUIDE_SECTIONS = (
         *(f'・data/{u.destination} → PixivVault-NiceGUI/{u.native_target}' for u in backup_registry.UNITS),
         '・管理保存領域の空フォルダ、quarantine/operations、および author-storage も一組で戻します。'
         '別に保全した作者 ZIP は保存先フォルダ直下（PixivVault-NiceGUI の隣）に、元の名前で置きます。'
-        '別保全の画像・隔離中の画像は artwork-originals 内の元と同じ相対位置に戻します。'
+        '非ZIPの作者フォルダ「作者名(ID)」と「☆ブックマーク(ID)」も保存先直下（PixivVault-NiceGUI の隣）の元の位置に戻します。'
+        '索引で同じファイルを指す作者側と☆側の組は、ハードリンク関係を保って戻します。別々のファイルとしてコピーするだけでは同じ実体になりません。'
+        'artwork-originals 内に保存した画像・隔離中の画像は、その中の元と同じ相対位置に戻します。'
         '小説本文・挿絵は novels/exports/outputs の元の位置へ、うごイラは ugoira 内の各出力・フレーム・'
         '元 ZIP（request-incomplete/<識別子>/source.zip または requests/<識別子>/source.zip）、media/frames/<識別子>/ の各画像、gifs/<識別子>/animation.gif、mp4s/<識別子>/ の animation.mp4 と decoded_frames.zip を同じ相対位置に戻します。'
         '機能で使ったメディア本体は控えには含まれません。',
@@ -111,6 +113,18 @@ RESTORE_GUIDE_SECTIONS = (
         '5) アプリを起動して内容を確認します。問題があれば退避したデータを元に戻します。',
     )),
 )
+
+
+def restore_guide_sections(services=None):
+    """Return the target machine's effective roots, not the source's private paths."""
+    if services is None:
+        return RESTORE_GUIDE_SECTIONS
+    roots = backup_registry.unit_roots(services, _managed_root(services))
+    lookup = {f'・data/{u.destination} → PixivVault-NiceGUI/{u.native_target}':
+              f'・data/{u.destination} → {roots[u.root_key]}' for u in backup_registry.UNITS
+              if roots.get(u.root_key) is not None}
+    return tuple((key, title, tuple(lookup.get(line,line) for line in lines))
+                 for key,title,lines in RESTORE_GUIDE_SECTIONS)
 
 
 class LightweightBackupError(ValueError):
@@ -704,6 +718,8 @@ def create_service_backup(services, destination, *, _before_publish=None) -> Lig
     locked = root is not None and native_io_path(root).is_dir()
     try:
         with ExitStack() as locks:
+            from .portable_record_cut import snapshot
+            locks.enter_context(snapshot(backup_registry.unit_roots(services,root).values()))
             if locked:
                 locks.enter_context(writer_fence(root))
             targets, protected = collect_service_backup_targets(services)

@@ -25,12 +25,18 @@ def generation_stamps(targets):
             for p in ((t.source, Path(str(t.source)+'-wal'), Path(str(t.source)+'-journal'))
                       if t.kind == 'sqlite' else (t.source,))}
 
+def job_sets(root):
+    from .job_service import read_job_records, verify_job_schema, JobStorageError
+    try:
+        with closing(sqlite3.connect(sqlite_readonly_uri(root/'jobs.sqlite3'), uri=True)) as db:
+            verify_job_schema(db)
+            return read_job_records(db)
+    except JobStorageError as exc:
+        raise ValueError('invalid retained jobs') from exc
+
 def jobs(root):
-    from .job_service import _decode_job, APPLICATION_ID
-    with closing(sqlite3.connect(sqlite_readonly_uri(root/'jobs.sqlite3'), uri=True)) as db:
-        require(db.execute('PRAGMA application_id').fetchone()[0] == APPLICATION_ID)
-        rows = tuple(_decode_job(x[0]) for x in db.execute('SELECT payload FROM jobs'))
-        return rows, tuple(db.execute('SELECT operation_id,job_id FROM operations'))
+    live, ops, retained = job_sets(root)
+    return tuple((retained | live).values()), tuple((op,jid) for op,(jid,_) in ops.items())
 
 def verify(stage, records, targets):
     from .managed_novel_jobs import ManagedNovelJobs, NovelJobIntent, KIND, _MARKER as NJ_MARK
@@ -55,6 +61,16 @@ def verify(stage, records, targets):
         from .discovery_sidecars import UNREAD
         UNREAD.validate(side)
 
+    root = stage/'data/jobs/managed'
+    if (root/'jobs.sqlite3').is_file():
+        from .managed_download_requests import ManagedDownloadRequests
+        live, ops, _ = job_sets(root)
+        by_job = {}
+        for op,(jid,_) in ops.items():
+            by_job.setdefault(jid,[]).append(op)
+        ManagedDownloadRequests.portable_reader(root/'requests',stage/'data/storage/managed').accepted_records(
+            live.values(), lambda jid:by_job.get(jid,()))
+
     root = stage/'data/jobs/novels'
     if root.exists():
         contents(root,'.pixivvault-novel-jobs.json',NJ_MARK)
@@ -67,20 +83,31 @@ def verify(stage, records, targets):
             journal = ManagedNovelJobs._decode_journal(j.read_bytes())
             by_job = {}
             for op, jid in ops:
-                by_job.setdefault(jid, []).append(hashlib.sha256(op.encode('utf-8')).hexdigest())
+                by_job.setdefault(jid, []).append(op)
             for row in rows:
-                fingerprints = [journal['intents'].get(k) for k in by_job.get(row.job_id,())]
-                require(fingerprints and fingerprints[0] is not None and all(f == fingerprints[0] for f in fingerprints))
-                intent = NovelJobIntent(**fingerprints[0])
-                require(row.kind == KIND and row.title == '' and intent.target == row.target_id)
+                intent = ManagedNovelJobs.accepted_intent(journal,row,by_job.get(row.job_id,()))
                 stored = journal['jobs'].get(row.job_id)
                 if stored: require(stored['fingerprint'] == ManagedNovelJobs._fingerprint(row,intent))
                 if row.state != 'done': continue
+                require(intent.target in journal['active'])
                 proof = journal['jobs'][row.job_id]['pending']
                 require(proof and row.result == proof['relative_receipt'])
                 rel = 'data/jobs/novels/exports/' + row.result
                 require(records.get(rel) == proof['sha256'])
                 folder = (stage/rel).parent
+                contents(folder,'completion.json',_json_bytes(dict(schema=1,generation=folder.name,
+                                                                   receipt_sha256=proof['sha256'])))
+            # A visible work may outlive its job/operation. Resolve its active
+            # binding through the same read-only path as the current-work owner.
+            candidates = {}
+            for spec in journal['intents'].values():
+                candidates.setdefault(NovelJobIntent(**spec).target,[]).append(spec)
+            for target, active in journal['active'].items():
+                ManagedNovelJobs.active_intent(journal,target,active,specs=candidates.get(target,()))
+                proof = active['proof']
+                relative = 'data/jobs/novels/exports/' + proof['relative_receipt']
+                require(records.get(relative) == proof['sha256'])
+                folder = (stage/relative).parent
                 contents(folder,'completion.json',_json_bytes(dict(schema=1,generation=folder.name,
                                                                    receipt_sha256=proof['sha256'])))
     # A view/batch ledger without its fixed owner witness cannot even be

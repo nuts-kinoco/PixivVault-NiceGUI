@@ -511,23 +511,25 @@ class UgoiraFrameStore:
                     if _directory_identity(stage) != stage_identity:
                         raise UgoiraStorageError()
                     check()
-                    _publish_directory(stage, target)
-                    _fsync_dir(self.frames)
-                    _fsync_dir(self.incomplete)
-                    self._check_root()
-                    if _directory_identity(target) != stage_identity:
-                        raise UgoiraStorageError()
-                    _verify_contents(target, inspection, metadata, receipt)
-                    # This proof is created only after the complete published
-                    # generation was checked. A failed/partial proof is never
-                    # sufficient for reconcile(), even if the folder exists.
-                    check()
-                    _write(target / COMPLETION, completion)
-                    _fsync_dir(target)
-                    _fsync_dir(self.frames)
-                    if _read_bounded(target / COMPLETION, MAX_COMPLETION_BYTES) != completion:
-                        raise UgoiraStorageError()
-                    self._check_root()
+                    from .portable_record_cut import record_scope
+                    with record_scope(self.root):
+                        _publish_directory(stage, target)
+                        _fsync_dir(self.frames)
+                        _fsync_dir(self.incomplete)
+                        self._check_root()
+                        if _directory_identity(target) != stage_identity:
+                            raise UgoiraStorageError()
+                        _verify_contents(target, inspection, metadata, receipt)
+                        # This proof is created only after the complete published
+                        # generation was checked. A failed/partial proof is never
+                        # sufficient for reconcile(), even if the folder exists.
+                        check()
+                        _write(target / COMPLETION, completion)
+                        _fsync_dir(target)
+                        _fsync_dir(self.frames)
+                        if _read_bounded(target / COMPLETION, MAX_COMPLETION_BYTES) != completion:
+                            raise UgoiraStorageError()
+                        self._check_root()
                     return _saved_result(token, inspection, receipt)
         except JobCancelled:
             raise

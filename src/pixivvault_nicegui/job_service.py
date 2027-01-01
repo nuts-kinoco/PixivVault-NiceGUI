@@ -7,6 +7,7 @@ Views own only filters/selection; accepted jobs outlive individual views.
 
 from __future__ import annotations
 
+from .portable_record_cut import record_commit, record_scope
 from dataclasses import asdict, dataclass, replace
 from .job_failure import job_failure_code
 import json
@@ -131,6 +132,69 @@ def _regular_unlinked(path: Path) -> None:
             raise JobStorageError("job storage hard links are not allowed")
 
 
+def verify_job_schema(connection, *, current_only=False):
+    if (connection.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID
+            or connection.execute("PRAGMA user_version").fetchone()[0] not in (1,SCHEMA_VERSION)):
+        raise JobStorageError("unmanaged job database rejected")
+    tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    version=connection.execute("PRAGMA user_version").fetchone()[0]
+    if tables != ({"jobs", "operations"} if version==1 else {"jobs","operations","job_history"}):
+        raise JobStorageError("unmanaged job database rejected")
+    if current_only and (version != SCHEMA_VERSION or
+                         connection.execute('PRAGMA quick_check(1)').fetchone() != ('ok',)):
+        raise JobStorageError('unverified recovery database')
+
+
+def read_job_records(connection):
+    try:
+        jobs = {}
+        for job_id, payload in connection.execute("SELECT job_id,payload FROM jobs ORDER BY ordinal"):
+            if len(payload) > 8192:
+                raise ValueError()
+            job = _decode_job(payload)
+            if (job.job_id != job_id or not re.fullmatch(r"[a-f0-9]{32}", job_id)
+                    or job.state not in STATES or type(job.attempt) is not int or job.attempt < 1
+                    or type(job.revision) is not int or job.revision < 1
+                    or type(job.control_revision) is not int or job.control_revision < 1
+                    or type(job.done) is not int or type(job.total) is not int
+                    or not 0 <= job.done <= job.total
+                    or (job.recovery_account is not None and (type(job.recovery_account) is not str
+                        or re.fullmatch(r'[1-9][0-9]{0,19}', job.recovery_account) is None))):
+                raise ValueError()
+            _plain(job.kind, maximum=32)
+            _plain(job.target_id, maximum=128)
+            _plain(job.title, empty=True)
+            jobs[job_id] = job
+        operations = {op: (jid, fingerprint) for op, jid, fingerprint in connection.execute(
+            "SELECT operation_id,job_id,fingerprint FROM operations ORDER BY rowid")}
+        if len(operations) > MAX_OPERATION_IDS:
+            raise ValueError()
+        history={}
+        bindings=set(operations.values())
+        bound={jid for jid,_ in bindings}
+        historical = (connection.execute('SELECT job_id,payload FROM job_history') if
+                      connection.execute('PRAGMA user_version').fetchone()[0] != 1 else ())
+        for jid,payload in historical:
+            if len(payload)>8192:raise ValueError()
+            item=_decode_job(payload)
+            if (item.job_id!=jid or jid not in bound or item.state not in ('done','error','stopped')
+                or type(item.attempt) is not int or item.attempt<1
+                or type(item.revision) is not int or item.revision<1
+                or type(item.control_revision) is not int or item.control_revision<1
+                or type(item.done) is not int or type(item.total) is not int or not 0<=item.done<=item.total):raise ValueError()
+            if re.fullmatch(r'[a-f0-9]{32}',jid) is None:raise ValueError()
+            _plain(item.kind,maximum=32);_plain(item.target_id,maximum=128);_plain(item.title,empty=True)
+            _plain(item.error_code,maximum=128,empty=True)
+            if item.result is not None:_plain(item.result,maximum=2048,empty=True)
+            if item.paused_from is not None:raise ValueError()
+            fingerprint=json.dumps((item.kind,item.target_id,item.title),ensure_ascii=True)
+            if (jid,fingerprint) not in bindings:raise ValueError()
+            history[jid]=item
+        return jobs, operations, history
+    except (ValueError, TypeError, sqlite3.Error):
+        raise JobStorageError("saved job state rejected") from None
+
+
 class _Store:
     def __init__(self, path: Path, *, recovery_only=False):
         self.path = Path(path)
@@ -214,16 +278,7 @@ class _Store:
         connection = None
         try:
             connection = sqlite3.connect(sqlite_readonly_uri(self.path, immutable=current_only), uri=True)
-            if (connection.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID
-                    or connection.execute("PRAGMA user_version").fetchone()[0] not in (1,SCHEMA_VERSION)):
-                raise JobStorageError("unmanaged job database rejected")
-            tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            version=connection.execute("PRAGMA user_version").fetchone()[0]
-            if tables != ({"jobs", "operations"} if version==1 else {"jobs","operations","job_history"}):
-                raise JobStorageError("unmanaged job database rejected")
-            if current_only and (version != SCHEMA_VERSION or
-                                 connection.execute('PRAGMA quick_check(1)').fetchone() != ('ok',)):
-                raise JobStorageError('unverified recovery database')
+            verify_job_schema(connection,current_only=current_only)
         except sqlite3.Error:
             raise JobStorageError("unmanaged job database rejected") from None
         finally:
@@ -231,53 +286,10 @@ class _Store:
                 connection.close()
 
     def load(self):
-        try:
-            jobs = {}
-            for job_id, payload in self.connection.execute("SELECT job_id,payload FROM jobs ORDER BY ordinal"):
-                if len(payload) > 8192:
-                    raise ValueError()
-                job = _decode_job(payload)
-                if (job.job_id != job_id or not re.fullmatch(r"[a-f0-9]{32}", job_id)
-                        or job.state not in STATES or type(job.attempt) is not int or job.attempt < 1
-                        or type(job.revision) is not int or job.revision < 1
-                        or type(job.control_revision) is not int or job.control_revision < 1
-                        or type(job.done) is not int or type(job.total) is not int
-                        or not 0 <= job.done <= job.total
-                        or (job.recovery_account is not None and (type(job.recovery_account) is not str
-                            or re.fullmatch(r'[1-9][0-9]{0,19}', job.recovery_account) is None))):
-                    raise ValueError()
-                _plain(job.kind, maximum=32)
-                _plain(job.target_id, maximum=128)
-                _plain(job.title, empty=True)
-                jobs[job_id] = job
-            operations = {op: (jid, fingerprint) for op, jid, fingerprint in self.connection.execute(
-                "SELECT operation_id,job_id,fingerprint FROM operations ORDER BY rowid")}
-            if len(operations) > MAX_OPERATION_IDS:
-                raise ValueError()
-            history={}
-            bindings=set(operations.values())
-            bound={jid for jid,_ in bindings}
-            for jid,payload in self.connection.execute('SELECT job_id,payload FROM job_history'):
-                if len(payload)>8192:raise ValueError()
-                item=_decode_job(payload)
-                if (item.job_id!=jid or jid not in bound or item.state not in ('done','error','stopped')
-                    or type(item.attempt) is not int or item.attempt<1
-                    or type(item.revision) is not int or item.revision<1
-                    or type(item.control_revision) is not int or item.control_revision<1
-                    or type(item.done) is not int or type(item.total) is not int or not 0<=item.done<=item.total):raise ValueError()
-                if re.fullmatch(r'[a-f0-9]{32}',jid) is None:raise ValueError()
-                _plain(item.kind,maximum=32);_plain(item.target_id,maximum=128);_plain(item.title,empty=True)
-                _plain(item.error_code,maximum=128,empty=True)
-                if item.result is not None:_plain(item.result,maximum=2048,empty=True)
-                if item.paused_from is not None:raise ValueError()
-                fingerprint=json.dumps((item.kind,item.target_id,item.title),ensure_ascii=True)
-                if (jid,fingerprint) not in bindings:raise ValueError()
-                history[jid]=item
-            self.history=history;self._last_jobs=dict(jobs)
-            self._last_operations = operations
-            return jobs, operations
-        except (ValueError, TypeError, sqlite3.Error):
-            raise JobStorageError("saved job state rejected") from None
+        jobs, operations, self.history = read_job_records(self.connection)
+        self._last_jobs=dict(jobs)
+        self._last_operations=operations
+        return jobs, operations
 
     def write(self, jobs, operations, retired=frozenset()):
         try:
@@ -368,16 +380,21 @@ class JobContext:
         """
         if not callable(callback):
             raise ValueError("invalid publication callback")
-        with self._service._condition:
+        owner = self._service._store
+        while True:
             if not finish_local:
                 self.checkpoint()
-            allowed = {"running", "paused"} if finish_local else {"running"}
-            job = self._service._jobs.get(self._job_id)
-            if (job is None or job.attempt != self._attempt or job.state not in allowed
-                    or self._service._closing or self._service._fatal):
-                raise JobCancelled("job no longer active")
-            self._service._check_save_generation(job)
-            return callback()
+            with record_scope(owner.path.parent if owner is not None else None), self._service._condition:
+                paused = self._service._jobs.get(self._job_id)
+                if not finish_local and paused is not None and paused.state == 'paused':
+                    continue
+                allowed = {"running", "paused"} if finish_local else {"running"}
+                job = self._service._jobs.get(self._job_id)
+                if (job is None or job.attempt != self._attempt or job.state not in allowed
+                        or self._service._closing or self._service._fatal):
+                    raise JobCancelled("job no longer active")
+                self._service._check_save_generation(job)
+                return callback()
 
     def progress(self, done: int, total: int) -> None:
         if type(done) is not int or type(total) is not int or not 0 <= done <= total:
@@ -627,6 +644,7 @@ class JobService:
         self._commit(dict(self._jobs, **{job.job_id: updated}))
         return updated
 
+    @record_commit(lambda self: self._store.path.parent if self._store is not None else None)
     def enqueue(self, kind: str, target_id: str, title: str = "", operation_id: str | None = None) -> JobSnapshot:
         _plain(kind, maximum=32)
         _plain(target_id, maximum=128)
@@ -691,6 +709,7 @@ class JobService:
                 self._fatal = True
                 raise
 
+    @record_commit(lambda self: self._store.path.parent if self._store is not None else None)
     def enqueue_with_status(self, kind, target_id, title='', operation_id=None):
         """Atomically distinguish a new job from an already accepted one."""
         with self._condition:
@@ -716,6 +735,7 @@ class JobService:
                 intents.append((job, operations))
             return tuple(intents)
 
+    @record_commit(lambda self: self._store.path.parent if self._store is not None else None)
     def seal_forwarded_jobs(self, candidates):
         """Commit inert source receipts before the separate destination can claim."""
         with self._condition:
@@ -731,6 +751,7 @@ class JobService:
                 self._condition.notify_all()
                 raise
 
+    @record_commit(lambda self: self._store.path.parent if self._store is not None else None)
     def unseal_forwarded_jobs(self, rows):
         """Abort before destination installation while the original lease is held."""
         with self._condition:
@@ -769,6 +790,7 @@ class JobService:
                 self._condition.notify_all()
                 raise
 
+    @record_commit(lambda self: self._store.path.parent if self._store is not None else None)
     def install_forwarded_jobs(self, rows, *, start=True):
         """Install accepted IDs exactly once; existing IDs never become retried jobs."""
         with self._condition:
@@ -824,6 +846,7 @@ class JobService:
                 if start:
                     self.start_forwarded_jobs()
 
+    @record_commit(lambda self: self._store.path.parent if self._store is not None else None)
     def withhold_unconfirmed_forwarded_jobs(self, rows):
         with self._condition:
             if not self._native_exit_freeze:
@@ -843,6 +866,7 @@ class JobService:
                 self._condition.notify_all()
                 raise
 
+    @record_commit(lambda self: self._store.path.parent if self._store is not None else None)
     def start_forwarded_jobs(self):
         with self._condition:
             if (not self._closing and not self._fatal and not self._native_exit_freeze
@@ -850,6 +874,7 @@ class JobService:
                 self._thread = Thread(target=self._work, name="pixivvault-jobs", daemon=True)
                 self._thread.start()
 
+    @record_commit(lambda self: self._store.path.parent if self._store is not None else None)
     def retire_jobs(self, job_ids) -> tuple[str, ...]:
         """Forget finished jobs together with their operation IDs (bulk-run capacity).
 
@@ -914,6 +939,7 @@ class JobService:
         self._commit(dict(entries))
         return True
 
+    @record_commit(lambda self: self._store.path.parent if self._store is not None else None)
     def control(self, job_id: str, action: str, expected_revision: int | None = None,
                 expected_control_revision: int | None = None) -> bool:
         with self._condition:
@@ -1067,7 +1093,7 @@ class JobService:
                 outcome = "stopped"
             except Exception as error:
                 outcome, reason = "error", job_failure_code(error)
-            with self._condition:
+            with record_scope(self._store.path.parent if self._store is not None else None), self._condition:
                 current = self._jobs.get(job.job_id)
                 self._active = None
                 if self._native_drain is not None and self._fatal:

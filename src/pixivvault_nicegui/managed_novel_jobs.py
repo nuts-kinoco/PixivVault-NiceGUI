@@ -6,6 +6,7 @@ No network transport, Cookie, legacy DB, UI or automatic retry is used here.
 """
 from __future__ import annotations
 
+from .portable_record_cut import record_commit, record_scope
 from .request_policy import job_request_runner
 
 from copy import deepcopy
@@ -431,9 +432,12 @@ class ManagedNovelJobs:
         self._journal = value
 
     def _intent(self, job):
-        identifiers = self.jobs.operation_ids(job.job_id)
+        return self.accepted_intent(self._journal, job, self.jobs.operation_ids(job.job_id))
+
+    @staticmethod
+    def accepted_intent(journal, job, identifiers):
         _require(bool(identifiers) and job.kind == KIND and job.title == "")
-        specs = [self._journal["intents"].get(_hash(op.encode("utf-8"))) for op in identifiers]
+        specs = [journal["intents"].get(_hash(op.encode("utf-8"))) for op in identifiers]
         _require(specs[0] is not None and all(spec == specs[0] for spec in specs))
         intent = NovelJobIntent(**specs[0])
         _require(intent.target == job.target_id)
@@ -529,6 +533,7 @@ class ManagedNovelJobs:
         job, _ = self.enqueue_if_needed(intent, operation_id)
         return job
 
+    @record_commit(lambda self: self.root)
     def enqueue_if_needed(self, intent: NovelJobIntent, operation_id: str):
         """Explicit queue clicks cannot bypass an existing publication proof.
 
@@ -583,6 +588,7 @@ class ManagedNovelJobs:
             job = self.enqueue(intent, operation_id)
             return job, job.job_id not in operations
 
+    @record_commit(lambda self: self.root)
     def enqueue(self, intent: NovelJobIntent, operation_id: str):
         _require(type(intent) is NovelJobIntent)
         spec = intent.spec()
@@ -747,6 +753,19 @@ class ManagedNovelJobs:
             result.append(saved)
         return tuple(result)
 
+    @staticmethod
+    def active_intent(journal,target,active, *, specs=None):
+        row = journal["jobs"][active["job_id"]]
+        accepted = None
+        for spec in journal["intents"].values() if specs is None else specs:
+            candidate = NovelJobIntent(**spec)
+            fingerprint = _hash(active["job_id"].encode("ascii") + b"\0" + _canonical(spec))
+            if candidate.target == target and fingerprint == row["fingerprint"]:
+                accepted = candidate
+                break
+        _require(accepted is not None)
+        return accepted
+
     def current(self, work_id: str, output_format: str = "TXT", *, chapter_ids=()) -> SavedNovel | None:
         with self._lock:
             _require(not self._closing and not self._closed and not self._faulted)
@@ -760,15 +779,7 @@ class ManagedNovelJobs:
             active = deepcopy(self._journal["active"].get(target))
             if active is None:
                 return None
-            row = self._journal["jobs"][active["job_id"]]
-            accepted = None
-            for spec in self._journal["intents"].values():
-                candidate = NovelJobIntent(**spec)
-                fingerprint = _hash(active["job_id"].encode("ascii") + b"\0" + _canonical(spec))
-                if candidate.target == target and fingerprint == row["fingerprint"]:
-                    accepted = candidate
-                    break
-            _require(accepted is not None)
+            accepted = self.active_intent(self._journal,target,active)
         # Never wait for the storage writer while holding the journal lock:
         # save's pre-rename hook needs the journal while owning storage.
         saved = self._verified(accepted, active["proof"])

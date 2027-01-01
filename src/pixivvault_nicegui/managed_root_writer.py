@@ -6,7 +6,7 @@ this fence from revision admission until all affected paths are settled.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from functools import wraps
 import hashlib
 import os
@@ -49,6 +49,17 @@ def _local_fence(lock, blocking):
 
 
 @contextmanager
+def _commit_at(root, blocking):
+    from .portable_record_cut import record_scope
+    from .managed_downloads import ManagedDownloadError
+    # Only translate a failure acquiring the barrier, never an owner's error.
+    with ExitStack() as locks:
+        try: locks.enter_context(record_scope(root, blocking=blocking))
+        except ValueError as exc: raise ManagedDownloadError('managed root writer fence busy') from exc
+        yield
+
+
+@contextmanager
 def writer_fence(root, *, blocking=True):
     """Acquire an OS-wide, recursive per-root mutex (never writes original data)."""
     from .managed_downloads import ManagedDownloadError, MARKER
@@ -57,7 +68,7 @@ def writer_fence(root, *, blocking=True):
     key = os.path.normcase(str(path.resolve())).casefold()
     with _REGISTRY_LOCK:
         local_lock = _ROOT_LOCKS.setdefault(key, RLock())
-    with _local_fence(local_lock, blocking):
+    with _commit_at(path,blocking), _local_fence(local_lock, blocking):
         depths = getattr(_THREAD, 'depths', None)
         if depths is None:
             depths = {}

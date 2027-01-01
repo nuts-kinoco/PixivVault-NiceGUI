@@ -267,7 +267,7 @@ def _reveal_control_js(html_id):
 
 
 class PreferencesView:
-    def __init__(self, store, *, enabled_keys=(), unavailable_reasons=None, on_change=None, desktop=None, clear_cache=None, extension_status=None, export_legacy=None, export_metadata=None, create_backup=None, pick_backup_folder=None, native_profile=None, following_sync=None, pixiv_actions_mode='readonly', extension_counts=None, extension_reasons=None, extension_snapshot=None, similarity_status=None, resume_similarity=None, tagger=None, on_tagger_change=None, visual_service=None, build_automation=None, build_learning_reset=None, pick_external_viewer=None, readonly_reason=None, saved_tag_status=None, novel_notice=None, backup_unavailable_reason=''):
+    def __init__(self, store, *, enabled_keys=(), unavailable_reasons=None, on_change=None, desktop=None, clear_cache=None, extension_status=None, export_legacy=None, export_metadata=None, create_backup=None, backup_guide=None, pick_backup_folder=None, native_profile=None, following_sync=None, pixiv_actions_mode='readonly', extension_counts=None, extension_reasons=None, extension_snapshot=None, similarity_status=None, resume_similarity=None, tagger=None, on_tagger_change=None, visual_service=None, build_automation=None, build_learning_reset=None, pick_external_viewer=None, readonly_reason=None, saved_tag_status=None, novel_notice=None, backup_unavailable_reason=''):
         if pixiv_actions_mode not in ('readonly', 'enabled', 'preferences'):
             raise ValueError('invalid Pixiv action policy')
         self.pixiv_actions_mode=pixiv_actions_mode
@@ -331,6 +331,7 @@ class PreferencesView:
         self.export_legacy=export_legacy
         self.export_metadata=export_metadata
         self.create_backup=create_backup
+        self.backup_guide=backup_guide
         self.backup_unavailable_reason = backup_unavailable_reason
         self.pick_backup_folder=pick_backup_folder
         self.native_profile=native_profile
@@ -569,7 +570,7 @@ class PreferencesView:
                 with ui.expansion('上級者向けの手順', value=False).props(
                     'dense header-class=pv-focus-ring data-testid=preferences-backup-restore-advanced'
                 ).classes('w-full pv-settings-expansion'):
-                    for guide_key, guide_title, guide_lines in RESTORE_GUIDE_SECTIONS:
+                    for guide_key, guide_title, guide_lines in (self.backup_guide() if self.backup_guide is not None else RESTORE_GUIDE_SECTIONS):
                         if guide_key == 'manifest':
                             with ui.expansion('詳細コマンドを見る').classes('w-full'):
                                 ui.label(guide_title).classes('pv-field-hint')

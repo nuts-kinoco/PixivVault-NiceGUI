@@ -20,14 +20,14 @@ from PIL import Image
 import pytest
 
 from pixivvault_nicegui import backup_registry as reg, lightweight_backup as backup
-from pixivvault_nicegui.bootstrap import prepare_extension_receiver
+from pixivvault_nicegui.bootstrap import prepare_extension_receiver,register_pages
 from pixivvault_nicegui.duplicate_inspection import ManagedDuplicateInspection
 from pixivvault_nicegui.extension_bridge import ExtensionDownload
 from pixivvault_nicegui.managed_network_stop_profile_scope import ManagedProfileNetworkStopScope
 from pixivvault_nicegui.managed_network_stop_storage_binding import prepare_native_storage_binding, bind_new_native_storage
 from pixivvault_nicegui.managed_network_stop_shared_transport import create_shared_profile_reader
 from pixivvault_nicegui.managed_novel_jobs import NovelJobIntent
-from pixivvault_nicegui.native_profile import NativeProfileStore, provision_storage, STORAGE_FOLDER, ROOT_NAMES
+from pixivvault_nicegui.native_profile import NativeProfileStore, provision_storage, native_kwargs, STORAGE_FOLDER, ROOT_NAMES
 from pixivvault_nicegui.native_profile_activation import NativeMediaStartup
 from pixivvault_nicegui.novel_save_presentation import build_novel_ui_fixture,FIXTURE_AUTHORS
 from pixivvault_nicegui.services import ApplicationServices
@@ -42,28 +42,73 @@ def profile(z):
     z.mkdir(); parent=z/'save';parent.mkdir(); profile=z/'profile'; cred=z/'cred'/'generated.txt'; cred.parent.mkdir()
     cred.write_text('# Netscape HTTP Cookie File\n.pixiv.net\tTRUE\t/\tTRUE\t'+str(int(time.time())+86400)+'\tPHPSESSID\t55_syntheticOnly\n',encoding='utf8')
     NativeProfileStore(profile).close(); scope=ManagedProfileNetworkStopScope(profile)
+    shared=generated_shared_scope(z);scope.shared_owner=shared
+    # Run the unconfigured runtime first, exactly where preferences are created.
+    # The second machine takes the same first-launch path before restoration.
+    result = NS(z=z,parent=parent,prof=profile,cred=cred,scope=scope,shared=shared,calls=[])
     with closing(NativeProfileStore(profile)) as store:
+        with closing(app(result)): pass
         snap=store.update(cookie_file=cred,save_parent=parent,expected_revision=0)
         prepare_native_storage_binding(scope,parent)
-        roots=provision_storage(snap,profile)
+        planned=provision_storage(snap,profile,defer_default_model=True)
         bind_new_native_storage(scope,parent)
-    shared=generated_shared_scope(z);scope.shared_owner=shared
-    return NS(z=z,parent=parent,prof=profile,cred=cred,base=parent/STORAGE_FOLDER,
-              roots=roots,scope=scope,shared=shared,calls=[])
+        selected=native_kwargs(snap,profile,defer_default_model=True)
+    result.base=parent/STORAGE_FOLDER
+    # Only for populating synthetic inputs; service roots come exclusively
+    # from the production launcher and register_pages, never from this map.
+    result.roots={key:selected.get(key,value) for key,value in planned.items()}
+    return result
 
 def app(p):
+    from unittest.mock import patch
+    from pixivvault_nicegui import managed_network_stop_shared_transport as access
+    with closing(NativeProfileStore(p.prof)) as store:
+        snap=store.snapshot()
+        selected=native_kwargs(snap,p.prof,defer_default_model=True)
+    facade=NS(store=NS(root=p.prof),launch_snapshot=snap,cookie_expiry_coordinator=lambda:None)
+    factory=access.create_shared_profile_reader
     def wire(req,*args):
         p.calls.append(req.full_url)
-        raise AssertionError('unexpected external request')
-    reader=create_shared_profile_reader(p.scope,p.cred,p.shared.gate,transport=wire,shared_owner_check=p.shared._check_owner)
-    return ApplicationServices(profile_root=p.prof,native_save_parent=p.parent,
-        managed_network_stop_scope=p.scope,shared_network_stop_scope=p.shared,
-        _startup=NativeMediaStartup(yield_seconds=0),live_client=reader,
-        pixiv_download_root=p.roots['pixiv_download_root'],novel_fixture_root=p.roots['novel_download_root'],
-        novel_fixture_source=build_novel_ui_fixture(),ugoira_root=p.roots['ugoira_root'],
-        ugoira_source=PinnedUgoiraSource(reader),preferences_root=p.roots['preferences_root'],
-        following_sync_root=p.roots['following_sync_root'],discovery_root=p.roots['discovery_root'],
-        recommendation_preferences_root=p.roots['recommendation_preferences_root'])
+        raise AssertionError('unchecked external request')
+    def fake_transport(*args,**kw):
+        return factory(*args,transport=wire,**kw)
+    # Normal non-listening registration/data-owner construction. Do not run
+    # registered HTTP or external background jobs in a backup acceptance test.
+    from pixivvault_nicegui import bootstrap
+    build=bootstrap._build_owned_media_readers
+    def with_fixture_sources(**kw):
+        live,novel,nroot,ugo,uroot=build(**kw)
+        if novel is not None and p.z.name=='s':
+            # Only the source's media provider is synthetic, not its storage
+            # selection, native route, queue, ownership or restore reader.
+            novel._reader.close()
+            novel=build_novel_ui_fixture()
+        return live,novel,nroot,ugo,uroot
+    with patch.object(access,'create_shared_profile_reader',fake_transport), patch.object(
+            bootstrap,'_build_owned_media_readers',with_fixture_sources):
+        return register_pages(**selected, bookmark_account_id=('55' if 'save_export_root' in selected else None),
+                              native_profile=facade, _save_snapshot=snap,
+                              managed_network_stop_scope=p.scope, shared_network_stop_scope=p.shared,
+                              _runtime_startups=[])
+
+def guide_locations(services):
+    return {line[1:].split(' → ',1)[0]:Path(line.split(' → ',1)[1])
+            for _,_,lines in backup.restore_guide_sections(services) for line in lines
+            if line.startswith('・data/') and ' → ' in line}
+
+def settings(s, *, seed=False):
+    from pixivvault_nicegui.failed_record_dismissals import source_namespace,FailureDismissals,FailureRecord
+    pref=s.preferences; choices=s.recommendations.preferences
+    activity=FailureRecord('123','456','fixture','novel','timeout','2027-01-01',1)
+    ns=source_namespace(Path(__file__).parent/'offline_only.csv')
+    with closing(FailureDismissals(s.preferences_root/'failure-dismissals')) as hidden:
+        if seed:
+            for k,v in [('novel_save_format','txt'),('ugoira_save_format','mp4'),('use_work_folder','1')]:
+                pref.set_setting(k,v)
+            choices.apply('author','456',True,expected_revision=choices.snapshot()[0])
+            hidden.dismiss(ns,(activity,),expected_revision=hidden.snapshot(ns,(activity,))[0])
+        return ([pref.get_setting(k) for k in ('novel_save_format','ugoira_save_format','use_work_folder')],
+                choices.snapshot()[1].get(('author','456'),False),len(hidden.snapshot(ns,(activity,))[1])==0)
 
 def read_manifest(saved):
     assert backup.verify_backup(saved.path)==saved
@@ -97,17 +142,49 @@ def recorded(tmp_path_factory):
                 e=own.current(wid,fmt)
                 assert len(own.playback(e)['frames'])==3
                 animations[wid,fmt]=(j.job_id,e['proof']['sha256'])
+    # Independent author-folder, single-page, displayed animation, bookmark
+    # master and star paths coexist with (not instead of) all zipped routes.
+    with closing(open_writer(p.parent,settings={'zip_all_after_download':'0','bookmark_download_mode':'link'})) as w:
+        source=lambda wid:replace(record(),remote_id=wid,author_id='678',author_name='folder')
+        w.resolve_record=source
+        w.client.get_artwork_original_pages=lambda wid:[f'https://i.pximg.net/{wid}_p0.png',f'https://i.pximg.net/{wid}_p1.png']
+        (p.parent/'folder(678)').mkdir()
+        nonzip=w.save_viewer_page('610',1,2,'678',lambda:source('610'))
+        ngif=save_gif(w,DisplayedGif(replace(source('611'),illustration_type=2,page_count=1),raw,sha256(raw).hexdigest()))
+        w.author_storage.remember_bookmark('test','678','illustration','612')
+        w.run(Job('612'),Context())
+        primary=p.parent/'folder(678)'
+        star=next(p.parent.glob('☆*'))
+        left,right=next((f,g) for f in primary.rglob('*') if f.is_file()
+                        for g in star.rglob('*') if g.is_file() and f.samefile(g))
+        pair=(left.relative_to(p.parent),right.relative_to(p.parent))
     from pixivvault_nicegui.managed_novel_jobs import ManagedNovelJobs
     with closing(ManagedNovelJobs(p.roots['novel_download_root'], build_novel_ui_fixture())) as nj:
         novel={}
         for fmt in ('TXT','EPUB'):
             j=nj.enqueue(NovelJobIntent('123',FIXTURE_AUTHORS['123'],fmt),'test-novel-'+fmt)
             wait_job(nj,j); novel[fmt]=nj.current('123',fmt).receipt_sha256
+        historical=nj.enqueue(NovelJobIntent('124',FIXTURE_AUTHORS['124'],'TXT'),'test-deleted-124')
+        wait_job(nj,historical)
+        historical_proof=nj.current('124','TXT').receipt_sha256
+        assert nj.jobs.control(historical.job_id,'delete') and nj.jobs.retained_job(historical.job_id).state=='done'
+
     with closing(app(p)) as s:
         from pixivvault_nicegui.derived_tags import DerivedTagStore
         from pixivvault_nicegui.unread_ledger import UnreadLedger
         from pixivvault_nicegui.bookmark_cache_store import BookmarkCacheStore
         from pixivvault_nicegui.failed_record_dismissals import FailureDismissals
+        assert settings(s,seed=True)==(['txt','mp4','1'],True,True)
+        from pixivvault_nicegui.batch_engine import ServicesPort,AccountScope
+        s.preferences.set_setting('bookmark_download_mode','link')
+        s.live_client._verified_identity='55'  # previously verified synthetic account, no transport
+        dto=replace(record(),remote_id='710',author_id='678',author_name='folder')
+        scope=AccountScope('55',s.live_client);item=NS(record=dto,scope=scope,kind='illustration',
+            work_id=dto.work_id,author_id=dto.author_id,page_count=2,work_type=0)
+        retained_id,created=ServicesPort(s).enqueue(item,'portable-bookmark-710')
+        assert created and s.managed_downloads.author_storage.bookmark_for(
+            s.static_jobs.retained_job(retained_id),aid='678')==('55','link')
+
         s.discovery._database()
         with closing(UnreadLedger(p.roots['discovery_root']/'d2-new-unread')) as unread:
             assert not unread.initialized('55')
@@ -133,15 +210,28 @@ def recorded(tmp_path_factory):
         from pixivvault_nicegui.external_vault import ExternalVaultService
         from pixivvault_nicegui.legacy_zip_export import LegacyZipExporter
         from test_z02_policy import PolicyCrypto
-        with closing(DiskThumbnailCache(p.roots['image_cache_root'],max_bytes=8192)) as cache:
-            cache.put('fixture-control',NS(media_type='image/png',data=png()))
+        s.shared_image_cache.disk.put('fixture-control',NS(media_type='image/png',data=png()))
         with closing(ManagedSimilarityIndex(p.roots['similarity_index_root'])): pass
-        with closing(ExternalVaultService(p.roots['external_vault_root'],crypto=PolicyCrypto())) as vault:
-            vault.initialize('synthetic-test-only','17','synthetic-example')
-        with closing(LegacyZipExporter(p.roots['legacy_zip_export_root'],s.managed_downloads)): pass
+        from unittest.mock import patch
+        with patch.object(s.external_vault,'crypto',PolicyCrypto()):
+            s.external_vault.initialize('synthetic-test-only','17','synthetic-example')
+        assert s.legacy_zip_exporter is not None
         from pixivvault_nicegui import viewer_exports
-        s.configure_save_exports(p.roots['save_export_root'],account_id='55')
+        assert s.save_exports.account=='55'
         export=s.save_exports
+        # Produce both documented diagnostic names via their actual owners.
+        from pixivvault_nicegui.comm_diagnostics import record_failure, _STAGES
+        from pixivvault_nicegui.fs_paths import record_io_failure
+        record_failure(sorted(_STAGES)[0],ValueError('synthetic'),root=s.preferences_root)
+        record_io_failure(export.root,NS(job_id='1'*32,attempt=1),OSError(28,'fixture'),'stage')
+        assert (s.preferences_root/'pixiv-comm-failure-log.jsonl').is_file()
+        assert (export.root/('1'*32+'-1.io-error.json')).is_file()
+        rel,row,digest,*ignored=s.managed_downloads.verified_saved_receipt('310')
+        static=export.enqueue('bookmark-projection',dict(work_id='310',relative=rel,sha256=digest,
+            author_id=row['author_id'],account='55',mode='link',use_work_folder=False))
+        wait_job(export,static)
+        assert export.jobs.retained_job(static.job_id).state=='done'
+        assert (export.projection.root/'.bodies'/digest/'0').is_file()
         pub=viewer_exports.publish(export,sp,use_work_folder=False)
         first=viewer_exports.read(export,pub)
         rows,errors=viewer_exports.recent(export)
@@ -153,13 +243,15 @@ def recorded(tmp_path_factory):
 
     out=area/'backup';out.mkdir()
     with closing(app(p)) as reopened:
-        assert reopened.extension_commands is None  # scheduler may eagerly recover the batch ledger
+        assert reopened.extension_commands.jobs.retained_job(eid).state=='done'
         roots_only=NS(**{**vars(reopened),'batch_run_ledger':None,'extension_commands':None})
         lazy,_=backup.collect_service_backup_targets(roots_only)
         names={t.relpath for t in lazy}
         assert {'data/jobs/batch-runs/batch-runs.sqlite3','data/jobs/extension-commands/bindings.sqlite3'} <= names
         saved=reopened.create_lightweight_backup(out); members=read_manifest(saved)
     return NS(area=area,p=p,saved=saved,members=members,single=sp,gif=gif,raw=raw,
+              nonzip=nonzip,ngif=ngif,pair=pair,retained_bookmark=retained_id,
+              deleted_novel=(historical.job_id,historical_proof),
               novel=novel,animations=animations,batch=run.run_id,ext=eid, export_id=ej.job_id, pub=pub, pub_at=first['saved_at'])
 
 def bindings(p):
@@ -171,9 +263,14 @@ def test_restart_inventory_has_no_unclassified_files(recorded):
     assert native <= covered | set(reg.EXCLUDED_ROOTS)
     assert all(any(x.is_file() for x in e.p.roots[field].rglob('*')) for field in ROOT_NAMES)
     errors=[]
-    for path in e.p.base.rglob('*'):
-        if not path.is_file(): continue
-        rel=path.relative_to(e.p.base).as_posix()
+    generated=[(path,path.relative_to(e.p.base).as_posix()) for path in e.p.base.rglob('*') if path.is_file()]
+    # Scan actual per-profile early stores too, rather than inferring coverage
+    # from names of directories below the media root.
+    for field,root in e.p.roots.items():
+        if not root.is_relative_to(e.p.base) and root.is_dir():
+            generated.extend((path,ROOT_NAMES[field]+'/'+path.relative_to(root).as_posix())
+                             for path in root.rglob('*') if path.is_file())
+    for path,rel in generated:
         possible=[]
         for u in reg.UNITS:
             prefix=u.native_target+'/'
@@ -187,14 +284,25 @@ def test_restart_inventory_has_no_unclassified_files(recorded):
 
 def test_roundtrip_empty_profile_and_next_backup(recorded):
     e=recorded;p=e.p; c=profile(e.area/'c')
-    with closing(app(c)): pass
+    with closing(app(c)) as configured:
+        targets=guide_locations(configured)
+        assert targets['data/preferences'] != c.base/'preferences'
     original_anchors=bindings(c)
     # Exactly the guide's two sources: category/unit folders plus separately
     # kept media in original positions. No old marker or job file from source.
     for u in reg.UNITS:
         orig=e.saved.path/'data'/u.destination
-        if orig.is_dir(): shutil.copytree(orig,c.base/u.native_target,dirs_exist_ok=True)
+        if orig.is_dir(): shutil.copytree(orig,targets['data/'+u.destination],dirs_exist_ok=True)
     for z in p.parent.glob('*.zip'):shutil.copyfile(z,c.parent/z.name)
+    copied={}
+    for folder_name in ('folder(678)',e.pair[1].parts[0]):
+        for item in (p.parent/folder_name).rglob('*'):
+            if not item.is_file():continue
+            dest=c.parent/item.relative_to(p.parent);dest.parent.mkdir(parents=True,exist_ok=True)
+            identity=(item.stat().st_dev,item.stat().st_ino)
+            if identity in copied:os.link(copied[identity],dest)
+            else:shutil.copyfile(item,dest);copied[identity]=dest
+    assert (c.parent/e.pair[0]).samefile(c.parent/e.pair[1])
     formats={'.png','.jpg','.jpeg','.gif','.mp4','.webp','.zip','.txt','.epub'}
     previously_copied={}
     for orig in p.base.rglob('*'):
@@ -229,15 +337,21 @@ def test_roundtrip_empty_profile_and_next_backup(recorded):
     try:
         with closing(app(c)) as s:
             assert prepare_extension_receiver(s,False,True,True)
-            async def recover():
-                await s.media_startup._recover(s); await s.media_startup.drain_background()
-            asyncio.run(recover())
-            assert s.media_startup.ready and not s.media_startup.failed and not s.media_startup.background_failed
+            assert settings(s)==(['txt','mp4','1'],True,True)
+            if s.media_startup is not None:
+                async def recover():
+                    await s.media_startup._recover(s); await s.media_startup.drain_background()
+                asyncio.run(recover())
+                assert s.media_startup.ready and not s.media_startup.failed and not s.media_startup.background_failed
             w=s.managed_downloads; expected=sha256(png()).hexdigest()
             def read_page(wid,index):
                 rel,_,digest,*_=w.verified_saved_receipt(wid,verify_pages=True)
                 return sha256(w.read_saved_page(rel,index,digest)).hexdigest()
             assert read_page('310',0)==expected
+            assert w.save_viewer_page('610',1,2,'678',lambda:pytest.fail('no fetch on restored page')).reused
+            assert read_gif(w,e.ngif.relative_receipt,e.ngif.receipt_sha256)[1]==e.raw
+            assert s.managed_downloads.author_storage.bookmark_for(
+                s.static_jobs.retained_job(e.retained_bookmark),aid='678')==('55','link')
             for wid,op in [('210','a'*32),('211','b'*32)]:
                 st=w._generations.state_snapshot()
                 w.quarantine.restore(op,expected_revision=st['revision'])
@@ -245,6 +359,8 @@ def test_roundtrip_empty_profile_and_next_backup(recorded):
                 assert read_page(wid,1)==expected
             sp=w.save_viewer_page('410',1,2,'456',lambda:pytest.fail('cold metadata fetch'))
             assert sp.reused and sp.receipt_sha256==e.single.receipt_sha256
+            assert s.novel_jobs.jobs.retained_job(e.deleted_novel[0]).state=='done'
+            assert s.novel_jobs.current('124','TXT').receipt_sha256==e.deleted_novel[1]
             assert {fmt:s.novel_jobs.current('123',fmt).receipt_sha256 for fmt in e.novel}==e.novel
             s.enable_batch_runs()
             assert s.batch_run_ledger.run(e.batch).state=='stopped'
@@ -255,7 +371,7 @@ def test_roundtrip_empty_profile_and_next_backup(recorded):
                 assert s.ugoira.jobs.retained_job(jid).state=='done' and entry['job_id']==jid
                 assert entry['proof']['sha256']==digest and len(s.ugoira.playback(entry)['frames'])==3
             from pixivvault_nicegui import viewer_exports
-            s.configure_save_exports(c.roots['save_export_root'],account_id='55')
+            assert s.save_exports.account=='55'
             ex=s.save_exports
             job=ex.jobs.retained_job(e.export_id)
             assert job.state=='done'
@@ -283,6 +399,13 @@ def test_roundtrip_empty_profile_and_next_backup(recorded):
                         if is_batch: result[name]=dict(db.execute('SELECT run_id,state FROM runs'))
                         else: result[name]={i:json.loads(payload)['state'] for i,payload in db.execute('SELECT job_id,payload FROM jobs')}
                 return result
+            for export in (e.saved.path,saved2.path):
+                with closing(sqlite3.connect((export/'data/jobs/novels/jobs.sqlite3').as_uri()+'?mode=ro',uri=True)) as db:
+                    assert not db.execute('SELECT 1 FROM jobs WHERE job_id=?', (e.deleted_novel[0],)).fetchone()
+                    assert db.execute('SELECT 1 FROM job_history WHERE job_id=?', (e.deleted_novel[0],)).fetchone()
+                with closing(sqlite3.connect((export/'data/preferences/preferences.sqlite3').as_uri()+'?mode=ro',uri=True)) as db:
+                    assert dict(db.execute("SELECT key,value FROM preferences_values WHERE key IN ('novel_save_format','ugoira_save_format','use_work_folder')"))=={
+                        'novel_save_format':'txt','ugoira_save_format':'mp4','use_work_folder':'1'}
             first=persisted(e.saved.path); now=persisted(saved2.path)
             assert first['batch-runs'][e.batch]=='stopped' and first['extension-commands'][e.ext]=='done'
             assert len(first['novels'])>=2 and len(first['ugoira'])>=2

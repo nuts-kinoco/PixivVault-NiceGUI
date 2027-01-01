@@ -654,6 +654,7 @@ class DemoShell:
             return
         if self.preferences_view is None:
             from .preferences_view import PreferencesView
+            from ..lightweight_backup import restore_guide_sections
             self.preferences_view = PreferencesView(self.services.preferences,
                 enabled_keys=self.services.preference_consumers(),
                 on_change=self.apply_preferences,
@@ -693,6 +694,7 @@ class DemoShell:
             export_legacy=services.export_legacy_metadata if exporting else None,
             export_metadata=services.export_legacy_metadata_only if exporting else None,
             create_backup=services.create_lightweight_backup if backing_up else None,
+                backup_guide=lambda: restore_guide_sections(services),
             backup_unavailable_reason=backup_reason,
             pick_backup_folder=profile.pick_folder if profile is not None else None,
             extension_status=lambda: getattr(services, 'extension_bridge_status', 'disabled'),
