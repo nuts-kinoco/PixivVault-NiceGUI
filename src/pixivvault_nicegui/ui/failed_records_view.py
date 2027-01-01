@@ -348,8 +348,8 @@ class FailedRecordsView:
                             self._wire(retry, 'click', lambda row=record: self.request_retry((row,)))
                         else:
                             retry.disable()
-                        remove = ui.button(icon="close", color=None).props("flat dense aria-label=キューから削除 data-testid=failed-row-delete")
-                        control_tooltip(remove, "キューから削除")
+                        remove = ui.button(icon="close", color=None).props("flat dense data-testid=failed-row-delete")
+                        control_tooltip(remove, "一覧から削除")
                         remove.props["data-pv-focus-key"] = f"failed-record:{record.work_id}:delete"
                         if can_remove:
                             self._wire(remove, 'click', lambda row=record: self.request_remove((row,)))

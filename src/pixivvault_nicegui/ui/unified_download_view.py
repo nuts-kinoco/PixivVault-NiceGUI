@@ -26,7 +26,7 @@ from ..account_scope import AccountMismatch, AccountScope, observed_account
 from ..following_sync import subscribe_owner_on_loop
 from .. import unified_download_state as U
 from .management_dialog import bind_menu_open_focus, focus_after_dialog, managed_dialog
-from .action_controls import secondary_button
+from .action_controls import danger_button, dialog_actions, dialog_card, secondary_button
 from ..download_estimate import EstimateSelection
 from .download_estimate import DownloadEstimatePanel
 
@@ -189,8 +189,9 @@ CSS = """
 .pv-ud-band-top { display:flex; flex-direction:row; align-items:center; gap:8px; min-height:19px; }
 .pv-ud-band-status { font-size:13px; font-weight:700; color:var(--pv-text); line-height:19px; flex:1 1 auto; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .pv-ud-bar { height:6px; flex:0 0 6px; border-radius:3px; background:var(--pv-raised); overflow:hidden; }
-.pv-ud-bar > div { height:100%; background:#0096FA; }
+.pv-ud-bar > div { height:100%; background:var(--pv-download-accent-text); }
 .pv-ud-bar[data-mode=indeterminate] > div { width:30% !important; animation:pv-ud-slide 1.2s linear infinite; }
+.pv-ud-bar[data-mode=indeterminate][data-paused=true] > div { animation-play-state:paused; }
 @keyframes pv-ud-slide { from { margin-left:-30%; } to { margin-left:100%; } }
 .pv-ud-band-hint { display:flex; flex-direction:row; align-items:center; gap:4px; font-size:11px; color:var(--pv-muted); }
 .pv-ud-band-hint .sum { flex:1 1 auto; font-size:11px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -250,6 +251,7 @@ class UnifiedDownloadView:
         self.run_started = None
         self.notice_text = ""
         self.resumable = None
+        self._discard_dialog = None
         self._events: queue.SimpleQueue = queue.SimpleQueue()
         self._reload_task = None
         self.band_open = False
@@ -656,7 +658,7 @@ class UnifiedDownloadView:
                     "type=button data-testid=unified-discard")
                 with self.discard_button:
                     ui.label("破棄")
-                self.discard_button.on("click", lambda _e: self.discard_interrupted())
+                self.discard_button.on("click", lambda _e: self._confirm_discard_interrupted())
             self.bar = ui.element("div").classes("pv-ud-bar").props("data-testid=unified-bar data-mode=hidden")
             with self.bar:
                 self.bar_fill = ui.element("div")
@@ -1401,6 +1403,32 @@ class UnifiedDownloadView:
         self.sync_engine()
         return True
 
+    async def _confirm_discard_interrupted(self):
+        offered = self.resumable
+        if (self.closed or not self.active or self.running or self.starting or offered is None
+                or self._discard_dialog is not None or offered.account_id != self._run_view_account()):
+            return
+        with self.client:
+            with managed_dialog(return_focus=self.discard_button) as dialog, dialog_card():
+                heading = ui.label("この実行を破棄しますか？").classes('pv-dialog-title')
+                dialog.props['aria-labelledby'] = heading.html_id
+                ui.label("残りを再開できなくなります。")
+                with dialog_actions():
+                    secondary_button("キャンセル", lambda: dialog.submit(False)).props('autofocus')
+                    danger_button("破棄", lambda: dialog.submit(True))
+        self._discard_dialog = dialog
+        try:
+            confirmed = await dialog
+        finally:
+            self._discard_dialog = None
+            if not dialog.is_deleted:
+                dialog.delete()
+
+        current = self.resumable
+        if (confirmed is True and not self.closed and self.active and not self.running
+                and current is not None and current.handle == offered.handle):
+            await self.discard_interrupted()
+
     async def discard_interrupted(self):
         discard = getattr(self.services, "discard_batch_run", None)
         offered = self.resumable
@@ -2063,6 +2091,7 @@ class UnifiedDownloadView:
         elif self.band_state == "done":
             mode, width = "determinate", 100
         self.bar.props["data-mode"] = mode
+        self.bar.props["data-paused"] = str(self.band_state == "paused").lower()
         self.bar.update()
         self.bar_fill.style(replace=f"width:{width}%")
         self.bar.set_visibility(mode != "hidden")
@@ -2081,6 +2110,8 @@ class UnifiedDownloadView:
         self.root.update()
         if not active and self.unfollowed_view is not None:
             self.unfollowed_view.hide()
+        if not active and self._discard_dialog is not None:
+            self._discard_dialog.close()
         if not active and self.legacy_open:
             self.dialog.close()            # 他のタブへ移るとき、詳細ダイアログを開いたままにしない
             self.legacy_open = False

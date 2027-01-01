@@ -190,7 +190,7 @@ async def test_failed_record_tooltips(tmp_path):
             view = FailedRecordsView(services)
             await view._refresh(view.state.begin_refresh())
             assert_tooltip(client, "failed-menu", "その他の操作")
-            assert_tooltip(client, "failed-row-delete", "キューから削除")
+            assert_tooltip(client, "failed-row-delete", "一覧から削除")
             view.close()
     finally:
         client.delete()

@@ -119,7 +119,7 @@ body {
 }
 /* Quasar's button ::before draws the base style. Keep the invisible hit area on ::after. */
 :where(.pv-hit28) { position:relative; }
-:where(.pv-hit28):not(:disabled, .disabled, [aria-disabled=true])::after {
+:where(.pv-hit28, .pv-library-profile):not(:disabled, .disabled, [aria-disabled=true])::after {
   content:"";
   position:absolute;
   inset:50% auto auto 50%;
