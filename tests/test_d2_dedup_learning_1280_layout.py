@@ -389,6 +389,32 @@ def test_compact_focused_navigation_stays_visible_on_resize(page_1280):
     expect(toggle).to_be_focused()
 
 
+def test_compact_focused_navigation_stays_visible_after_header_growth(page_1280):
+    page, expect, _ = page_1280
+    page.set_viewport_size({'width': 628, 'height': 480})
+    page.goto(page.url + '&_d2_retry=shared', wait_until='domcontentloaded')
+    page.wait_for_function('window.did_handshake === true', timeout=10000)
+    expect(page.get_by_test_id('request-retry-status')).to_have_text('前の通信結果が不明。詳細を確認')
+    toggle = page.get_by_test_id('nav-toggle')
+    toggle.press('Enter')
+    expect(toggle).to_contain_text('画面一覧を閉じる')
+    target = page.get_by_test_id('tab-bookmarks')
+    for _ in range(14):
+        if target.evaluate('el => document.activeElement === el'):
+            break
+        page.keyboard.press('Tab')
+    expect(target).to_be_focused()
+    expect(target).to_be_in_viewport()
+
+    # A delayed status banner can grow the header without a window resize.
+    page.locator('.pv-header').evaluate("""header => {
+        header.style.minHeight = `${header.getBoundingClientRect().height + 120}px`;
+    }""")
+    expect(target).to_be_in_viewport(ratio=1)
+    expect(target).to_be_focused()
+    target.click(trial=True)
+
+
 if __name__ == '__main__':
     assert len(sys.argv) == 4 and sys.argv[1] == '--serve-port'
     serve_port = p5.serve_port

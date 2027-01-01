@@ -15,9 +15,19 @@
         if (bounds.top < Math.max(0, menu.top) || bounds.bottom > Math.min(innerHeight, menu.bottom))
             tab.scrollIntoView({block: 'nearest', inline: 'nearest', behavior: 'instant'});
     }
+    // A status banner can shift the menu after focus or a resize has settled.
+    const headerLayout = new ResizeObserver(revealFocusedTab);
+    let watchedRegion = null;
     document.addEventListener('focusin', event => {
-        if (narrow.matches && event.target.closest?.('.pv-nav .pv-tab'))
-            requestAnimationFrame(revealFocusedTab);
+        const tab = narrow.matches && event.target.closest?.('.pv-nav .pv-tab');
+        const region = tab ? root(tab) : null;
+        if (region !== watchedRegion) {
+            headerLayout.disconnect();
+            watchedRegion = region;
+            for (let sibling = region?.previousElementSibling; sibling; sibling = sibling.previousElementSibling)
+                headerLayout.observe(sibling);
+        }
+        if (tab) requestAnimationFrame(revealFocusedTab);
     });
     window.addEventListener('resize', () => {
         if (narrow.matches) requestAnimationFrame(revealFocusedTab);
