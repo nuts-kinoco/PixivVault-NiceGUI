@@ -190,7 +190,7 @@ async def test_native_novel_writer_failure_keeps_profile_and_image_operations(tm
         backup.mkdir()
         result = await asyncio.to_thread(services.create_lightweight_backup, backup)
         assert result.manifest_path.is_file()
-        assert not (result.path / 'data' / 'jobs' / 'novel-jobs.sqlite3').exists()
+        assert not (result.path / 'data' / 'jobs' / 'novels' / 'jobs.sqlite3').exists()
         if case == 'one_of_two_missing':
             from threading import RLock
             from pixivvault_nicegui.native_lifecycle import NativeTrayBridge

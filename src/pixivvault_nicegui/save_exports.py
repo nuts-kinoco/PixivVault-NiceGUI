@@ -64,6 +64,26 @@ class _UnownedAuthorZip(ValueError):
     pass
 
 
+def _read_zip_mutation_note(path):
+    """Read-only owner validation, shared by recovery and portable snapshots."""
+    note=json.loads(_read_bounded(path,2_000_000),object_pairs_hook=_json_unique)
+    if (type(note) is not dict or set(note) not in ({'version','archive','before','after','receipts'},
+                                   {'version','archive','before','after','receipts','contents_changed'},
+                                   {'version','archive','before','after','receipts','contents_changed','publication'},
+                                   {'version','archive','previous_archive','before','after','receipts'})
+            or note.get('contents_changed',True) is not True or note['version']!=1 or type(note['archive']) is not str
+            or Path(note['archive']).name!=note['archive'] or not note['archive'].endswith('.zip')
+            or 'previous_archive' in note and (type(note['previous_archive']) is not str or Path(note['previous_archive']).name!=note['previous_archive'] or not note['previous_archive'].endswith('.zip'))
+            or any(type(note[k]) is not str or re.fullmatch(r'[a-f0-9]{64}',note[k]) is None for k in ('before','after'))
+            or type(note['receipts']) is not list or not note['receipts'] and 'publication' not in note
+            or 'publication' in note and (type(note['publication']) is not str
+                                          or re.fullmatch(r'[a-f0-9]{64}',note['publication']) is None
+                                          or note['publication']+'.export.json' in note['receipts'])
+            or any(type(name) is not str or re.fullmatch(r'[a-f0-9]{64}\.export\.json',name) is None for name in note['receipts'])):
+        raise ValueError('ZIP mutation journal rejected')
+    return note
+
+
 class SaveExports:
     def __init__(self, services, root, account_id=None):
         self.s=services;self.root=Path(root);self.account=account_id
@@ -1039,21 +1059,7 @@ class SaveExports:
                 raise ValueError('ZIP mutation journal rejected')
             _safe_path(path,file=True)
             try:
-                note=json.loads(_read_bounded(path,2_000_000),object_pairs_hook=_json_unique)
-                if (type(note) is not dict or set(note) not in ({'version','archive','before','after','receipts'},
-                                               {'version','archive','before','after','receipts','contents_changed'},
-                                               {'version','archive','before','after','receipts','contents_changed','publication'},
-                                               {'version','archive','previous_archive','before','after','receipts'})
-                        or note.get('contents_changed',True) is not True or note['version']!=1 or type(note['archive']) is not str
-                        or Path(note['archive']).name!=note['archive'] or not note['archive'].endswith('.zip')
-                        or 'previous_archive' in note and (type(note['previous_archive']) is not str or Path(note['previous_archive']).name!=note['previous_archive'] or not note['previous_archive'].endswith('.zip'))
-                        or any(type(note[k]) is not str or re.fullmatch(r'[a-f0-9]{64}',note[k]) is None for k in ('before','after'))
-                        or type(note['receipts']) is not list or not note['receipts'] and 'publication' not in note
-                        or 'publication' in note and (type(note['publication']) is not str
-                                                      or re.fullmatch(r'[a-f0-9]{64}',note['publication']) is None
-                                                      or note['publication']+'.export.json' in note['receipts'])
-                        or any(type(name) is not str or re.fullmatch(r'[a-f0-9]{64}\.export\.json',name) is None for name in note['receipts'])):
-                    raise ValueError('ZIP mutation journal rejected')
+                note=_read_zip_mutation_note(path)
             except (ValueError, UnicodeDecodeError, TypeError):
                 path.unlink();_fsync_dir(path.parent)
                 continue

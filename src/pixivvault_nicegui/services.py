@@ -6022,10 +6022,8 @@ class ApplicationServices:
             from .batch_engine import BatchRunEngine, ServicesPort
             from .batch_runs import BatchRunLedger
             if root is None:
-                anchor = (Path(self.following_sync_root) if self.following_sync_root is not None
-                          and not getattr(self, '_native_save_generation', 0)
-                          else Path(self.managed_downloads.root))
-                root = anchor.parent / 'batch-runs'
+                from .backup_registry import default_batch_root
+                root = default_batch_root(self, self.managed_downloads.root)
             ledger = BatchRunLedger(Path(root))
             try:
                 engine = BatchRunEngine(ServicesPort(self), ledger, following=self.following_sync)

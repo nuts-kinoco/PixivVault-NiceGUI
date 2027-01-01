@@ -31,14 +31,8 @@ _JOURNAL_FILE_RE = re.compile(r'active-generations-[a-f0-9]{32}\.(journal|mark)\
 _AUTHOR_LEDGER_RE = re.compile(r'[1-9][0-9]{0,19}\.json\Z')
 _OPERATION_DIR_RE = re.compile(r'[a-f0-9]{32}\Z')
 _SHA256_RE = re.compile(r'[0-9a-f]{64}\Z')
-_MANAGED_RECORDS = (
-    ('.pixivvault-managed-pixiv-downloads.json', 'json'),
-    ('active-generations.json', 'json'),
-    ('active-generations.head', 'meta'),
-    ('active-generations.floor', 'meta'),
-    ('active-generations.v5-committed', 'meta'),
-    ('active-generations.sequence-required', 'meta'),
-)
+from . import backup_registry, backup_unit_verify
+_MANAGED_RECORDS = tuple((n, backup_registry.kind(n)) for n in backup_registry.MANAGED_FIXED)
 _MAX_MANIFEST_BYTES = 32 * 1024 * 1024
 _MAX_SINGLE_FILE_BYTES = 512 * 1024 * 1024
 _DISK_MARGIN_BYTES = 64 * 1024
@@ -72,7 +66,7 @@ RESTORE_GUIDE_SECTIONS = (
     ('scope', '1. 復元できる範囲（バックアップに入っているもの）', (
         *(f'・{CATEGORY_LABELS[cat]}: {_RESTORE_SCOPE_DETAILS[cat]}' for cat in CATEGORY_ORDER),
         'バックアップ内では data/ 以下に、区分ごとのフォルダ（storage / learning / preferences / jobs）で入っています。',
-        '起動時の接続状況により、存在する区分だけが入ります（作成完了の「保存した内容」で確認できます）。',
+        '実際の保存先に記録が存在する区分が入ります（作成完了の「保存した内容」で確認できます）。',
     )),
     ('excluded', '2. 対象外（バックアップに入らないもの）', (
         '・画像本体（静止画・うごイラ・動画。隔離中の画像本体も含む）。画像の保存領域は別に保全してください。',
@@ -102,14 +96,18 @@ RESTORE_GUIDE_SECTIONS = (
         '差し替え先に古い .sqlite3-wal / .sqlite3-shm が残る場合は、退避したうえで取り除きます。',
         '・保存先フォルダの中の PixivVault-NiceGUI フォルダと、その直下の .pixivvault-* ファイルは残します。'
         '古い環境のものを上書きせず、このフォルダの中で対象だけを差し替えてください。',
-        '・戻し先: data/storage/managed は PixivVault-NiceGUI/artwork-originals、data/storage/following はフォロー同期、'
-        'data/learning は学習・おすすめ、data/preferences は設定、data/jobs は各ジョブの保存先です。',
-        '・管理保存領域は空のフォルダと quarantine/operations 以下の記録も含めてコピーします。'
-        'data/storage/author-storage は PixivVault-NiceGUI/author-storage に一組で戻します。'
+        '・戻し先は下の対応表のとおりです。各フォルダの中身を元の名前・階層のまま一組で戻します。'
+        '同じ戻し先に複数のまとまりがある場合は一緒に配置します。片方でもう片方を置き換えません。'
+        '保存先にある空のフォルダも含めます。起動時ストアや個別指定のルートを使っていた場合は、その同じ種類の保存先に戻します。',
+        *(f'・data/{u.destination} → PixivVault-NiceGUI/{u.native_target}' for u in backup_registry.UNITS),
+        '・管理保存領域の空フォルダ、quarantine/operations、および author-storage も一組で戻します。'
         '別に保全した作者 ZIP は保存先フォルダ直下（PixivVault-NiceGUI の隣）に、元の名前で置きます。'
-        '別保全の作品画像や隔離中の画像は artwork-originals 内の元と同じ相対位置に戻します。',
-        '・名前が違うもの: data/jobs の managed- / sandbox- / novel- / ugoira- / extension-jobs.sqlite3 は元では jobs.sqlite3、'
-        'extension-bindings.sqlite3 は bindings.sqlite3 です。',
+        '別保全の画像・隔離中の画像は artwork-originals 内の元と同じ相対位置に戻します。'
+        '小説本文・挿絵は novels/exports/outputs の元の位置へ、うごイラは ugoira 内の各出力・フレーム・'
+        '元 ZIP（request-incomplete/<識別子>/source.zip または requests/<識別子>/source.zip）、media/frames/<識別子>/ の各画像、gifs/<識別子>/animation.gif、mp4s/<識別子>/ の animation.mp4 と decoded_frames.zip を同じ相対位置に戻します。'
+        '機能で使ったメディア本体は控えには含まれません。',
+        '・旧版の控えには単ページ・小説・一括・拡張・GIF・うごイラを開く記録が不足します。元環境を手放す前に新しい版で控えを取り直してください。',
+        '・書き出しの履歴は data/jobs/exports を export-staging に戻します。別保全した作者ZIP・画像・小説等の本体は export-staging/archives と export-staging/projection の元の相対位置に戻します。projection/.bodies の拡張子のない本体も対象です。同じファイルを指すハードリンクはリンク関係を保てる方法で保全・復元し、旧式の ZIP は legacy-zip-exports の元の相対位置に戻します。',
         '5) アプリを起動して内容を確認します。問題があれば退避したデータを元に戻します。',
     )),
 )
@@ -608,7 +606,7 @@ def _managed_root(services) -> Path | None:
     return Path(root) if root else None
 
 
-def collect_service_backup_targets(services) -> tuple[tuple[BackupTarget, ...], tuple[Path, ...]]:
+def collect_service_backup_targets(services, *, _only_roots=None) -> tuple[tuple[BackupTarget, ...], tuple[Path, ...]]:
     """Collect allowlisted lightweight data files from ApplicationServices (no images/secrets)."""
     targets: list[BackupTarget] = []
     seen: set[str] = set()
@@ -637,276 +635,17 @@ def collect_service_backup_targets(services) -> tuple[tuple[BackupTarget, ...], 
     if native_profile is not None and getattr(native_profile, 'store', None) is not None:
         protect(native_profile.store.root)
 
-    # 1. 保存の台帳・索引・世代 (storage)
-    managed_root = _managed_root(services)
-    if managed_root is not None:
-        protect(managed_root)
-        io_managed = native_io_path(managed_root)
-        if io_managed.is_dir():
-            for filename, kind in (
-                *_MANAGED_RECORDS,
-                ('.pixivvault-managed-metadata.sqlite3', 'sqlite'),
-                ('author-media.sqlite3', 'sqlite'),
-                ('.pixivvault-managed-scheduler.sqlite3', 'sqlite'),
-                ('.pixivvault-legacy-author-sync.sqlite3', 'sqlite'),
-            ):
-                _add_if_file(
-                    targets, seen,
-                    category='storage',
-                    source=managed_root / filename,
-                    relpath=f'data/storage/managed/{filename}',
-                    kind=kind,
-                )
-            _add_if_file(
-                targets, seen,
-                category='storage',
-                source=managed_root / 'failure-dismissals' / 'dismissals.sqlite3',
-                relpath='data/storage/managed/failure-dismissals/dismissals.sqlite3',
-                kind='sqlite',
-            )
-            for child in sorted(io_managed.iterdir(), key=lambda p: p.name):
-                match = _JOURNAL_FILE_RE.fullmatch(child.name)
-                if match:
-                    _add_if_file(
-                        targets, seen,
-                        category='storage',
-                        source=managed_root / child.name,
-                        relpath=f'data/storage/managed/{child.name}',
-                        kind=match.group(1),
-                    )
-            # Only receipt.json inside generations/work-* and outputs/work-* (NEVER images)
-            for bucket in ('generations', 'outputs'):
-                bucket_dir = native_io_path(managed_root / bucket)
-                if bucket_dir.is_dir():
-                    for work_dir in sorted(bucket_dir.iterdir(), key=lambda p: p.name):
-                        if work_dir.is_dir() and work_dir.name.startswith('work-'):
-                            receipt = managed_root / bucket / work_dir.name / 'receipt.json'
-                            _add_if_file(
-                                targets, seen,
-                                category='storage',
-                                source=receipt,
-                                relpath=f'data/storage/managed/{bucket}/{work_dir.name}/receipt.json',
-                                kind='json',
-                            )
-            # Quarantine metadata JSONs only (NEVER quarantined image payloads)
-            quarantine_dir = native_io_path(managed_root / 'quarantine')
-            if quarantine_dir.is_dir():
-                _add_if_file(
-                    targets, seen,
-                    category='storage',
-                    source=managed_root / 'quarantine' / '.pixivvault-managed-quarantine.json',
-                    relpath='data/storage/managed/quarantine/.pixivvault-managed-quarantine.json',
-                    kind='json',
-                )
-                operations = quarantine_dir / 'operations'
-                if operations.is_dir():
-                    _reject_links(operations)
-                    for op_dir in sorted(operations.iterdir()):
-                        if _OPERATION_DIR_RE.fullmatch(op_dir.name) and op_dir.is_dir():
-                            _reject_links(op_dir)
-                            _add_if_file(
-                                targets, seen, category='storage', source=op_dir / 'manifest.json',
-                                relpath=f'data/storage/managed/quarantine/operations/{op_dir.name}/manifest.json',
-                                kind='json',
-                            )
-
-            # The native author ledgers are siblings of artwork-originals, not its children.
-            from .author_storage import LEDGER
-            from .native_profile import STORAGE_FOLDER, STORAGE_IDENTITY, STORAGE_MARKER, _owned_marker
-            ledger = io_managed.parent / LEDGER
-            if io_managed.parent.name == STORAGE_FOLDER and ledger.is_dir():
-                protect(ledger)
-                _reject_links(ledger)
-                _owned_marker(io_managed.parent, STORAGE_MARKER, STORAGE_IDENTITY)
-                for path in sorted(ledger.iterdir()):
-                    if _AUTHOR_LEDGER_RE.fullmatch(path.name):
-                        _add_if_file(targets, seen, category='storage', source=path,
-                                     relpath=f'data/storage/{LEDGER}/{path.name}', kind='json')
-
-    following = getattr(services, 'following_sync', None)
-    following_root = (Path(following.root) if following is not None and getattr(following, 'root', None)
-                      else (Path(services.following_sync_root) if getattr(services, 'following_sync_root', None) else None))
-    if following_root is not None:
-        protect(following_root)
-        _add_if_file(
-            targets, seen,
-            category='storage',
-            source=following_root / '.pixivvault-following-sync.json',
-            relpath='data/storage/following/.pixivvault-following-sync.json',
-            kind='json',
-        )
-        _add_if_file(
-            targets, seen,
-            category='storage',
-            source=following_root / 'following.sqlite3',
-            relpath='data/storage/following/following.sqlite3',
-            kind='sqlite',
-        )
-
-    # 2. 学習・閲覧履歴 (learning)
-    discovery = getattr(services, 'discovery', None)
-    discovery_root = (Path(discovery.sandbox_root) if discovery is not None and getattr(discovery, 'sandbox_root', None)
-                      else (Path(services.discovery_root) if getattr(services, 'discovery_root', None) else None))
-    if discovery_root is not None:
-        protect(discovery_root)
-        _add_if_file(
-            targets, seen,
-            category='learning',
-            source=discovery_root / '.pixivvault-managed-discovery.json',
-            relpath='data/learning/discovery/.pixivvault-managed-discovery.json',
-            kind='json',
-        )
-        _add_if_file(
-            targets, seen,
-            category='learning',
-            source=discovery_root / 'learning.sqlite3',
-            relpath='data/learning/discovery/learning.sqlite3',
-            kind='sqlite',
-        )
-
-    learning = getattr(services, 'learning', None)
-    learning_root = (Path(learning.sandbox_root) if learning is not None and getattr(learning, 'sandbox_root', None)
-                     else (Path(services.learning_sandbox) if getattr(services, 'learning_sandbox', None) else None))
-    if learning_root is not None and (discovery_root is None or learning_root.resolve() != discovery_root.resolve()):
-        protect(learning_root)
-        _add_if_file(
-            targets, seen,
-            category='learning',
-            source=learning_root / '.pixivvault-synthetic-learning.json',
-            relpath='data/learning/sandbox/.pixivvault-synthetic-learning.json',
-            kind='json',
-        )
-        _add_if_file(
-            targets, seen,
-            category='learning',
-            source=learning_root / 'learning.sqlite3',
-            relpath='data/learning/sandbox/learning.sqlite3',
-            kind='sqlite',
-        )
-
-    rec_root = getattr(services, 'recommendation_preferences_root', None)
-    if rec_root is not None:
-        rec_root = Path(rec_root)
-        protect(rec_root)
-        _add_if_file(
-            targets, seen,
-            category='learning',
-            source=rec_root / '.pixivvault-recommendations.json',
-            relpath='data/learning/recommendations/.pixivvault-recommendations.json',
-            kind='json',
-        )
-        _add_if_file(
-            targets, seen,
-            category='learning',
-            source=rec_root / 'preferences.sqlite3',
-            relpath='data/learning/recommendations/preferences.sqlite3',
-            kind='sqlite',
-        )
-
-    # 3. 設定 (preferences)
-    prefs_store = getattr(services, 'preferences', None)
-    prefs_db = (Path(prefs_store.path) if prefs_store is not None and getattr(prefs_store, 'path', None)
-                else (Path(services.preferences_root) / 'preferences.sqlite3'
-                      if getattr(services, 'preferences_root', None) else None))
-    if prefs_db is not None:
-        protect(prefs_db.parent)
-        _add_if_file(
-            targets, seen,
-            category='preferences',
-            source=prefs_db,
-            relpath='data/preferences/preferences.sqlite3',
-            kind='sqlite',
-        )
-
-    # 4. ジョブ履歴 (jobs)
-    if managed_root is not None:
-        _add_if_file(
-            targets, seen,
-            category='jobs',
-            source=managed_root / 'jobs.sqlite3',
-            relpath='data/jobs/managed-jobs.sqlite3',
-            kind='sqlite',
-        )
-        requests_dir = native_io_path(managed_root / 'requests')
-        if requests_dir.is_dir():
-            for req_file in sorted(requests_dir.iterdir(), key=lambda p: p.name):
-                if req_file.is_file() and req_file.suffix.lower() == '.json':
-                    _add_if_file(
-                        targets, seen,
-                        category='jobs',
-                        source=managed_root / 'requests' / req_file.name,
-                        relpath=f'data/jobs/requests/{req_file.name}',
-                        kind='json',
-                    )
-
-    download_sandbox = getattr(services, 'download_sandbox', None)
-    if download_sandbox is not None:
-        _add_if_file(
-            targets, seen,
-            category='jobs',
-            source=Path(download_sandbox) / 'jobs.sqlite3',
-            relpath='data/jobs/sandbox-jobs.sqlite3',
-            kind='sqlite',
-        )
-
-    novel_jobs = getattr(services, 'novel_jobs', None)
-    novel_root = (Path(novel_jobs.root) if novel_jobs is not None and getattr(novel_jobs, 'root', None)
-                  else (Path(services.novel_fixture_root) if getattr(services, 'novel_fixture_root', None) else None))
-    if novel_root is not None:
-        protect(novel_root)
-        if not getattr(services, '_novel_writer_unavailable', False):
-            _add_if_file(
-                targets, seen,
-                category='jobs',
-                source=novel_root / 'jobs.sqlite3',
-                relpath='data/jobs/novel-jobs.sqlite3',
-                kind='sqlite',
-            )
-
-    ugoira = getattr(services, 'ugoira', None)
-    ugoira_root = (Path(ugoira.root) if ugoira is not None and getattr(ugoira, 'root', None)
-                   else (Path(services.ugoira_root) if getattr(services, 'ugoira_root', None) else None))
-    if ugoira_root is not None:
-        protect(ugoira_root)
-        _add_if_file(
-            targets, seen,
-            category='jobs',
-            source=ugoira_root / 'jobs.sqlite3',
-            relpath='data/jobs/ugoira-jobs.sqlite3',
-            kind='sqlite',
-        )
-
-    batch_ledger = getattr(services, 'batch_run_ledger', None)
-    if batch_ledger is not None and getattr(batch_ledger, 'root', None):
-        batch_root = Path(batch_ledger.root)
-        protect(batch_root)
-        _add_if_file(
-            targets, seen,
-            category='jobs',
-            source=batch_root / 'batch-runs.sqlite3',
-            relpath='data/jobs/batch-runs.sqlite3',
-            kind='sqlite',
-        )
-
-    ext_commands = getattr(services, 'extension_commands', None)
-    if ext_commands is not None and getattr(ext_commands, 'root', None):
-        ext_root = Path(ext_commands.root)
-        protect(ext_root)
-        _add_if_file(
-            targets, seen,
-            category='jobs',
-            source=ext_root / 'jobs.sqlite3',
-            relpath='data/jobs/extension-jobs.sqlite3',
-            kind='sqlite',
-        )
-        _add_if_file(
-            targets, seen,
-            category='jobs',
-            source=ext_root / 'bindings.sqlite3',
-            relpath='data/jobs/extension-bindings.sqlite3',
-            kind='sqlite',
-        )
-
+    roots = backup_registry.unit_roots(services, _managed_root(services))
+    for unit in backup_registry.UNITS:
+        if _only_roots is not None and unit.root_key not in _only_roots:
+            continue
+        root = roots[unit.root_key]
+        protect(root)
+        if root is None or (unit.root_key == 'novels' and getattr(services, '_novel_writer_unavailable', False)):
+            continue
+        for name in backup_registry.files(unit, root, _reject_links):
+            _add_if_file(targets, seen, category=unit.destination.split('/')[0], source=root / name,
+                         relpath=f'data/{unit.destination}/{name}', kind=backup_registry.kind(name))
     targets.sort(key=lambda item: item.relpath)
     return tuple(targets), tuple(protected)
 
@@ -969,7 +708,17 @@ def create_service_backup(services, destination, *, _before_publish=None) -> Lig
                 locks.enter_context(writer_fence(root))
             targets, protected = collect_service_backup_targets(services)
 
-            def copied(entries):
+            stamps = backup_unit_verify.generation_stamps(targets)
+
+            def copied(stage, entries):
+                try:
+                    now, _ = collect_service_backup_targets(services, _only_roots={'novels','ugoira','extension','exports'})
+                    if backup_unit_verify.generation_stamps(now) != stamps:
+                        raise ValueError('record unit changed during backup')
+                    backup_unit_verify.verify(native_io_path(stage), {e['path']:e['sha256'] for e in entries}, targets)
+                except (ValueError, OSError, TypeError, KeyError, sqlite3.Error, RecursionError) as exc:
+                    raise LightweightBackupError('verification_failed',
+                        '控えに必要な記録が揃っていないか、保存中に変わりました。') from exc
                 if locked:
                     _verify_managed_copy(root, entries)
                 locks.close()
@@ -1052,8 +801,12 @@ def create_lightweight_backup(
             category_counts[target.category] = category_counts.get(target.category, 0) + 1
             category_bytes[target.category] = category_bytes.get(target.category, 0) + size
 
+        staged_frames = io_stage / 'data/jobs/ugoira/media'
+        if (staged_frames / '.pixivvault-ugoira-frames.json').is_file():
+            for folder in ('incomplete','frames'):
+                (staged_frames / folder).mkdir(exist_ok=True)
         if _after_copy is not None:
-            _after_copy(entries)
+            _after_copy(stage_dir, entries)
 
         # Startup refuses an indexed root missing any of these directories.
         # Recreate the layout only, never copy incomplete transactions or media.

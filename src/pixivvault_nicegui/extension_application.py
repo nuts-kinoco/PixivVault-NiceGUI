@@ -21,6 +21,10 @@ from .request_policy import job_request_runner
 from .managed_downloads import _safe_path, _read_bounded
 
 
+OWNER_MARKER = 'extension-owner-v1'
+OWNER_CONTENT = b'PixivVault extension commands v1\n'
+
+
 class ExtensionApplication:
     def __init__(self, services, root):
         self.services = services
@@ -28,14 +32,14 @@ class ExtensionApplication:
         self._lock = RLock()
         self._children = {}
         _safe_path(self.root)
-        marker = self.root / 'extension-owner-v1'
+        marker = self.root / OWNER_MARKER
         if self.root.exists():
             _safe_path(marker, file=True)
-            if not marker.is_file() or marker.read_bytes() != b'PixivVault extension commands v1\n':
+            if not marker.is_file() or marker.read_bytes() != OWNER_CONTENT:
                 raise ValueError('unowned extension command root')
         else:
             self.root.mkdir()
-            with marker.open('xb') as stream:stream.write(b'PixivVault extension commands v1\n')
+            with marker.open('xb') as stream:stream.write(OWNER_CONTENT)
         self.path = self.root / 'bindings.sqlite3'
         _safe_path(self.path, file=True)
         if self.path.exists():

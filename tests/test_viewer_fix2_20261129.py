@@ -98,6 +98,37 @@ def _backup_sql_references(tree, relative):
     return references
 
 
+def _portable_backup_sql(tree, relative):
+    """Only literal read queries on a connection to an immutable staged DB.
+    An unbound db.execute, a writer, dynamic SQL or a new query stays visible.
+    """
+    if relative != 'backup_unit_verify.py':
+        return {}
+    found = {}
+    for fn in tree.body:
+        if not isinstance(fn,ast.FunctionDef) or fn.name not in ('jobs','verify'):
+            continue
+        for block in ast.walk(fn):
+            if not isinstance(block,ast.With) or len(block.items)!=1:
+                continue
+            item = block.items[0]
+            ctx = ast.unparse(item.context_expr)
+            if not (isinstance(item.optional_vars,ast.Name) and item.optional_vars.id=='db'
+                    and ctx in ("closing(sqlite3.connect(sqlite_readonly_uri(root / 'jobs.sqlite3'), uri=True))",
+                                "closing(sqlite3.connect(sqlite_readonly_uri(root / 'bindings.sqlite3'), uri=True))")):
+                continue
+            if any(isinstance(n,ast.Name) and n.id=='db' and isinstance(n.ctx,(ast.Store,ast.Del))
+                   for stmt in block.body for n in ast.walk(stmt)):
+                continue  # never authorize a receiver rebound inside the block
+            for statement in block.body:
+                for call in ast.walk(statement):
+                    if (isinstance(call,ast.Call) and isinstance(call.func,ast.Attribute)
+                            and ast.unparse(call.func)=='db.execute' and len(call.args)==1 and not call.keywords
+                            and isinstance(call.args[0],ast.Constant) and isinstance(call.args[0].value,str)):
+                        found[call.func]=(fn.name,ctx,call.args[0].value)
+    return found
+
+
 def test_backup_sql_does_not_exempt_unrelated_execute_references():
     tree = ast.parse("""
 def _backup_sqlite_readonly():
@@ -220,6 +251,7 @@ def test_only_shared_action_request_can_call_pixiv_execute():
         },
         'reconcile_from_reader': {'pixiv_actions.py': 'self._writer'},
     }
+    portable_calls = []
     backup_calls = []
     sidecar_calls = []
     ai_sql_calls = []
@@ -228,6 +260,7 @@ def test_only_shared_action_request_can_call_pixiv_execute():
         relative = path.relative_to(root).as_posix()
         tree = ast.parse(path.read_bytes(), filename=str(path))
         backup_sql = _backup_sql_references(tree, relative)
+        portable_sql = _portable_backup_sql(tree, relative)
         sidecar_sql = _sidecar_sql_references(tree, relative)
         ai_sql = {node.func: ast.unparse(node) for node in ast.walk(tree)
                   if relative == 'saved_ai_metadata.py' and isinstance(node, ast.Call)
@@ -235,6 +268,8 @@ def test_only_shared_action_request_can_call_pixiv_execute():
                   and ast.unparse(node.func.value) == 'db'}
         for node in ast.walk(tree):
             if isinstance(node, ast.Attribute) and node.attr in expected:
+                if node in portable_sql:
+                    portable_calls.append(portable_sql[node]); continue
                 if node in ai_sql:
                     ai_sql_calls.append(ai_sql[node])
                     continue
@@ -248,6 +283,12 @@ def test_only_shared_action_request_can_call_pixiv_execute():
                 if node.attr == 'execute' and receiver in sql.get(relative, '').split():
                     continue
                 raw_calls.append((node.attr, relative, receiver))
+    read_jobs = "closing(sqlite3.connect(sqlite_readonly_uri(root / 'jobs.sqlite3'), uri=True))"
+    read_bindings = "closing(sqlite3.connect(sqlite_readonly_uri(root / 'bindings.sqlite3'), uri=True))"
+    assert sorted(portable_calls)==sorted([
+        ('jobs',read_jobs,'PRAGMA application_id'), ('jobs',read_jobs,'SELECT payload FROM jobs'),
+        ('jobs',read_jobs,'SELECT operation_id,job_id FROM operations'),
+        ('verify',read_bindings,'PRAGMA application_id'), ('verify',read_bindings,'SELECT parent,key,job FROM children LIMIT 0')])
     reset = ('learning_service.py', '_backup_before_reset')
     copy = ('lightweight_backup.py', '_backup_sqlite_readonly')
     verify = ('lightweight_backup.py', 'verify_backup_contents')

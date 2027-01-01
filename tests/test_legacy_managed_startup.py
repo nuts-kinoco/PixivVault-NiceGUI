@@ -51,9 +51,9 @@ _ROOT_CONSUMERS = {
     'desktop_saved_roots', 'get_services', 'load_rebuilt_ledger', 'logical_path', 'maintenance.allows',
     'native_io_path', 'publish_rebuilt_ledger', 'rebuild_undecidable_ledger', 'replace',
     'require_no_unmigrated_root_stop', 'resolve_rebuilt_group', 'validate_media_roots', 'writer_fence',
+    'default_batch_root',  # Computes an existing ledger location; no writes or adoption.
     'require_native_storage_binding',  # Read-only ownership validation before folder handoff.
     'source.is_relative_to',  # viewer_folders: a read-only check against the managed root.
-    'lightweight_backup.py:protect(managed_root)',  # Disallow backups in the artwork tree.
     'saved_ai_metadata.py:_bounded(owner.root)',  # Path length check and native spelling only.
 }
 _SQLITE_TRANSIENTS = {
