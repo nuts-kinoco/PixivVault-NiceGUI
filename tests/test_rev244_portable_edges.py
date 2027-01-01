@@ -27,6 +27,45 @@ async def test_startup_shell_displays_effective_guide_not_default(tmp_path,monke
                 assert '・data/preferences → '+str(early) in actual
         finally:client.delete()
 
+
+@pytest.mark.asyncio
+async def test_settings_guide_opens_when_saved_parent_ownership_is_lost(tmp_path, monkeypatch):
+    from pixivvault_nicegui.native_profile import (
+        NativeProfileStore, STORAGE_FOLDER, STORAGE_MARKER, provision_storage,
+    )
+    from pixivvault_nicegui.services import ApplicationServices
+    from pixivvault_nicegui.ui.preferences_view import PreferencesView
+
+    profile = tmp_path / 'profile'
+    parent = tmp_path / 'save'
+    parent.mkdir()
+    with closing(NativeProfileStore(profile)) as store:
+        snapshot = store.update(save_parent=parent, expected_revision=0)
+        provision_storage(snapshot, profile, defer_default_model=True)
+    early = tmp_path / 'profile-startup-preferences'
+    destination = tmp_path / 'backups'
+    destination.mkdir()
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    client = Client(ui.page('/_unavailable_restore_guide'))
+    try:
+        with closing(ApplicationServices(preferences_root=early)) as services, client:
+            services._native_saved_artworks = NS(active_parent=parent, profile_scope=None)
+            marker = parent / STORAGE_FOLDER / STORAGE_MARKER
+            marker.rename(marker.with_suffix('.unavailable'))
+            view = PreferencesView(services.preferences, backup_guide=lambda: backup.restore_guide_sections(services))
+            view.open()
+            assert view.dialog.value
+            assert backup.restore_guide_sections(services) == backup.RESTORE_GUIDE_SECTIONS
+            guide_text = {getattr(node, 'text', '') for node in view.backup_restore_guide.descendants()}
+            assert '・data/preferences → PixivVault-NiceGUI/preferences' in guide_text
+            with pytest.raises(backup.LightweightBackupError) as refused:
+                services.create_lightweight_backup(destination)
+            assert refused.value.code == 'verification_failed'
+            assert not list(destination.iterdir())
+    finally:
+        client.delete()
+
+
 @pytest.mark.skipif(__import__('os').name!='nt',reason='actual one-byte mandatory Windows lock')
 def test_source_owned_locked_sentinel_can_be_portably_rebuilt(tmp_path):
     from pixivvault_nicegui.ugoira_practical import PracticalUgoiraJobs

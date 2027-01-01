@@ -120,10 +120,13 @@ RESTORE_GUIDE_SECTIONS = (
 
 
 def restore_guide_sections(services=None):
-    """Return the target machine's effective roots, not the source's private paths."""
+    """Show effective destination roots when available, or the fixed guide."""
     if services is None:
         return RESTORE_GUIDE_SECTIONS
-    roots = backup_registry.unit_roots(services)
+    try:
+        roots = backup_registry.unit_roots(services)
+    except (OSError, ValueError):
+        return RESTORE_GUIDE_SECTIONS
     lookup = {f'・data/{u.destination} → PixivVault-NiceGUI/{u.native_target}':
               f'・data/{u.destination} → {roots[u.root_key]}' for u in backup_registry.UNITS
               if roots.get(u.root_key) is not None}
