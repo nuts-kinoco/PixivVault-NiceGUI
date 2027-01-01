@@ -1,7 +1,6 @@
 """Native artwork destinations. Only the private ledger owns temporary files."""
 from __future__ import annotations
 
-from .portable_record_cut import record_commit, record_scope
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager, ExitStack
@@ -1579,7 +1578,6 @@ class AuthorStorage:
     def bookmark_record(operation):
         return BOOKMARK_PREFIX + sha256(operation.encode()).hexdigest()
 
-    @record_commit(lambda self: self.writer.root)
     def remember_bookmark(self, operation, aid, kind, wid):
         exports = self.services.save_exports
         account = exports.account

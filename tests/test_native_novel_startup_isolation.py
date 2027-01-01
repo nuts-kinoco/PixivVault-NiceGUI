@@ -1,6 +1,7 @@
 """Real Native storage checks with metadata and a minimal text payload."""
 import asyncio
 from contextlib import closing
+from pathlib import Path
 import hashlib
 import json
 from types import SimpleNamespace
@@ -183,14 +184,45 @@ async def test_native_novel_writer_failure_keeps_profile_and_image_operations(tm
         assert services.managed_downloads.author_storage.convert()
         assert services.lightweight_backup_available()
         targets, protected = collect_service_backup_targets(services)
-        assert all(not target.source.is_relative_to(novel_root) for target in targets)
+        novel_targets=[t for t in targets if t.relpath.startswith('data/jobs/novels/')]
+        if case=='one_of_two_missing':
+            assert any(t.kind=='novel-body' and t.source.name=='novel.txt' for t in novel_targets)
+        else:
+            assert not novel_targets
         assert novel_root in protected
         assert services.novel_startup_notice()
         backup = tmp_path / 'backup'
         backup.mkdir()
         result = await asyncio.to_thread(services.create_lightweight_backup, backup)
         assert result.manifest_path.is_file()
-        assert not (result.path / 'data' / 'jobs' / 'novels' / 'jobs.sqlite3').exists()
+        unit=result.path/'data/jobs/novels'
+        assert (unit/'jobs.sqlite3').exists()==(case=='one_of_two_missing')
+        if case=='one_of_two_missing':
+            import shutil,hashlib,json
+            from types import SimpleNamespace as NS
+            from contextlib import closing
+            from pixivvault_nicegui import lightweight_backup
+            from pixivvault_nicegui.managed_novel_jobs import ManagedNovelJobs
+            digest=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
+            original=next((novel_root/'exports/outputs').glob('novel-124-*/novel.txt'))
+            healthy=digest(original)
+            # Copy ONLY the backup records into a fresh empty environment. In
+            # particular, no separately-kept source body helps this recovery.
+            for ordinal in (1,2):
+                (body,)=unit.glob('exports/outputs/*/novel.txt')
+                assert digest(body)==healthy
+                fresh=tmp_path/f'restored-{ordinal}'/'novels';shutil.copytree(unit,fresh)
+                with closing(ManagedNovelJobs(fresh,build_novel_ui_fixture())) as owned:
+                    assert owned.current('123','TXT') is None
+                    kept=owned.current('124','TXT');assert kept is not None and kept.work_id=='124'
+                    assert digest(fresh/'exports'/Path(kept.relative_receipt).parent/'novel.txt')==healthy
+                    assert {j.target_id for j in owned.jobs.snapshot()}=={'124:TXT'}
+                    if ordinal==1:
+                        next_dest=tmp_path/'second-backup';next_dest.mkdir()
+                        fresh_backup=lightweight_backup.create_service_backup(NS(novel_jobs=owned,novel_fixture_root=fresh),next_dest)
+                        assert lightweight_backup.verify_backup(fresh_backup.path)==fresh_backup
+                        unit=fresh_backup.path/'data/jobs/novels'
+
         if case == 'one_of_two_missing':
             from threading import RLock
             from pixivvault_nicegui.native_lifecycle import NativeTrayBridge

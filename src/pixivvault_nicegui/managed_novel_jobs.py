@@ -6,7 +6,6 @@ No network transport, Cookie, legacy DB, UI or automatic retry is used here.
 """
 from __future__ import annotations
 
-from .portable_record_cut import record_commit, record_scope
 from .request_policy import job_request_runner
 
 from copy import deepcopy
@@ -533,7 +532,6 @@ class ManagedNovelJobs:
         job, _ = self.enqueue_if_needed(intent, operation_id)
         return job
 
-    @record_commit(lambda self: self.root)
     def enqueue_if_needed(self, intent: NovelJobIntent, operation_id: str):
         """Explicit queue clicks cannot bypass an existing publication proof.
 
@@ -588,7 +586,6 @@ class ManagedNovelJobs:
             job = self.enqueue(intent, operation_id)
             return job, job.job_id not in operations
 
-    @record_commit(lambda self: self.root)
     def enqueue(self, intent: NovelJobIntent, operation_id: str):
         _require(type(intent) is NovelJobIntent)
         spec = intent.spec()

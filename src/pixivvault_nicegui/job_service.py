@@ -7,7 +7,6 @@ Views own only filters/selection; accepted jobs outlive individual views.
 
 from __future__ import annotations
 
-from .portable_record_cut import record_commit, record_scope
 from dataclasses import asdict, dataclass, replace
 from .job_failure import job_failure_code
 import json
@@ -132,6 +131,40 @@ def _regular_unlinked(path: Path) -> None:
             raise JobStorageError("job storage hard links are not allowed")
 
 
+def create_job_schema(connection):
+    connection.executescript(f"""
+        BEGIN IMMEDIATE;
+        PRAGMA application_id={APPLICATION_ID};
+        PRAGMA user_version={SCHEMA_VERSION};
+        CREATE TABLE jobs (job_id TEXT PRIMARY KEY, ordinal INTEGER NOT NULL, payload TEXT NOT NULL);
+        CREATE TABLE operations (operation_id TEXT PRIMARY KEY, job_id TEXT NOT NULL, fingerprint TEXT NOT NULL);
+        CREATE TABLE job_history (job_id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+        COMMIT;
+    """)
+
+def portable_retained_queue(source, retained):
+    """Export existing live/history/operation rows for verified retained publications only."""
+    from contextlib import closing
+    selected=set(retained)
+    with closing(sqlite3.connect(':memory:')) as target:
+        create_job_schema(target)
+        if selected and source.is_file():
+            with closing(sqlite3.connect(sqlite_readonly_uri(source,immutable=False),uri=True)) as connection:
+                verify_job_schema(connection)
+                version=connection.execute('PRAGMA user_version').fetchone()[0]
+                for table, columns in [('jobs','job_id,ordinal,payload'),
+                        ('operations','operation_id,job_id,fingerprint'),('job_history','job_id,payload')]:
+                    if table=='job_history' and version==1:continue
+                    # Stream each known table once, preserving only selected job IDs.
+                    id_column=1 if table=='operations' else 0
+                    rows=connection.execute(f'SELECT {columns} FROM {table}')
+                    target.executemany(f'INSERT INTO {table} ({columns}) VALUES ('+
+                        ','.join('?' for _ in columns.split(','))+')',
+                        (row for row in rows if row[id_column] in selected))
+        target.commit()
+        read_job_records(target)
+        return target.serialize()
+
 def verify_job_schema(connection, *, current_only=False):
     if (connection.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID
             or connection.execute("PRAGMA user_version").fetchone()[0] not in (1,SCHEMA_VERSION)):
@@ -253,15 +286,7 @@ class _Store:
             else:
                 self.connection = sqlite3.connect(self._io_path, check_same_thread=False, timeout=0.1)
             if not existed:
-                self.connection.executescript(f"""
-                    BEGIN IMMEDIATE;
-                    PRAGMA application_id={APPLICATION_ID};
-                    PRAGMA user_version={SCHEMA_VERSION};
-                    CREATE TABLE jobs (job_id TEXT PRIMARY KEY, ordinal INTEGER NOT NULL, payload TEXT NOT NULL);
-                    CREATE TABLE operations (operation_id TEXT PRIMARY KEY, job_id TEXT NOT NULL, fingerprint TEXT NOT NULL);
-                    CREATE TABLE job_history (job_id TEXT PRIMARY KEY, payload TEXT NOT NULL);
-                    COMMIT;
-                """)
+                create_job_schema(self.connection)
             self.connection.execute("PRAGMA synchronous=FULL")
             if self.connection.execute("PRAGMA user_version").fetchone()[0]==1:
                 with self.connection:
@@ -380,21 +405,16 @@ class JobContext:
         """
         if not callable(callback):
             raise ValueError("invalid publication callback")
-        owner = self._service._store
-        while True:
+        with self._service._condition:
             if not finish_local:
                 self.checkpoint()
-            with record_scope(owner.path.parent if owner is not None else None), self._service._condition:
-                paused = self._service._jobs.get(self._job_id)
-                if not finish_local and paused is not None and paused.state == 'paused':
-                    continue
-                allowed = {"running", "paused"} if finish_local else {"running"}
-                job = self._service._jobs.get(self._job_id)
-                if (job is None or job.attempt != self._attempt or job.state not in allowed
-                        or self._service._closing or self._service._fatal):
-                    raise JobCancelled("job no longer active")
-                self._service._check_save_generation(job)
-                return callback()
+            allowed = {"running", "paused"} if finish_local else {"running"}
+            job = self._service._jobs.get(self._job_id)
+            if (job is None or job.attempt != self._attempt or job.state not in allowed
+                    or self._service._closing or self._service._fatal):
+                raise JobCancelled("job no longer active")
+            self._service._check_save_generation(job)
+            return callback()
 
     def progress(self, done: int, total: int) -> None:
         if type(done) is not int or type(total) is not int or not 0 <= done <= total:
@@ -644,7 +664,6 @@ class JobService:
         self._commit(dict(self._jobs, **{job.job_id: updated}))
         return updated
 
-    @record_commit(lambda self: self._store.path.parent if self._store is not None else None)
     def enqueue(self, kind: str, target_id: str, title: str = "", operation_id: str | None = None) -> JobSnapshot:
         _plain(kind, maximum=32)
         _plain(target_id, maximum=128)
@@ -709,7 +728,6 @@ class JobService:
                 self._fatal = True
                 raise
 
-    @record_commit(lambda self: self._store.path.parent if self._store is not None else None)
     def enqueue_with_status(self, kind, target_id, title='', operation_id=None):
         """Atomically distinguish a new job from an already accepted one."""
         with self._condition:
@@ -735,7 +753,6 @@ class JobService:
                 intents.append((job, operations))
             return tuple(intents)
 
-    @record_commit(lambda self: self._store.path.parent if self._store is not None else None)
     def seal_forwarded_jobs(self, candidates):
         """Commit inert source receipts before the separate destination can claim."""
         with self._condition:
@@ -751,7 +768,6 @@ class JobService:
                 self._condition.notify_all()
                 raise
 
-    @record_commit(lambda self: self._store.path.parent if self._store is not None else None)
     def unseal_forwarded_jobs(self, rows):
         """Abort before destination installation while the original lease is held."""
         with self._condition:
@@ -790,7 +806,6 @@ class JobService:
                 self._condition.notify_all()
                 raise
 
-    @record_commit(lambda self: self._store.path.parent if self._store is not None else None)
     def install_forwarded_jobs(self, rows, *, start=True):
         """Install accepted IDs exactly once; existing IDs never become retried jobs."""
         with self._condition:
@@ -846,7 +861,6 @@ class JobService:
                 if start:
                     self.start_forwarded_jobs()
 
-    @record_commit(lambda self: self._store.path.parent if self._store is not None else None)
     def withhold_unconfirmed_forwarded_jobs(self, rows):
         with self._condition:
             if not self._native_exit_freeze:
@@ -866,7 +880,6 @@ class JobService:
                 self._condition.notify_all()
                 raise
 
-    @record_commit(lambda self: self._store.path.parent if self._store is not None else None)
     def start_forwarded_jobs(self):
         with self._condition:
             if (not self._closing and not self._fatal and not self._native_exit_freeze
@@ -874,7 +887,6 @@ class JobService:
                 self._thread = Thread(target=self._work, name="pixivvault-jobs", daemon=True)
                 self._thread.start()
 
-    @record_commit(lambda self: self._store.path.parent if self._store is not None else None)
     def retire_jobs(self, job_ids) -> tuple[str, ...]:
         """Forget finished jobs together with their operation IDs (bulk-run capacity).
 
@@ -939,7 +951,6 @@ class JobService:
         self._commit(dict(entries))
         return True
 
-    @record_commit(lambda self: self._store.path.parent if self._store is not None else None)
     def control(self, job_id: str, action: str, expected_revision: int | None = None,
                 expected_control_revision: int | None = None) -> bool:
         with self._condition:
@@ -1093,7 +1104,7 @@ class JobService:
                 outcome = "stopped"
             except Exception as error:
                 outcome, reason = "error", job_failure_code(error)
-            with record_scope(self._store.path.parent if self._store is not None else None), self._condition:
+            with self._condition:
                 current = self._jobs.get(job.job_id)
                 self._active = None
                 if self._native_drain is not None and self._fatal:

@@ -181,7 +181,19 @@ def recorded(tmp_path_factory):
         dto=replace(record(),remote_id='710',author_id='678',author_name='folder')
         scope=AccountScope('55',s.live_client);item=NS(record=dto,scope=scope,kind='illustration',
             work_id=dto.work_id,author_id=dto.author_id,page_count=2,work_type=0)
+        # This case represents an accepted bookmark interrupted before data transfer.
+        # Return the controlled local cancellation at dispatch, instead of issuing
+        # a fake failing GET which would legitimately put the shared STOP owner
+        # into its 'unknown previous outcome' state for unrelated subsequent work.
+        from pixivvault_nicegui.job_service import JobCancelled
+        original_runner=s.static_jobs._runner
+        def before_fetch(_job,_context):raise JobCancelled('offline case: accepted before fetch')
+        s.static_jobs._runner=before_fetch
         retained_id,created=ServicesPort(s).enqueue(item,'portable-bookmark-710')
+        until=time.monotonic()+4
+        while time.monotonic()<until and s.static_jobs.retained_job(retained_id).state!='stopped':time.sleep(.01)
+        assert s.static_jobs.retained_job(retained_id).state=='stopped'
+        s.static_jobs._runner=original_runner
         assert created and s.managed_downloads.author_storage.bookmark_for(
             s.static_jobs.retained_job(retained_id),aid='678')==('55','link')
 
@@ -284,6 +296,7 @@ def test_restart_inventory_has_no_unclassified_files(recorded):
 
 def test_roundtrip_empty_profile_and_next_backup(recorded):
     e=recorded;p=e.p; c=profile(e.area/'c')
+    separate=getattr(e,'separate_parent',p.parent);separate_base=separate/STORAGE_FOLDER
     with closing(app(c)) as configured:
         targets=guide_locations(configured)
         assert targets['data/preferences'] != c.base/'preferences'
@@ -292,22 +305,24 @@ def test_roundtrip_empty_profile_and_next_backup(recorded):
     # kept media in original positions. No old marker or job file from source.
     for u in reg.UNITS:
         orig=e.saved.path/'data'/u.destination
-        if orig.is_dir(): shutil.copytree(orig,targets['data/'+u.destination],dirs_exist_ok=True)
-    for z in p.parent.glob('*.zip'):shutil.copyfile(z,c.parent/z.name)
+        if orig.is_dir():
+            from pixivvault_nicegui.fs_paths import native_io_path
+            shutil.copytree(native_io_path(orig),native_io_path(targets['data/'+u.destination]),dirs_exist_ok=True)
+    for z in separate.glob('*.zip'):shutil.copyfile(z,c.parent/z.name)
     copied={}
     for folder_name in ('folder(678)',e.pair[1].parts[0]):
-        for item in (p.parent/folder_name).rglob('*'):
+        for item in (separate/folder_name).rglob('*'):
             if not item.is_file():continue
-            dest=c.parent/item.relative_to(p.parent);dest.parent.mkdir(parents=True,exist_ok=True)
+            dest=c.parent/item.relative_to(separate);dest.parent.mkdir(parents=True,exist_ok=True)
             identity=(item.stat().st_dev,item.stat().st_ino)
             if identity in copied:os.link(copied[identity],dest)
             else:shutil.copyfile(item,dest);copied[identity]=dest
     assert (c.parent/e.pair[0]).samefile(c.parent/e.pair[1])
     formats={'.png','.jpg','.jpeg','.gif','.mp4','.webp','.zip','.txt','.epub'}
     previously_copied={}
-    for orig in p.base.rglob('*'):
-        if orig.is_file() and (orig.suffix.lower() in formats or '.bodies' in orig.relative_to(p.base).parts):
-            dest=c.base/orig.relative_to(p.base);dest.parent.mkdir(parents=True,exist_ok=True)
+    for orig in separate_base.rglob('*'):
+        if orig.is_file() and (orig.suffix.lower() in formats or '.bodies' in orig.relative_to(separate_base).parts):
+            dest=c.base/orig.relative_to(separate_base);dest.parent.mkdir(parents=True,exist_ok=True)
             st=orig.stat(); physical=(st.st_dev,st.st_ino)
             if st.st_nlink>1 and physical in previously_copied:
                 os.link(previously_copied[physical],dest)
@@ -409,7 +424,15 @@ def test_roundtrip_empty_profile_and_next_backup(recorded):
             first=persisted(e.saved.path); now=persisted(saved2.path)
             assert first['batch-runs'][e.batch]=='stopped' and first['extension-commands'][e.ext]=='done'
             assert len(first['novels'])>=2 and len(first['ugoira'])>=2
-            assert all({(i,state) for i,state in table.items()} <= set(now[name].items()) for name,table in first.items())
+            if getattr(e,'live_capture',False):
+                # Cold startup can explicitly stop a previously running job.
+                # Every accepted ID and every terminal result must survive.
+                for name,table in first.items():
+                    assert table.keys() <= now[name].keys()
+                    assert all(now[name][i]==state for i,state in table.items()
+                               if state in ('done','error','stopped','discarded','completed'))
+            else:
+                assert all({(i,state) for i,state in table.items()} <= set(now[name].items()) for name,table in first.items())
             assert not c.calls
             assert (c.base/'ai-facts'/e.single.receipt_sha256).read_bytes().endswith(b':1')
             assert not unexpected

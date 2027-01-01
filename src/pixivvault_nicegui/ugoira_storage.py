@@ -103,6 +103,27 @@ def _release_owner_lock(descriptor: int) -> None:
         fcntl.flock(descriptor, fcntl.LOCK_UN)
 
 
+# A current in-process lock is already validated under exclusive ownership.
+# Keep only file identity while held. Do not read a mandatory-locked byte as data.
+_HELD_GUARDS = set()
+_GUARD_STATE = Lock()
+
+def portable_guard_value(path):
+    path = native_io_path(Path(path))
+    _safe_path(path, file=True)
+    info = path.stat()
+    if (path.name != _OWNER or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or info.st_size != 1 or _read_bounded(path.parent / MARKER,4096) != _MARKER_BYTES):
+        raise UgoiraStorageError()
+    key = (info.st_dev,info.st_ino)
+    with _GUARD_STATE:
+        if key in _HELD_GUARDS:
+            return b'0'
+    # No confirmed same-process owner: validate using the owner's ordinary,
+    # read-only, nonblocking acquisition. Never guess or replace a foreign byte.
+    with _owner_lock(path.parent,create=False):
+        return b'0'
+
 @contextmanager
 def _owner_lock(root: Path, *, create: bool = True):
     """One exclusive OS lock for writes and reconciliation across instances.
@@ -140,7 +161,14 @@ def _owner_lock(root: Path, *, create: bool = True):
         os.lseek(descriptor, 0, os.SEEK_SET)
         if os.fstat(descriptor).st_size != 1 or os.read(descriptor, 2) != b'0':
             raise UgoiraStorageError()
-        yield
+        key=(info.st_dev,info.st_ino)
+        with _GUARD_STATE:
+            _HELD_GUARDS.add(key)
+        try:
+            yield
+        finally:
+            with _GUARD_STATE:
+                _HELD_GUARDS.discard(key)
     finally:
         try:
             if locked:
@@ -511,25 +539,23 @@ class UgoiraFrameStore:
                     if _directory_identity(stage) != stage_identity:
                         raise UgoiraStorageError()
                     check()
-                    from .portable_record_cut import record_scope
-                    with record_scope(self.root):
-                        _publish_directory(stage, target)
-                        _fsync_dir(self.frames)
-                        _fsync_dir(self.incomplete)
-                        self._check_root()
-                        if _directory_identity(target) != stage_identity:
-                            raise UgoiraStorageError()
-                        _verify_contents(target, inspection, metadata, receipt)
-                        # This proof is created only after the complete published
-                        # generation was checked. A failed/partial proof is never
-                        # sufficient for reconcile(), even if the folder exists.
-                        check()
-                        _write(target / COMPLETION, completion)
-                        _fsync_dir(target)
-                        _fsync_dir(self.frames)
-                        if _read_bounded(target / COMPLETION, MAX_COMPLETION_BYTES) != completion:
-                            raise UgoiraStorageError()
-                        self._check_root()
+                    _publish_directory(stage, target)
+                    _fsync_dir(self.frames)
+                    _fsync_dir(self.incomplete)
+                    self._check_root()
+                    if _directory_identity(target) != stage_identity:
+                        raise UgoiraStorageError()
+                    _verify_contents(target, inspection, metadata, receipt)
+                    # This proof is created only after the complete published
+                    # generation was checked. A failed/partial proof is never
+                    # sufficient for reconcile(), even if the folder exists.
+                    check()
+                    _write(target / COMPLETION, completion)
+                    _fsync_dir(target)
+                    _fsync_dir(self.frames)
+                    if _read_bounded(target / COMPLETION, MAX_COMPLETION_BYTES) != completion:
+                        raise UgoiraStorageError()
+                    self._check_root()
                     return _saved_result(token, inspection, receipt)
         except JobCancelled:
             raise

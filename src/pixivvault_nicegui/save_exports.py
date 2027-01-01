@@ -1,5 +1,4 @@
 """Non-destructive post-save exports using existing jobs, receipts and ZIP exporter."""
-from .portable_record_cut import record_commit, record_scope
 from pathlib import Path
 from .fs_paths import native_io_path,record_io_failure
 from threading import Event,Thread,RLock,local
@@ -24,8 +23,7 @@ def _publish_owned(path,data):
     from .bookmark_projection import publish_bytes
     def verify(existing):
         if _read_bounded(existing,len(data)+1)!=data:raise ValueError('owned export bytes changed')
-    with record_scope(Path(path).parent):
-        publish_bytes(path,data,verify)
+    publish_bytes(path,data,verify)
 
 
 def packet(value):return json.dumps(value,sort_keys=True,separators=(',',':')).encode()
@@ -503,7 +501,6 @@ class SaveExports:
         return (isinstance(value,_DependencyBatch) and value.owner is self
                 and getattr(self._dependency_local,'batch',None) is value)
 
-    @record_commit(lambda self: self.root)
     def enqueue(self,kind,identity,*,dependencies=...):
         require_verified_startup(self.s)
         identity=self._pin_page_selection(kind,identity)
@@ -767,7 +764,6 @@ class SaveExports:
                 if _read_bounded(node,4096)!=packet(identity):raise ValueError('bookmark source changed')
             publish_bytes(path,packet(identity),verify)
 
-    @record_commit(lambda self: self.root)
     def enqueue_media(self,kind,wid,fmt,expected_author_id=None,*,dependencies=...):
         require_verified_startup(self.s)
         from .bookmark_projection import snapshot
@@ -880,7 +876,6 @@ class SaveExports:
             finally:self._mutation_lock.release()
         return finish
 
-    @record_commit(lambda self:self.root)
     def _record_zip_mutation(self, note):
         path=native_io_path(self.root)/('zip-mutation-'+uuid4().hex+'.json')
         temporary=path.with_suffix('.tmp')
@@ -974,7 +969,6 @@ class SaveExports:
                 journal.unlink(missing_ok=True);_fsync_dir(journal.parent)
             raise
 
-    @record_commit(lambda self:self.root)
     def _finish_zip_mutation(self, path, note):
         from .legacy_zip_export import verified_zip_digest
         archive=native_io_path(self.zip.root)/note['archive']

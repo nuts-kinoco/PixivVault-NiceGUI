@@ -107,7 +107,7 @@ RESTORE_GUIDE_SECTIONS = (
         'artwork-originals 内に保存した画像・隔離中の画像は、その中の元と同じ相対位置に戻します。'
         '小説本文・挿絵は novels/exports/outputs の元の位置へ、うごイラは ugoira 内の各出力・フレーム・'
         '元 ZIP（request-incomplete/<識別子>/source.zip または requests/<識別子>/source.zip）、media/frames/<識別子>/ の各画像、gifs/<識別子>/animation.gif、mp4s/<識別子>/ の animation.mp4 と decoded_frames.zip を同じ相対位置に戻します。'
-        '機能で使ったメディア本体は控えには含まれません。',
+        '通常のメディア本体は別保全です。小説の書込みが分離している場合、確認できた本文と記録は data/jobs/novels に含まれます。フォルダ全体を案内先へ戻すと、本文と読取の記録を一緒に戻せます。',
         '・旧版の控えには単ページ・小説・一括・拡張・GIF・うごイラを開く記録が不足します。元環境を手放す前に新しい版で控えを取り直してください。',
         '・書き出しの履歴は data/jobs/exports を export-staging に戻します。別保全した作者ZIP・画像・小説等の本体は export-staging/archives と export-staging/projection の元の相対位置に戻します。projection/.bodies の拡張子のない本体も対象です。同じファイルを指すハードリンクはリンク関係を保てる方法で保全・復元し、旧式の ZIP は legacy-zip-exports の元の相対位置に戻します。',
         '5) アプリを起動して内容を確認します。問題があれば退避したデータを元に戻します。',
@@ -142,6 +142,8 @@ class BackupTarget:
     source: Path
     relpath: str
     kind: str
+    payload: bytes | None = None
+    expected_sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,6 +214,12 @@ def _reject_links(path: Path, *, require_regular: bool = False) -> None:
 def _classify_os_error(exc: OSError, *, operation: str, cleanup_failed: bool = False) -> LightweightBackupError:
     err_no = getattr(exc, 'errno', None)
     win_err = getattr(exc, 'winerror', None)
+    if operation == 'source':
+        denied = (isinstance(exc,PermissionError) or err_no in (errno.EACCES,errno.EPERM)
+                  or win_err in (5,32,33))
+        return LightweightBackupError('source_permission' if denied else 'source_io',
+            '元の記録を読み取れません。保存処理の状態と元データの読取権限を確認してください。',
+            cleanup_failed=cleanup_failed)
     if err_no == errno.ENOSPC or win_err in (39, 112):
         return LightweightBackupError(
             'disk_space',
@@ -297,18 +305,25 @@ def _fsync_file(path: Path) -> None:
 
 
 def _backup_sqlite_readonly(source: Path, dest: Path) -> tuple[int, str]:
-    _reject_links(source, require_regular=True)
+    _source_io(_reject_links,source,require_regular=True)
     native_io_path(dest).parent.mkdir(parents=True, exist_ok=True)
     uri = sqlite_readonly_uri(source, immutable=False)
     src = None
     dst = None
+    memory = None
+    phase = "source"
     try:
         src = sqlite3.connect(uri, uri=True, timeout=5.0)
         src.execute('PRAGMA query_only=ON')
         src.execute('PRAGMA busy_timeout=5000')
+        memory=sqlite3.connect(':memory:')
+        src.backup(memory,pages=128)
+        src.close();src=None
+        # Slow output never holds the source connection or its SQLite reader.
+        phase = "destination"
         dst = sqlite3.connect(str(native_io_path(dest)), timeout=5.0)
         dst.execute('PRAGMA busy_timeout=5000')
-        src.backup(dst, pages=128)
+        memory.backup(dst,pages=128)
         # Convert any WAL-mode header copied from a live source into a standalone rollback DB.
         dst.execute('PRAGMA journal_mode=DELETE')
         status = dst.execute('PRAGMA integrity_check').fetchone()
@@ -327,6 +342,10 @@ def _backup_sqlite_readonly(source: Path, dest: Path) -> tuple[int, str]:
                 '保存先の空き容量が不足しています。別の保存先を選び直してください。',
             ) from None
         if 'readonly' in msg or 'permission' in msg or 'unable to open' in msg:
+            if phase == 'source':
+                raise LightweightBackupError('source_permission','元のデータベースを読み取れません。元データの権限と使用状態を確認してください。') from None
+            if phase == 'snapshot':
+                raise LightweightBackupError('io_error','データベースの読取または書込を確認できません。元と保存先の使用状態を確認してください。') from None
             raise LightweightBackupError(
                 'permission',
                 'バックアップ先のデータベースを書き込めません。保存先フォルダの権限を確認してください。',
@@ -341,6 +360,7 @@ def _backup_sqlite_readonly(source: Path, dest: Path) -> tuple[int, str]:
             'データベースのバックアップ整合性を確認できませんでした。',
         ) from None
     finally:
+        if memory is not None: memory.close()
         if dst is not None:
             dst.close()
         if src is not None:
@@ -354,13 +374,19 @@ def _backup_sqlite_readonly(source: Path, dest: Path) -> tuple[int, str]:
     return _sha256_file(dest)
 
 
+def _source_io(fn,*args,**kwargs):
+    try: return fn(*args,**kwargs)
+    except OSError as exc:
+        raise _classify_os_error(exc,operation='source') from None
+
+
 def _copy_file_readonly(source: Path, dest: Path) -> tuple[int, str]:
-    _reject_links(source, require_regular=True)
+    _source_io(_reject_links,source,require_regular=True)
     io_src = native_io_path(source)
     io_dst = native_io_path(dest)
     io_dst.parent.mkdir(parents=True, exist_ok=True)
     for _attempt in range(3):
-        before = io_src.stat()
+        before = _source_io(io_src.stat)
         if before.st_size > _MAX_SINGLE_FILE_BYTES:
             raise LightweightBackupError(
                 'verification_failed',
@@ -368,8 +394,8 @@ def _copy_file_readonly(source: Path, dest: Path) -> tuple[int, str]:
             )
         digest = hashlib.sha256()
         written = 0
-        with io_src.open('rb') as incoming, io_dst.open('wb') as outgoing:
-            while chunk := incoming.read(1024 * 1024):
+        with _source_io(io_src.open,'rb') as incoming, io_dst.open('wb') as outgoing:
+            while chunk := _source_io(incoming.read,1024 * 1024):
                 written += len(chunk)
                 if written > _MAX_SINGLE_FILE_BYTES:
                     raise LightweightBackupError(
@@ -380,7 +406,7 @@ def _copy_file_readonly(source: Path, dest: Path) -> tuple[int, str]:
                 outgoing.write(chunk)
             outgoing.flush()
             os.fsync(outgoing.fileno())
-        after = io_src.stat()
+        after = _source_io(io_src.stat)
         if (after.st_size == before.st_size == written
                 and after.st_mtime_ns == before.st_mtime_ns
                 and after.st_ino == before.st_ino):
@@ -399,7 +425,8 @@ def _validate_relpath(relpath: str) -> str:
     if any(part in ('', '.', '..') for part in parts):
         raise LightweightBackupError('verification_failed', 'manifest 内の相対パスが不正です。')
     suffix = Path(parts[-1]).suffix.lower()
-    if suffix in _FORBIDDEN_EXTENSIONS:
+    retained_epub = re.fullmatch(r'data/jobs/novels/exports/outputs/novel-[1-9][0-9]{0,19}-[a-f0-9]{32}/novel\.epub',relpath)
+    if suffix in _FORBIDDEN_EXTENSIONS and not retained_epub:
         raise LightweightBackupError('verification_failed', '軽量データ以外のファイルが含まれています。')
     return relpath
 
@@ -459,6 +486,9 @@ def verify_backup_contents(backup_dir: Path) -> LightweightBackupResult:
         relpath = _validate_relpath(relpath)
         if relpath in seen_paths:
             raise LightweightBackupError('verification_failed', 'manifest に重複パスがあります。')
+        novel_body = re.fullmatch(r'data/jobs/novels/exports/outputs/novel-[1-9][0-9]{0,19}-[a-f0-9]{32}/novel\.(?:txt|epub)', relpath)
+        if novel_body and kind!='meta':
+            raise LightweightBackupError('verification_failed','小説本文の保存場所と種別が一致しません。')
         if kind not in _ALLOWED_KINDS:
             raise LightweightBackupError('verification_failed', 'manifest のファイル種別が不正です。')
         if type(size) is not int or size < 0:
@@ -472,6 +502,12 @@ def verify_backup_contents(backup_dir: Path) -> LightweightBackupResult:
     expected_entries_sha = hashlib.sha256(_canonical_json(files)).hexdigest()
     if manifest.get('entries_sha256') != expected_entries_sha:
         raise LightweightBackupError('verification_failed', 'manifest のハッシュ照合に失敗しました。')
+
+    from .backup_retained_novels import verify_bodies
+    try:
+        verify_bodies(native_io_path(backup_dir), files)
+    except (OSError,ValueError,TypeError,KeyError) as exc:
+        raise LightweightBackupError('verification_failed','読取り可能な小説の本文と元の証明が一致しません。') from exc
 
     expected_categories = [
         {
@@ -655,8 +691,16 @@ def collect_service_backup_targets(services, *, _only_roots=None) -> tuple[tuple
             continue
         root = roots[unit.root_key]
         protect(root)
-        if root is None or (unit.root_key == 'novels' and getattr(services, '_novel_writer_unavailable', False)):
-            continue
+        if root is None:continue
+        if unit.root_key=='novels':
+            from .backup_retained_novels import records as retained_records
+            isolated, special=retained_records(services,root)
+            for source,name,kind,payload,expected in special:
+                relpath=_validate_relpath('data/'+unit.destination+'/'+name)
+                if relpath in seen:raise ValueError('duplicate retained novel member')
+                seen.add(relpath)
+                targets.append(BackupTarget('jobs',source,relpath,kind,payload,expected))
+            if isolated:continue
         for name in backup_registry.files(unit, root, _reject_links):
             _add_if_file(targets, seen, category=unit.destination.split('/')[0], source=root / name,
                          relpath=f'data/{unit.destination}/{name}', kind=backup_registry.kind(name))
@@ -710,43 +754,65 @@ def _verify_managed_copy(root: Path, entries: list[dict]) -> None:
         raise ValueError('managed snapshot mismatch')
 
 
-def create_service_backup(services, destination, *, _before_publish=None) -> LightweightBackupResult:
-    """Collect and copy one committed managed revision; release writers before disk verification."""
+def _is_reference(t):
+    """Mutable roots of references. Copy these before discovering their immutable children."""
+    p=Path(t.relpath)
+    return (t.kind=='sqlite' or p.name in ('novel-journal.json','source-pointer.json',
+            'portable-retained-v1.json') or p.name.startswith('active-generations')
+            or p.parent.as_posix()=='data/storage/author-storage'
+            or p.parent.as_posix()=='data/jobs/exports' and
+               (p.name.endswith(('.export.json','.viewer-export.json','.zip-pending.json')) or p.name.startswith('zip-mutation-')))
+
+def _retry_state(targets):
+    # Retry hint only: NEVER invalidates a verified snapshot. Include SQLite
+    # companions, directory membership and immutable members relevant to a failure.
+    entries={}
+    for t in targets:
+        for p in (t.source,Path(str(t.source)+'-wal'),Path(str(t.source)+'-journal')) if t.kind=='sqlite' else (t.source,):
+            try:
+                v=native_io_path(p).stat();entries[str(p)]=(v.st_ino,v.st_size,v.st_mtime_ns)
+            except FileNotFoundError:entries[str(p)]=None
+    return entries
+
+def create_service_backup(services, destination, *, _before_publish=None):
+    """Try a verified cut from owner indices to immutable records, without blocking jobs."""
     from .managed_root_writer import writer_fence
-
-    root = _managed_root(services)
-    locked = root is not None and native_io_path(root).is_dir()
-    try:
-        with ExitStack() as locks:
-            from .portable_record_cut import snapshot
-            locks.enter_context(snapshot(backup_registry.unit_roots(services,root).values()))
-            if locked:
-                locks.enter_context(writer_fence(root))
-            targets, protected = collect_service_backup_targets(services)
-
-            stamps = backup_unit_verify.generation_stamps(targets)
-
-            def copied(stage, entries):
-                try:
-                    now, _ = collect_service_backup_targets(services, _only_roots={'novels','ugoira','extension','exports'})
-                    if backup_unit_verify.generation_stamps(now) != stamps:
-                        raise ValueError('record unit changed during backup')
-                    backup_unit_verify.verify(native_io_path(stage), {e['path']:e['sha256'] for e in entries}, targets)
-                except (ValueError, OSError, TypeError, KeyError, sqlite3.Error, RecursionError) as exc:
-                    raise LightweightBackupError('verification_failed',
-                        '控えに必要な記録が揃っていないか、保存中に変わりました。') from exc
-                if locked:
-                    _verify_managed_copy(root, entries)
-                locks.close()
-
-            return create_lightweight_backup(targets, destination, protected_roots=protected,
-                                             _after_copy=copied, _before_publish=_before_publish)
-    except LightweightBackupError:
-        raise
-    except (OSError, ValueError, RecursionError):
-        raise LightweightBackupError(
-            'verification_failed', '保存の台帳と索引の整合性を確認できません。保存処理が落ち着いてから再実行してください。',
-        ) from None
+    import time
+    root=_managed_root(services);locked=root is not None and native_io_path(root).is_dir()
+    previous_failure=None
+    for attempt in range(6):
+        try:
+            with ExitStack() as locks:
+                if locked:locks.enter_context(writer_fence(root))
+                targets,protected=collect_service_backup_targets(services)
+                def refreshed():
+                    return collect_service_backup_targets(services)[0]
+                def copied(stage,entries):
+                    try:
+                        backup_unit_verify.verify(native_io_path(stage),{e['path']:e['sha256'] for e in entries},targets)
+                    except (ValueError,OSError,TypeError,KeyError,sqlite3.Error,RecursionError) as exc:
+                        raise LightweightBackupError('verification_failed',
+                            '控えに必要な記録が揃っていません。') from exc
+                    if locked:_verify_managed_copy(root,entries)
+                    locks.close()
+                return create_lightweight_backup(targets,destination,protected_roots=protected,
+                    _after_copy=copied,_before_publish=_before_publish,_refresh_members=refreshed)
+        except LightweightBackupError as exc:
+            if exc.code not in ('verification_failed','source_changed','source_io') or exc.cleanup_failed:
+                raise
+            failure=exc
+        except (OSError, ValueError, RecursionError) as exc:
+            failure=LightweightBackupError('verification_failed','保存の台帳と索引の整合性を確認できません。')
+        if attempt==5:raise failure
+        try:
+            current,_=collect_service_backup_targets(services)
+            state=_retry_state(current)
+        except (OSError,ValueError,sqlite3.Error):
+            raise failure
+        if state==previous_failure:raise failure
+        previous_failure=state
+        time.sleep(.015)
+    raise AssertionError('unreachable')
 
 
 def create_lightweight_backup(
@@ -755,7 +821,7 @@ def create_lightweight_backup(
     *,
     protected_roots: tuple[Path, ...] = (),
     _before_publish=None,
-    _after_copy=None,
+    _after_copy=None, _refresh_members=None,
 ) -> LightweightBackupResult:
     """Create a staged, manifest-verified lightweight backup and atomically publish it."""
     dest = _validate_destination(destination, protected_roots=protected_roots)
@@ -799,18 +865,38 @@ def create_lightweight_backup(
         category_counts: dict[str, int] = {}
         category_bytes: dict[str, int] = {}
 
-        for target in target_list:
+        def stages():
+            if _refresh_members is None:
+                yield from target_list
+                return
+            yield from (t for t in target_list if t.kind=='sqlite')
+            yield from (t for t in _refresh_members() if t.kind!='sqlite' and _is_reference(t))
+            yield from (t for t in _refresh_members() if not _is_reference(t))
+        for target in stages():
             relpath = _validate_relpath(target.relpath)
             out_path = stage_dir / Path(relpath)
-            if target.kind == 'sqlite':
+            if target.relpath == 'data/jobs/ugoira/media/.writer.lock':
+                from .ugoira_storage import portable_guard_value
+                content = _source_io(portable_guard_value,target.source)
+            else:
+                content = target.payload
+            if content is not None:
+                out = native_io_path(out_path)
+                out.parent.mkdir(parents=True,exist_ok=True)
+                with out.open('xb') as stream:
+                    stream.write(content);stream.flush();os.fsync(stream.fileno())
+                size,digest=len(content),hashlib.sha256(content).hexdigest()
+            elif target.kind == 'sqlite':
                 size, digest = _backup_sqlite_readonly(target.source, out_path)
             else:
                 size, digest = _copy_file_readonly(target.source, out_path)
+            if target.expected_sha256 is not None and digest != target.expected_sha256:
+                raise LightweightBackupError('source_changed','元の小説の照合値が変わりました。')
             entries.append({
                 'category': target.category,
                 'category_label': CATEGORY_LABELS[target.category],
                 'path': relpath,
-                'kind': target.kind,
+                'kind': 'meta' if target.kind=='novel-body' else target.kind,
                 'bytes': size,
                 'sha256': digest,
             })

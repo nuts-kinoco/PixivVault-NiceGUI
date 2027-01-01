@@ -5,7 +5,6 @@ No download is performed by the HTTP handler. Receipt publication remains with
 existing media owners. Interrupted commands require explicit queue Retry.
 """
 from __future__ import annotations
-from .portable_record_cut import record_commit, record_scope
 import asyncio
 from hashlib import sha256
 import json
@@ -75,7 +74,6 @@ class ExtensionApplication:
     def snapshot(self):return self.jobs.snapshot()
     def operation_ids(self, job_id):return self.jobs.operation_ids(job_id)
 
-    @record_commit(lambda self: self.root)
     def enqueue(self, command):
         if type(command) is not ExtensionDownload or self.services.closing:
             raise ValueError('extension admission unavailable')
@@ -97,7 +95,6 @@ class ExtensionApplication:
                 log.append(f'[拡張機能連携] {label}命令を受信: {command.kind} (id={command.target_id})', level='success')
             return job.job_id
 
-    @record_commit(lambda self: self.root)
     def _binding(self, parent, key, child=None):
         with self._lock:
             for suffix in ('','-wal','-shm','-journal'):

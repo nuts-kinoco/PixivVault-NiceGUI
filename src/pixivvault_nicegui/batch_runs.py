@@ -12,7 +12,6 @@ into following_sync (the owned home of the column) by `complete_author` only.
 """
 from __future__ import annotations
 
-from .portable_record_cut import record_commit, record_scope
 from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass
@@ -363,7 +362,6 @@ class BatchRunLedger:
     def _now(self):
         return self._clock().astimezone(timezone.utc).isoformat()
 
-    @record_commit(lambda self: self.root)
     def _transaction(self, work):
         """Run `work(connection)` in one BEGIN IMMEDIATE; return its value."""
         with self._lock:

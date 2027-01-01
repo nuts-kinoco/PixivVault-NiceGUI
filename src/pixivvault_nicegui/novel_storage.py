@@ -366,25 +366,23 @@ class NovelExportStore:
                 # Journal the exact immutable receipt before rename. A crash
                 # after publication can then be resolved without scanning or
                 # guessing which generation belongs to the accepted job.
-                from .portable_record_cut import record_scope
-                with record_scope(self.root):
-                    if before_publish is not None:
-                        before_publish(SavedNovel(
-                            f"outputs/{generation}/{_RECEIPT}",
-                            hashlib.sha256(receipt).hexdigest(), work_id,
-                            output_format, tuple(sorted(payloads)), metadata, author_id=author_id))
-                    if final.exists():
-                        raise NovelStorageError()
-                    os.rename(stage, final)
-                    try:
-                        _fsync_dir(final.parent)
-                    except OSError:
-                        # The directory is visible; callers must reconcile by receipt,
-                        # not blindly repeat save and create another generation.
-                        raise NovelStoragePublicationUncertain(
-                            f"outputs/{generation}/{_RECEIPT}",
-                            hashlib.sha256(receipt).hexdigest(),
-                        ) from None
+                if before_publish is not None:
+                    before_publish(SavedNovel(
+                        f"outputs/{generation}/{_RECEIPT}",
+                        hashlib.sha256(receipt).hexdigest(), work_id,
+                        output_format, tuple(sorted(payloads)), metadata, author_id=author_id))
+                if final.exists():
+                    raise NovelStorageError()
+                os.rename(stage, final)
+                try:
+                    _fsync_dir(final.parent)
+                except OSError:
+                    # The directory is visible; callers must reconcile by receipt,
+                    # not blindly repeat save and create another generation.
+                    raise NovelStoragePublicationUncertain(
+                        f"outputs/{generation}/{_RECEIPT}",
+                        hashlib.sha256(receipt).hexdigest(),
+                    ) from None
             except (JobCancelled, NovelStoragePublicationUncertain):
                 raise
             except NovelStorageError:

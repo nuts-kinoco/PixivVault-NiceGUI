@@ -255,36 +255,34 @@ def exclusive_old_queue_restore(source, profile_scope, rows, *, account, sealed)
     require_native_storage_binding(profile_scope, path.parent)
     # No JobService is constructed or started here. In particular, do not
     # perform the normal startup-wide rewrite of interrupted/unrelated rows.
-    from .portable_record_cut import record_scope
-    with record_scope(path.parent):
-        store = _Store(path, recovery_only=True)
-        try:
-            jobs, operations = store.load()
-            updated = _folder_recovery_rows(jobs, store.history, operations, rows,
-                                            account=account, allow_unsealed=not sealed)
-            if len(updated) > 50:
-                raise NativeQueueHandoffError('old queue has no room to restore exact rows')
-            verify_old_intents(path.parent, rows)
-            def commit():
-                _regular_unlinked(path)
-                info = native_io_path(path).stat()
-                if store.identity != (info.st_dev, info.st_ino):
-                    raise NativeQueueHandoffError('old queue database identity changed')
-                with store.connection:
-                    store.connection.execute('BEGIN IMMEDIATE')
-                    for row in rows:
-                        key = row['job']
-                        if updated[key] == jobs.get(key):
-                            continue
-                        payload = _job_payload(updated[key])
-                        if key in jobs:
-                            store.connection.execute('UPDATE jobs SET payload=? WHERE job_id=?', (payload, key))
-                        else:
-                            store.connection.execute(
-                                'INSERT INTO jobs SELECT ?, COALESCE(MAX(ordinal), -1)+1, ? FROM jobs', (key, payload))
-            yield commit
-        finally:
-            store.close()
+    store = _Store(path, recovery_only=True)
+    try:
+        jobs, operations = store.load()
+        updated = _folder_recovery_rows(jobs, store.history, operations, rows,
+                                        account=account, allow_unsealed=not sealed)
+        if len(updated) > 50:
+            raise NativeQueueHandoffError('old queue has no room to restore exact rows')
+        verify_old_intents(path.parent, rows)
+        def commit():
+            _regular_unlinked(path)
+            info = native_io_path(path).stat()
+            if store.identity != (info.st_dev, info.st_ino):
+                raise NativeQueueHandoffError('old queue database identity changed')
+            with store.connection:
+                store.connection.execute('BEGIN IMMEDIATE')
+                for row in rows:
+                    key = row['job']
+                    if updated[key] == jobs.get(key):
+                        continue
+                    payload = _job_payload(updated[key])
+                    if key in jobs:
+                        store.connection.execute('UPDATE jobs SET payload=? WHERE job_id=?', (payload, key))
+                    else:
+                        store.connection.execute(
+                            'INSERT INTO jobs SELECT ?, COALESCE(MAX(ordinal), -1)+1, ? FROM jobs', (key, payload))
+        yield commit
+    finally:
+        store.close()
 
 
 @contextmanager

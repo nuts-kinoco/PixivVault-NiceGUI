@@ -11,20 +11,6 @@ def require(value):
     if not value:
         raise ValueError('incomplete portable record unit')
 
-def stamp(path):
-    try: s = native_io_path(path).stat()
-    except FileNotFoundError: return None
-    return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns)
-
-def generation_stamps(targets):
-    # Source writes to a different member while an SQLite snapshot is taken
-    # can otherwise produce a valid SQL file from the wrong generation. Check
-    # data and WAL, not SHM reader locks, and never acquire a second writer.
-    return {str(p):stamp(p) for t in targets
-            if t.relpath.startswith(('data/jobs/novels/','data/jobs/ugoira/','data/jobs/extension-commands/','data/jobs/exports/'))
-            for p in ((t.source, Path(str(t.source)+'-wal'), Path(str(t.source)+'-journal'))
-                      if t.kind == 'sqlite' else (t.source,))}
-
 def job_sets(root):
     from .job_service import read_job_records, verify_job_schema, JobStorageError
     try:
@@ -130,6 +116,21 @@ def verify(stage, records, targets):
             contents(root/'media',UF_MARK,_MARKER_BYTES)
             contents(root/'media','.writer.lock',b'0')
         rows, _ = jobs(root)
+        # A queued practical job may not have fetched its source yet. Once a
+        # pointer is present its immutable proof must travel with it, irrespective
+        # of the current job state or whether that particular job is retained.
+        for ptr in (root/'requests').glob('*/source-pointer.json'):
+            require(re.fullmatch(r'[0-9a-f]{64}',ptr.parent.name))
+            note=json.loads(ptr.read_bytes())
+            require(isinstance(note,dict) and set(note)=={'folder','sha256'} and
+                    re.fullmatch(r'[0-9a-f]{32}',note.get('folder','')) and
+                    re.fullmatch(r'[0-9a-f]{64}',note.get('sha256','')))
+            require(json.loads((root/'request-incomplete'/note['folder']/'source-proof.json').read_bytes())==note)
+        for row in rows:
+            if row.state not in ('done','queued','running','paused'):continue
+            key=row.target_id;require(re.fullmatch(r'[a-f0-9]{64}',key))
+            packet=(root/'requests'/key/'intent.json').read_bytes()
+            require(hashlib.sha256(packet).hexdigest()==key)
         for row in rows:
             if row.state != 'done': continue
             key = row.target_id

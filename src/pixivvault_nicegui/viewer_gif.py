@@ -103,7 +103,9 @@ def read_gif(owner, relative, expected):
 def save_gif(owner,display):
     if type(display) is not DisplayedGif:raise ValueError('displayed GIF required')
     meta,info=display.verified()
-    with owner._page_writer:
+    from .managed_root_writer import writer_fence
+    # Single-page writes own the page lock before the shared managed fence. Never reverse them.
+    with owner._page_writer, writer_fence(owner.root), owner.work_lock(meta['work_id']):
         if owner.closed:raise ValueError('managed storage closed')
         pages,staging=_prepare(owner);wid=meta['work_id'];folder=pages/('work-'+wid+'-gif')
         _safe_path(folder);relative='viewer-pages/work-'+wid+'-gif/receipt.json'

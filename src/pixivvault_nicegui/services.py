@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from .portable_record_cut import record_commit, record_scope
 import asyncio
 from collections import OrderedDict
 import logging
@@ -3041,7 +3040,7 @@ class ApplicationServices:
             if not quiet() or getattr(getattr(exports, 'jobs', None), 'operation_count', 0) != baseline[1]:
                 self._retire_baseline = None
                 return None  # the scan queued ZIP / projection work: let it finish first
-        with record_scope(self.managed_downloads.root), self._media_admission_lock:
+        with self._media_admission_lock:
             if not quiet():
                 return None
             done = [job_id for job_id in ids
@@ -3747,7 +3746,7 @@ class ApplicationServices:
             raise ValueError('managed folder queue owner unavailable')
         native = self.native_profile
         require_native_storage_binding(native.managed_network_stop_scope, self.managed_downloads.root)
-        with record_scope(self.managed_downloads.root), self._managed_enqueue_lock:
+        with self._managed_enqueue_lock:
             rows = queue.folder_handoff_snapshot(jobs)
             records = []
             for job, operations in rows:
@@ -3765,7 +3764,7 @@ class ApplicationServices:
         if self.static_jobs is None or self.managed_downloads is None:
             raise ValueError('old queue owner unavailable')
         require_native_storage_binding(self.native_profile.managed_network_stop_scope, self.managed_downloads.root)
-        with record_scope(self.managed_downloads.root), self._managed_enqueue_lock:
+        with self._managed_enqueue_lock:
             for row in manifest:
                 saved = [self._managed_requests.load(operation) for operation in row['operations']]
                 if not saved or any(_fingerprint(record) != row['request'] for record in saved):
@@ -3779,7 +3778,7 @@ class ApplicationServices:
         if queue is None or self.managed_downloads is None or self.managed_network_stop is None:
             raise ValueError('managed folder queue owner unavailable')
         require_native_storage_binding(self.native_profile.managed_network_stop_scope, self.managed_downloads.root)
-        with record_scope(self.managed_downloads.root), self._managed_enqueue_lock:
+        with self._managed_enqueue_lock:
             if any(not self._check_managed_admission_gate(job) for job, _ in rows):
                 raise ValueError('managed folder handoff admission denied')
             for (job, operations), accepted in zip(rows, records, strict=True):
@@ -3973,7 +3972,7 @@ class ApplicationServices:
             raise ValueError('invalid managed selection')
         stage = 'work_lock'
         try:
-            with record_scope(self.managed_downloads.root), self._media_admission_lock, self.managed_downloads.work_lock(selection.work_id):
+            with self._media_admission_lock, self.managed_downloads.work_lock(selection.work_id):
                 stage = 'capacity'
                 self._assert_media_capacity(self.static_jobs, operation_id, 'pixiv-illust', selection.work_id)
                 stage = None

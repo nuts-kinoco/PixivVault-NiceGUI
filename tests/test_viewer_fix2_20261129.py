@@ -286,9 +286,16 @@ def test_only_shared_action_request_can_call_pixiv_execute():
     read_jobs = "closing(sqlite3.connect(sqlite_readonly_uri(root / 'jobs.sqlite3'), uri=True))"
     read_bindings = "closing(sqlite3.connect(sqlite_readonly_uri(root / 'bindings.sqlite3'), uri=True))"
     assert sorted(portable_calls)==sorted([
-        ('jobs',read_jobs,'PRAGMA application_id'), ('jobs',read_jobs,'SELECT payload FROM jobs'),
-        ('jobs',read_jobs,'SELECT operation_id,job_id FROM operations'),
         ('verify',read_bindings,'PRAGMA application_id'), ('verify',read_bindings,'SELECT parent,key,job FROM children LIMIT 0')])
+    # The old direct SQL queries are gone. The staged read-only JobService DB
+    # now uses the same validated schema/decoder as its owner. This is not a
+    # module-wide allowance for execute() or for another path/receiver.
+    verifier=ast.parse((root/'backup_unit_verify.py').read_text('utf8'))
+    jf=next(f for f in verifier.body if isinstance(f,ast.FunctionDef) and f.name=='job_sets')
+    block=next(b for b in ast.walk(jf) if isinstance(b,ast.With))
+    assert len(block.items)==1 and ast.unparse(block.items[0].context_expr)==read_jobs
+    assert ast.unparse(block.items[0].optional_vars)=='db'
+    assert [ast.unparse(l) for l in block.body]==['verify_job_schema(db)','return read_job_records(db)']
     reset = ('learning_service.py', '_backup_before_reset')
     copy = ('lightweight_backup.py', '_backup_sqlite_readonly')
     verify = ('lightweight_backup.py', 'verify_backup_contents')

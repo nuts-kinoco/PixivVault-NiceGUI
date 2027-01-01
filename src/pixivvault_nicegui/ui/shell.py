@@ -624,6 +624,10 @@ class DemoShell:
             enabled_keys=self.services.preference_consumers() if generation is not None else (),
             reason=DemoShell._settings_startup_reason(self.services.media_startup, self.services))
 
+    def _current_restore_guide(self):
+        from ..lightweight_backup import restore_guide_sections
+        return restore_guide_sections(self.services)
+
     def open_preferences(self, *, focus_key=None):
         if self.closed or not self._preferences_available():
             return
@@ -637,6 +641,7 @@ class DemoShell:
                 snapshot_only = SimpleNamespace(snapshot=self.services.preferences.snapshot)
                 self._startup_preferences_view = PreferencesView(
                     snapshot_only, readonly_reason=self._settings_startup_reason(self.services.media_startup, self.services),
+                    backup_guide=self._current_restore_guide,
                     on_change=self.apply_preferences,
                     pixiv_actions_mode=getattr(self.services, 'pixiv_actions_mode', 'readonly'))
                 self._startup_preferences_view.startup_permission = self._settings_generation
@@ -654,7 +659,6 @@ class DemoShell:
             return
         if self.preferences_view is None:
             from .preferences_view import PreferencesView
-            from ..lightweight_backup import restore_guide_sections
             self.preferences_view = PreferencesView(self.services.preferences,
                 enabled_keys=self.services.preference_consumers(),
                 on_change=self.apply_preferences,
@@ -694,7 +698,7 @@ class DemoShell:
             export_legacy=services.export_legacy_metadata if exporting else None,
             export_metadata=services.export_legacy_metadata_only if exporting else None,
             create_backup=services.create_lightweight_backup if backing_up else None,
-                backup_guide=lambda: restore_guide_sections(services),
+                backup_guide=self._current_restore_guide,
             backup_unavailable_reason=backup_reason,
             pick_backup_folder=profile.pick_folder if profile is not None else None,
             extension_status=lambda: getattr(services, 'extension_bridge_status', 'disabled'),
