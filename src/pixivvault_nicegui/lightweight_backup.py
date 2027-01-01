@@ -32,6 +32,7 @@ _AUTHOR_LEDGER_RE = re.compile(r'[1-9][0-9]{0,19}\.json\Z')
 _OPERATION_DIR_RE = re.compile(r'[a-f0-9]{32}\Z')
 _SHA256_RE = re.compile(r'[0-9a-f]{64}\Z')
 from . import backup_registry, backup_unit_verify
+from .backup_retained_novels import is_retained_body_path
 _MANAGED_RECORDS = tuple((n, backup_registry.kind(n)) for n in backup_registry.MANAGED_FIXED)
 _MAX_MANIFEST_BYTES = 32 * 1024 * 1024
 _MAX_SINGLE_FILE_BYTES = 512 * 1024 * 1024
@@ -425,8 +426,7 @@ def _validate_relpath(relpath: str) -> str:
     if any(part in ('', '.', '..') for part in parts):
         raise LightweightBackupError('verification_failed', 'manifest 内の相対パスが不正です。')
     suffix = Path(parts[-1]).suffix.lower()
-    retained_epub = re.fullmatch(r'data/jobs/novels/exports/outputs/novel-[1-9][0-9]{0,19}-[a-f0-9]{32}/novel\.epub',relpath)
-    if suffix in _FORBIDDEN_EXTENSIONS and not retained_epub:
+    if suffix in _FORBIDDEN_EXTENSIONS and not is_retained_body_path(relpath):
         raise LightweightBackupError('verification_failed', '軽量データ以外のファイルが含まれています。')
     return relpath
 
@@ -486,8 +486,7 @@ def verify_backup_contents(backup_dir: Path) -> LightweightBackupResult:
         relpath = _validate_relpath(relpath)
         if relpath in seen_paths:
             raise LightweightBackupError('verification_failed', 'manifest に重複パスがあります。')
-        novel_body = re.fullmatch(r'data/jobs/novels/exports/outputs/novel-[1-9][0-9]{0,19}-[a-f0-9]{32}/novel\.(?:txt|epub)', relpath)
-        if novel_body and kind!='meta':
+        if is_retained_body_path(relpath) and kind != 'meta':
             raise LightweightBackupError('verification_failed','小説本文の保存場所と種別が一致しません。')
         if kind not in _ALLOWED_KINDS:
             raise LightweightBackupError('verification_failed', 'manifest のファイル種別が不正です。')

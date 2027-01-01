@@ -3,9 +3,23 @@ import hashlib,json,re,sqlite3
 from pathlib import Path
 from .fs_paths import native_io_path,logical_path
 from .managed_novel_jobs import ManagedNovelJobs,_MAX_LEDGER,_read_bounded
+from .novel_bundle_storage import valid_name
 from .job_service import portable_retained_queue, JobStorageError
 
 RECOVERY='portable-retained-v1.json'
+_GENERATION_MEMBER = re.compile(r'data/jobs/novels/exports/outputs/novel-[1-9][0-9]{0,19}-[a-f0-9]{32}/(.+)')
+
+
+def _body_name(name):
+    # Old v1 receipts have fixed filenames; practical v2 receipts use the writer's contract.
+    return name in ('novel.txt', 'novel.epub') or valid_name(name)
+
+
+def is_retained_body_path(path):
+    member = _GENERATION_MEMBER.fullmatch(path)
+    return member is not None and _body_name(member[1])
+
+
 def packet(value):
     return json.dumps(value,ensure_ascii=False,separators=(',',':'),sort_keys=True).encode('utf8')
 
@@ -53,7 +67,7 @@ def records(services,root):
         if set(doc.output_names)!={v['name'] for v in outputs}:raise ValueError('retained novel payload mismatch')
         for item in outputs:
             n=item['name']
-            if n not in ('novel.txt','novel.epub') or not re.fullmatch(r'[0-9a-f]{64}',item['sha256']):
+            if not _body_name(n) or not re.fullmatch(r'[0-9a-f]{64}',item['sha256']):
                 raise ValueError('unknown retained novel payload')
             bodies.append((root/relative.parent/n,(relative.parent/n).as_posix(),'novel-body',None,item['sha256']))
         receipts.extend([(root/relative,relative.as_posix(),'json',None,doc.receipt_sha256),
@@ -86,7 +100,7 @@ def records(services,root):
 
 def verify_bodies(archive_root, files):
     from .lightweight_backup import _reject_links
-    body={row['path']:row['sha256'] for row in files if re.fullmatch(r'data/jobs/novels/exports/outputs/novel-[1-9][0-9]{0,19}-[a-f0-9]{32}/novel\.(?:txt|epub)',row['path'])}
+    body={row['path']:row['sha256'] for row in files if is_retained_body_path(row['path'])}
     index='data/jobs/novels/'+RECOVERY
     hashes={row['path']:row['sha256'] for row in files}
     if index not in hashes:
@@ -109,6 +123,6 @@ def verify_bodies(archive_root, files):
         receipt=json.loads(read_owned(archive_root/rel,64*1024))
         for item in receipt['outputs']:
             name=item['name']
-            if name not in ('novel.txt','novel.epub'):raise ValueError('invalid retained filename')
+            if not _body_name(name):raise ValueError('invalid retained filename')
             expected[rel.rsplit('/',1)[0]+'/'+name]=item['sha256']
     if expected!=body:raise ValueError('retained body set mismatch')
